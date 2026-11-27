@@ -167,7 +167,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $apk = "releases/pwgraph-android-${{ steps.ver.outputs.value }}.apk"
           if (-not (Test-Path $apk)) { throw "未找到产物 $apk" }
-          Write-Host ("产物：{0} ({1:N1} MB) 签名模式={2}" -f $apk, ((Get-Item $apk).Length / 1MB), $env:SIGNED)
+          $apkPath = (Resolve-Path $apk).Path
+          Write-Host ("产物：{0} ({1:N1} MB) 签名模式={2}" -f $apkPath, ((Get-Item $apkPath).Length / 1MB), $env:SIGNED)
 
           $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
           # 按 [version] 而不是字符串排序，避开 9.x / 10.x 这类位数差异选错老版本
@@ -178,13 +179,30 @@ jobs:
           if (-not $btDir) { throw "未找到 build-tools 目录，无法校验签名" }
           $apksigner = Join-Path $btDir.FullName "apksigner.bat"
           if (-not (Test-Path $apksigner)) { throw "未找到 apksigner：$apksigner" }
-          $certs = & $apksigner verify --print-certs $apk
-          if ($LASTEXITCODE -ne 0) { throw "APK 签名校验失败" }
-          $dn = ($certs | Select-String -Pattern "Signer #1 certificate DN:" | Select-Object -First 1).Line
-          $sha = ($certs | Select-String -Pattern "Signer #1 certificate SHA-256 digest:" | Select-Object -First 1).Line
-          if (-not $dn) { throw "已通过 apksigner 校验，但没能解析出签名 DN，不当作通过处理" }
-          Write-Host $dn
-          Write-Host $sha
+          Write-Host "apksigner: $apksigner"
+
+          # stdout / stderr 一并收下并原样打印，避免「解析不到就等于没输出」的睛猜
+          $raw = (& $apksigner verify --print-certs $apkPath 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host "---- apksigner 原始输出（exit=$code）----"
+          Write-Host $raw
+          Write-Host "---- 结束 ----"
+          if ($code -ne 0) { throw "APK 签名校验失败（apksigner exit $code）" }
+
+          $dn = $null
+          $sha = $null
+          if ($raw -match '(?im)^\s*Signer #1 certificate DN:\s*(.+?)\s*$') { $dn = $Matches[1] }
+          if ($raw -match '(?im)^\s*Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)') { $sha = $Matches[1] }
+
+          if ($dn) {
+            Write-Host "签名 DN: $dn"
+            if ($sha) { Write-Host "签名证书 SHA-256: $sha" }
+          } elseif ($env:SIGNED -eq "true") {
+            throw "已配置正式签名，但没能从 apksigner 输出解析出证书 DN，无法确认签名正确，按失败处理"
+          } else {
+            Write-Warning "未能解析签名 DN（当前为 debug 签名模式，不阻塞构建）；原始输出见上"
+          }
+
           # 声明用正式签名却不小心打出 debug 包时必须亮红灯，否则手机端覆盖安装会失败
           if ($env:SIGNED -eq "true" -and $dn -match "CN=Android Debug") {
             throw "已配置正式签名，但产物仍是 debug 证书签名：请检查四个 Secrets 是否与生成的 .jks 对应"
