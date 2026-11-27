@@ -338,6 +338,7 @@ private fun OfflineCameraQrDialog(
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     var handled by remember { mutableStateOf(false) }
+    var camError by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(Unit) {
         onDispose { executor.shutdown() }
@@ -353,34 +354,47 @@ private fun OfflineCameraQrDialog(
                         val previewView = PreviewView(ctx)
                         val future = ProcessCameraProvider.getInstance(ctx)
                         future.addListener({
-                            val provider = future.get()
-                            val preview = Preview.Builder().build().also {
-                                it.setSurfaceProvider(previewView.surfaceProvider)
-                            }
-                            val analysis = ImageAnalysis.Builder()
-                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                .build()
-                            analysis.setAnalyzer(executor) { imageProxy ->
-                                if (!handled) {
-                                    val text = QrCodeScanner.decodeCameraImageProxy(imageProxy)
-                                    if (!text.isNullOrBlank()) {
-                                        try {
-                                            TotpEngine.parseTotpSecret(text)
-                                            handled = true
-                                            ContextCompat.getMainExecutor(ctx).execute { onScanned(text) }
-                                        } catch (_: Exception) {
+                            try {
+                                val provider = future.get()
+                                val preview = Preview.Builder().build().also {
+                                    it.setSurfaceProvider(previewView.surfaceProvider)
+                                }
+                                val analysis = ImageAnalysis.Builder()
+                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                    .build()
+                                analysis.setAnalyzer(executor) { imageProxy ->
+                                    if (!handled) {
+                                        val text = QrCodeScanner.decodeCameraImageProxy(imageProxy)
+                                        if (!text.isNullOrBlank()) {
+                                            try {
+                                                TotpEngine.parseTotpSecret(text)
+                                                handled = true
+                                                ContextCompat.getMainExecutor(ctx).execute { onScanned(text) }
+                                            } catch (_: Exception) {
+                                            }
                                         }
                                     }
+                                    imageProxy.close()
                                 }
-                                imageProxy.close()
+                                provider.unbindAll()
+                                provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                            } catch (_: Exception) {
+                                // 无后置相机 / 相机被占用 / 初始化失败：提示改用其他方式，不让主线程崩
+                                camError = "相机不可用（这台设备可能没有后置摄像头），请改用「粘贴密钥或链接」导入"
                             }
-                            provider.unbindAll()
-                            provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
                         }, ContextCompat.getMainExecutor(ctx))
                         previewView
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
+                camError?.let { msg ->
+                    Box(
+                        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(msg, color = Color.White, modifier = Modifier.padding(24.dp))
+                    }
+                }
             }
         },
         confirmButton = {},

@@ -363,24 +363,29 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     ) {
         gateError = null
         runBusy("正在初始化加密库...") {
-            val key = withContext(Dispatchers.Default) {
-                repo.initNewVault(
-                    masterPassword = masterPassword,
-                    name = name,
-                    hintText = hintText,
-                    pwMode = pwMode,
-                    pwGroups = pwGroups,
-                )
-            }
+            var key: ByteArray? = null
             try {
+                val derived = withContext(Dispatchers.Default) {
+                    repo.initNewVault(
+                        masterPassword = masterPassword,
+                        name = name,
+                        hintText = hintText,
+                        pwMode = pwMode,
+                        pwGroups = pwGroups,
+                    )
+                }
+                key = derived
                 refreshPublicStatus()
                 val fp = currentVaultFingerprint()
                 if (devicePin.trim().length >= 4 && fp.isNotEmpty()) {
-                    quickUnlock.enrollDevicePin(fp, devicePin, key)
+                    quickUnlock.enrollDevicePin(fp, devicePin, derived)
                 }
                 onUnlockedSuccess(isFreshUnlock = true)
+            } catch (e: Exception) {
+                // 建库失败留在登录页提示，不让异常冒到主线程把应用打掉
+                gateError = e.message?.takeIf { it.isNotBlank() } ?: "初始化加密库失败，请重试"
             } finally {
-                key.fill(0)
+                key?.fill(0)
             }
         }
     }

@@ -128,7 +128,9 @@ private class AndroidSqlSession(
             )
             try {
                 dst.disableWriteAheadLogging()
-                dst.rawQuery("PRAGMA journal_mode=DELETE", null).close()
+                // journal_mode 会返回一行结果（新模式），必须走 rawQuery；execSQL 在 Android 上会抛
+                // “Queries can be performed using SQLiteDatabase query or rawQuery methods only.”
+                dst.rawQuery("PRAGMA journal_mode=DELETE", null).use { it.moveToFirst() }
                 dst.execSQL("PRAGMA foreign_keys=OFF")
                 dst.execSQL("PRAGMA synchronous=OFF")
                 copyAllData(db, dst)
@@ -150,7 +152,8 @@ private class AndroidSqlSession(
         fun configureDb(database: SQLiteDatabase) {
             database.disableWriteAheadLogging()
             database.execSQL("PRAGMA foreign_keys=ON")
-            database.execSQL("PRAGMA secure_delete=ON")
+            // secure_delete 即使是在“赋值”，SQLite 也会回一行当前值；用 execSQL 必抛，必须 rawQuery。
+            database.rawQuery("PRAGMA secure_delete=ON", null).use { it.moveToFirst() }
         }
 
         fun copyAllData(src: SQLiteDatabase, dst: SQLiteDatabase) {
