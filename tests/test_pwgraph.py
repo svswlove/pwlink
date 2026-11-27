@@ -33,6 +33,10 @@ if PWGRAPH_DIR not in sys.path:
 import security  # noqa: E402
 from vault_db import VaultRepository  # noqa: E402
 
+# 本机服务端在解锁/改密等接口里会做 scrypt 派生与整库重写，CI 机器偏慢或被杀毒扫描时
+# 5s 的客户端超时会把「慢」误判成「挂」，这里统一放宽到 20s。
+HTTP_TIMEOUT = 20
+
 
 class TestSecurityPrimitives(unittest.TestCase):
     def test_totp_rfc6238_vector_and_uri(self):
@@ -306,7 +310,7 @@ class TestHTTPServerAndSecurityGuards(unittest.TestCase):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         opener = self.opener if use_cookies else urllib.request.build_opener()
         try:
-            with opener.open(req, timeout=5) as resp:
+            with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             with e:
@@ -595,7 +599,7 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
             hdrs.setdefault("Content-Type", "application/json")
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            with self.opener.open(req, timeout=10) as resp:
+            with self.opener.open(req, timeout=HTTP_TIMEOUT) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             with e:
@@ -782,7 +786,7 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
             method="POST",
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            anon.open(req, timeout=10)
+            anon.open(req, timeout=HTTP_TIMEOUT)
         self.assertEqual(ctx.exception.code, 401, "无会话令牌时必须 401，不能放行")
 
     def test_quick_add_bad_types_do_not_break_unlock(self):
@@ -985,7 +989,7 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
     def test_head_requests_are_rejected(self):
         """HEAD 不能用来枚举文件是否存在。"""
         import http.client
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=HTTP_TIMEOUT)
         self.addCleanup(conn.close)
         for p in ("/app.py", "/data/vault.db", "/data/", "/static/app.js"):
             conn.request("HEAD", p, headers={"Host": f"127.0.0.1:{self.port}"})
@@ -1210,7 +1214,7 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
                 ("/api/quick_add", {}),
                 ("/api/unlock", {"X-PWGraph-Token": token}),
             ):
-                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=HTTP_TIMEOUT)
                 try:
                     hdrs = {
                         "Host": f"127.0.0.1:{self.port}",
@@ -1621,7 +1625,7 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
                 method=method,
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                anon.open(req, timeout=5)
+                anon.open(req, timeout=HTTP_TIMEOUT)
             self.assertEqual(ctx.exception.code, 401)
 
         # 4. 损坏的云端文件：状态识别为 cloud_corrupted，恢复返回 400
@@ -1798,7 +1802,7 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
                   headers=hdrs)
 
         # 1. GET /api/export 应被拒绝（405）
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=HTTP_TIMEOUT)
         try:
             cookies = "; ".join(f"{c.name}={c.value}" for c in self.jar)
             conn.request("GET", "/api/export", headers={
