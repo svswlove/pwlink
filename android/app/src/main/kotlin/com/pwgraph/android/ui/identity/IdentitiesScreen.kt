@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
@@ -339,6 +340,11 @@ fun IdentitiesScreen(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
                 )
+                Text(
+                    "换绑请点开账号，把绑定的号码/邮箱改成新的（直接覆盖，旧值不会丢）。这里不提供单独解绑：删掉旧绑定后，想再绑新号時往往要先验旧号，容易把自己锁死。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 if (boundAccs.isEmpty()) {
                     Text("该身份暂未绑定任何平台，可安全销户或闲置保留。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
@@ -360,9 +366,9 @@ fun IdentitiesScreen(
                                         Text(acc.username, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
-                                TextButton(onClick = { vm.unlinkAccountIdentity(acc.id, ident.id) }) {
-                                    Text("解绑")
-                                }
+                                // 不提供「解绑」：误删旧绑定后，想再绑新号码往往要先验旧号码，一删就死锁。
+                                // 换绑统一走「点开账号改绑定」，旧值被新值替换而不是消失。
+                                Icon(Icons.Default.ChevronRight, contentDescription = "去换绑", modifier = Modifier.size(20.dp))
                             }
                         }
                     }

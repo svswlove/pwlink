@@ -91,6 +91,8 @@ data class PendingStepUpRequest(
 )
 
 class PwGraphViewModel(application: Application) : AndroidViewModel(application) {
+    // 切后台宽限期：足够完成「复制 → 切到另一个应用粘贴 → 切回」的往返，超时立即锁库
+    private val BACKGROUND_LOCK_GRACE_MS = 60_000L
     private val prefs = application.getSharedPreferences("pwgraph_ui_prefs", Context.MODE_PRIVATE)
     private val sqlEngine = AndroidSqliteEngine(application)
     val safSync = SafSyncManager(application, sqlEngine)
@@ -237,7 +239,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 // 3. 切后台超过 60 秒自动锁屏保护
                 if (isUnlocked && isAppInBackground && backgroundedAtMs > 0L) {
                     val bgMs = System.currentTimeMillis() - backgroundedAtMs
-                    if (bgMs >= 60_000L) {
+                    if (bgMs >= BACKGROUND_LOCK_GRACE_MS) {
                         lockVault("应用已在后台挂起，已自动锁定")
                     }
                 }
@@ -255,9 +257,16 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onAppForeground() {
+        // 后台冻结会让计时协程停摆，回前台时必须先算一次「到底在后台待了多久」，
+        // 否则清掉时间戳就等于把后台解锁状态永久放行。
+        val backgroundMs = if (backgroundedAtMs > 0L) System.currentTimeMillis() - backgroundedAtMs else 0L
         isAppInBackground = false
         backgroundedAtMs = 0L
         suppressShieldOnce = false
+        if (isUnlocked && backgroundMs >= BACKGROUND_LOCK_GRACE_MS) {
+            lockVault("应用在后台停留超过 ${BACKGROUND_LOCK_GRACE_MS / 1000} 秒，已自动锁定")
+            return
+        }
         if (isUnlocked && activeTab == AppTab.TOOLS) {
             refreshTotpLive()
         }

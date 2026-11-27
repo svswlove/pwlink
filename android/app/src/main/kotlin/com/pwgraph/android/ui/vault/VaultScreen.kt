@@ -231,8 +231,8 @@ fun VaultScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surface)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -241,7 +241,7 @@ fun VaultScreen(
                             vm.touchActivity()
                             vm.searchQuery = it
                         },
-                        placeholder = { Text("搜平台 / 账号 / 手机 / 邮箱") },
+                        placeholder = null,
                         leadingIcon = { Icon(Icons.Default.Search, null, Modifier.size(18.dp)) },
                         trailingIcon = {
                             if (vm.searchQuery.isNotEmpty()) {
@@ -251,7 +251,8 @@ fun VaultScreen(
                             }
                         },
                         singleLine = true,
-                        modifier = Modifier.weight(1f),
+                        textStyle = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f).height(48.dp),
                     )
                     // 隐私小眼睛 + 长按或设置进入自定义字段
                     Surface(
@@ -273,57 +274,25 @@ fun VaultScreen(
                     }
                 }
 
-                // 快捷过滤、视图切换与分组管理
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    FilterChip(
-                        selected = vm.onlyPinnedFilter,
-                        onClick = { vm.onlyPinnedFilter = !vm.onlyPinnedFilter },
-                        label = { Text("置顶") },
-                    )
-                    FilterChip(
-                        selected = vm.onlyIssuesFilter,
-                        onClick = { vm.onlyIssuesFilter = !vm.onlyIssuesFilter },
-                        label = { Text("风险") },
-                    )
-                    Spacer(Modifier.weight(1f))
-                    AssistChip(
-                        onClick = {
-                            val next = when (vm.vaultSortMode) {
-                                VaultSortMode.PLATFORM -> VaultSortMode.UPDATED
-                                VaultSortMode.UPDATED -> VaultSortMode.RECENT
-                                VaultSortMode.RECENT -> VaultSortMode.PLATFORM
-                            }
-                            vm.vaultSortMode = next
-                        },
-                        leadingIcon = { Icon(Icons.Default.Sort, null, Modifier.size(16.dp)) },
-                        label = { Text(vm.vaultSortMode.label) },
-                    )
-                    IconButton(
-                        onClick = {
-                            val next = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) {
-                                VaultLayoutMode.MATRIX
-                            } else {
-                                VaultLayoutMode.LIST
-                            }
-                            vm.setVaultLayout(next)
-                        },
-                    ) {
-                        Icon(
-                            imageVector = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) Icons.Default.GridView else Icons.Default.ViewList,
-                            contentDescription = "切换列表或卡片矩阵",
-                        )
-                    }
-                }
-
-                // 分组标签栏（支持点击筛选 + 长按分组弹出管理 Bottom Sheet）
+                // 分组标签栏（快捷过滤 / 排序 / 视图切换 / 分组管理合并为一行横滑，给内容留高度）
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    item {
+                        FilterChip(
+                            selected = vm.onlyPinnedFilter,
+                            onClick = { vm.onlyPinnedFilter = !vm.onlyPinnedFilter },
+                            label = { Text("置顶") },
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = vm.onlyIssuesFilter,
+                            onClick = { vm.onlyIssuesFilter = !vm.onlyIssuesFilter },
+                            label = { Text("风险") },
+                        )
+                    }
                     item {
                         FilterChip(
                             selected = vm.categoryFilter == "",
@@ -378,10 +347,41 @@ fun VaultScreen(
                     }
                     item {
                         AssistChip(
+                            onClick = {
+                                val next = when (vm.vaultSortMode) {
+                                    VaultSortMode.PLATFORM -> VaultSortMode.UPDATED
+                                    VaultSortMode.UPDATED -> VaultSortMode.RECENT
+                                    VaultSortMode.RECENT -> VaultSortMode.PLATFORM
+                                }
+                                vm.vaultSortMode = next
+                            },
+                            leadingIcon = { Icon(Icons.Default.Sort, null, Modifier.size(16.dp)) },
+                            label = { Text(vm.vaultSortMode.label) },
+                        )
+                    }
+                    item {
+                        AssistChip(
                             onClick = { showCategoryManagerSheet = true },
                             leadingIcon = { Icon(Icons.Default.Folder, null, Modifier.size(16.dp)) },
                             label = { Text("管理分组/排序") },
                         )
+                    }
+                    item {
+                        IconButton(
+                            onClick = {
+                                val next = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) {
+                                    VaultLayoutMode.MATRIX
+                                } else {
+                                    VaultLayoutMode.LIST
+                                }
+                                vm.setVaultLayout(next)
+                            },
+                        ) {
+                            Icon(
+                                imageVector = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) Icons.Default.GridView else Icons.Default.ViewList,
+                                contentDescription = "切换列表或卡片矩阵",
+                            )
+                        }
                     }
                     item {
                         AssistChip(

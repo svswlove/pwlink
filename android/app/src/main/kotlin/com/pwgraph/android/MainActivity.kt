@@ -10,6 +10,7 @@ import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import com.pwgraph.android.ui.PwGraphApp
 import com.pwgraph.android.ui.PwGraphViewModel
@@ -23,8 +24,17 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val flagSecure = viewModel.flagSecureEnabled
+            val darkTheme = viewModel.darkTheme
             LaunchedEffect(flagSecure) {
                 applyFlagSecure(flagSecure)
+            }
+            // 状态栏/导航栏图标随主题反色：浅色主题画深色图标，深色主题画浅色图标，
+            // 避免白底上看不见状态栏（targetSdk 35 起强制 edge-to-edge，不手动设就会错配）
+            LaunchedEffect(darkTheme) {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !darkTheme
+                    isAppearanceLightNavigationBars = !darkTheme
+                }
             }
             PwGraphApp(vm = viewModel)
         }

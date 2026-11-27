@@ -569,7 +569,9 @@ private fun UnlockVaultCard(
                 }
             }
 
-            if (status.hasKeyfile) {
+            // 安卓端刻意不提供 .key 救援/重设：密钥与库放在同一台手机里没有第二因素意义，
+            // 救援统一走电脑端（桌面版仍保留完整 .key 能力）。
+            if (false) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(onClick = onUnlockKeyfile, modifier = Modifier.weight(1f)) {
                         Text(".key 救援解锁")

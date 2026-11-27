@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -110,43 +111,50 @@ fun PwGraphApp(vm: PwGraphViewModel) {
             } else {
                 Scaffold(
                     topBar = {
-                        TopAppBar(
-                            title = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = vm.publicStatus.name.ifBlank { "PWlink" },
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                    )
-                                    if (vm.syncStatus?.needsBackup == true) {
-                                        Spacer(Modifier.width(8.dp))
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f),
-                                            shape = RoundedCornerShape(6.dp),
-                                            modifier = Modifier.clickable { vm.activeTab = AppTab.TOOLS },
-                                        ) {
-                                            Text(
-                                                "待同步",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.tertiary,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            )
-                                        }
+                        // 窄屏手机上 Material3 默认 TopAppBar（64dp）太占地方，改用 48dp 紧凑标题栏
+                        Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .statusBarsPadding()
+                                    .height(48.dp)
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = vm.publicStatus.name.ifBlank { "PWlink" },
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (vm.syncStatus?.needsBackup == true) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f),
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.clickable { vm.activeTab = AppTab.TOOLS },
+                                    ) {
+                                        Text(
+                                            "待同步",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.tertiary,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
                                     }
+                                    Spacer(Modifier.width(6.dp))
                                 }
-                            },
-                            actions = {
-                                IconButton(onClick = { vm.toggleDarkTheme() }) {
+                                IconButton(onClick = { vm.toggleDarkTheme() }, modifier = Modifier.size(36.dp)) {
                                     Icon(
                                         if (vm.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
                                         contentDescription = "切换主题",
+                                        modifier = Modifier.size(20.dp),
                                     )
                                 }
-                                IconButton(onClick = { vm.lockVault("已锁定") }) {
-                                    Icon(Icons.Default.Lock, contentDescription = "立即锁库")
+                                IconButton(onClick = { vm.lockVault("已锁定") }, modifier = Modifier.size(36.dp)) {
+                                    Icon(Icons.Default.Lock, contentDescription = "立即锁库", modifier = Modifier.size(20.dp))
                                 }
-                            },
-                        )
+                            }
+                        }
                     },
                     bottomBar = {
                         NavigationBar {
@@ -174,7 +182,7 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                             Icon(icon, contentDescription = tab.label)
                                         }
                                     },
-                                    label = { Text(tab.label, maxLines = 1) },
+                                    label = { Text(tab.label, maxLines = 1, style = MaterialTheme.typography.labelSmall) },
                                 )
                             }
                         }
