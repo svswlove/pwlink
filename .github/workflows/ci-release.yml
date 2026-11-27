@@ -249,6 +249,17 @@ jobs:
           $outDir = "release-assets"
           New-Item -ItemType Directory -Force $outDir | Out-Null
           foreach ($f in $found) { Copy-Item -LiteralPath $f.FullName -Destination $outDir }
+
+          # 中文文件名经过 download-artifact / gh 时会丢字（实测变成 "-v1.0.0-win64.zip"），
+          # 这里按已知的 tag 重建规范名，并在后面上传后回查一次
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "manual-${{ github.run_number }}" }
+          $wantZip = "密码本-$tag-win64.zip"
+          $wantApk = "pwgraph-android-$tag.apk"
+          $curZip = Get-ChildItem $outDir -File | Where-Object { $_.Extension -eq ".zip" } | Select-Object -First 1
+          $curApk = Get-ChildItem $outDir -File | Where-Object { $_.Extension -eq ".apk" } | Select-Object -First 1
+          if ($curZip -and $curZip.Name -ne $wantZip) { Rename-Item -LiteralPath $curZip.FullName -NewName $wantZip; Write-Host "zip 重命名: $($curZip.Name) -> $wantZip" }
+          if ($curApk -and $curApk.Name -ne $wantApk) { Rename-Item -LiteralPath $curApk.FullName -NewName $wantApk; Write-Host "apk 重命名: $($curApk.Name) -> $wantApk" }
+
           foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")) { Copy-Item -LiteralPath $doc -Destination $outDir }
           Get-ChildItem $outDir -File | Select-Object Name, Length | Format-Table -AutoSize
 
@@ -257,9 +268,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = "Stop"
+          # 强制 UTF-8 控制台与输出编码，避免 gh 在 Windows 上传时把中文文件名传成乱码/丢字
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           $isTag = "${{ github.ref_type }}" -eq "tag"
           $tag = if ($isTag) { "${{ github.ref_name }}" } else { "manual-${{ github.run_number }}" }
           $assets = @(Get-ChildItem release-assets -File | ForEach-Object { $_.FullName })
+          $wantZip = "密码本-$tag-win64.zip"
 
           # gh 非零退出不抛异常，这里显式取退出码判断，避免 EA=Stop 下被误中断
           $ErrorActionPreference = "Continue"
@@ -276,3 +292,12 @@ jobs:
             gh @createArgs @assets
           }
           if ($LASTEXITCODE -ne 0) { throw "发布失败（gh exit $LASTEXITCODE）" }
+
+          # 上传后回查：中文件名丢了就亮红灯，而不是默默发个怪名字
+          $ErrorActionPreference = "Continue"
+          $json = gh release view $tag --json assets --jq ".assets[].name"
+          $ErrorActionPreference = "Stop"
+          Write-Host "Release 资产：`n$json"
+          if ($json -notmatch [regex]::Escape($wantZip)) {
+            throw "Release 资产里找不到预期文件名 $wantZip（实际：$($json -join ', ')）"
+          }
