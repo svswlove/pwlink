@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>密码本 · pwgraph</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div id="gate" class="gate">
+  <button id="gate-theme-btn" class="ghost gate-theme-toggle" title="切换明暗主题"></button>
+  <div class="gate-card">
+    <div class="gate-brand">
+      <div class="gate-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          <circle cx="12" cy="11" r="2"></circle>
+          <path d="M12 13v3"></path>
+        </svg>
+      </div>
+      <div>
+        <h1 id="gate-title">密码本</h1>
+        <p id="gate-tip">正在检查本机密码库…</p>
+      </div>
+    </div>
+
+    <div id="gate-pending-banner" class="gate-pending-banner" hidden></div>
+
+    <div id="gate-login" class="gate-section" hidden>
+      <p id="gate-env-tip" class="gate-env-tip" hidden></p>
+      <div id="gate-hint-text" class="gate-hint-text" hidden></div>
+      <div id="gate-words" class="word-rows" hidden></div>
+      <input type="password" id="gate-pw" placeholder="输入简易密码或主密码" autocomplete="new-password">
+      <button type="button" class="gate-link-btn" id="gate-word-toggle" hidden>改成按助记词组输入主密码</button>
+      <button id="gate-btn" class="primary">解锁密码库</button>
+      <div class="gate-links">
+        <button type="button" class="gate-link-btn" id="gate-forgot">忘了简易密码？</button>
+        <button type="button" class="gate-link-btn" id="gate-unlock-kf" hidden>用密钥文件解锁</button>
+        <button type="button" class="gate-link-btn" id="gate-quick">免解锁速记一条</button>
+      </div>
+
+      <div id="gate-unlock-kf-box" class="gate-subbox" hidden>
+        <p class="muted small">选择之前导出的 U 盘密钥文件（`.key`），无需重设密码直接解锁。</p>
+        <input type="file" id="unlock-kf-input" accept=".key,.txt" style="padding:6px">
+        <button type="button" id="unlock-kf-btn" class="primary">读取并解锁</button>
+      </div>
+
+      <div id="gate-quick-box" class="gate-subbox" hidden>
+        <input id="q-platform" placeholder="平台名（必填，如 GitHub）" autocomplete="off" spellcheck="false">
+        <div class="form-grid-2">
+          <input id="q-username" placeholder="账号（可选）" autocomplete="off" spellcheck="false">
+          <input id="q-password" type="password" placeholder="密码（可选）" autocomplete="new-password">
+        </div>
+        <div class="form-grid-2">
+          <input id="q-phone" placeholder="绑定手机（可选）" autocomplete="off" spellcheck="false">
+          <input id="q-email" placeholder="绑定邮箱（可选）" autocomplete="off" spellcheck="false">
+        </div>
+        <input id="q-url" placeholder="网站地址（可选）" autocomplete="off" spellcheck="false">
+        <input id="q-note" placeholder="备注（可选）" autocomplete="off" spellcheck="false">
+        <button type="button" id="q-btn" class="primary">暂存到内存</button>
+        <p class="muted small">暂存数据只驻留内存不落盘，解锁后经你确认才会加密写入数据库。关闭服务前请先解锁保存。</p>
+      </div>
+    </div>
+
+    <div id="gate-init" class="gate-section" hidden>
+      <div class="mode-switch" id="init-mode-switch">
+        <button type="button" data-mode="single" class="on">一个完整密码</button>
+        <button type="button" data-mode="words">几组助记词</button>
+      </div>
+
+      <div id="init-single">
+        <input type="password" id="init-master" placeholder="主密码（至少 8 位，唯一真钥匙）" autocomplete="new-password">
+        <input type="password" id="init-master2" placeholder="再输一遍主密码" autocomplete="new-password">
+      </div>
+
+      <div id="init-words" hidden>
+        <div id="init-word-rows" class="word-rows"></div>
+        <div class="word-tools">
+          <button type="button" class="sm" id="init-add-word">+ 再加一组</button>
+          <span class="muted small" id="init-word-tip">各组按顺序直接连起来就是主密码</span>
+        </div>
+      </div>
+
+      <input type="password" id="init-quick" placeholder="简易密码（至少 4 位，日常解锁用）" autocomplete="new-password">
+      <input id="init-hint-text" placeholder="提示词（可选，登录页会直接显示，写成线索而不是密码）" autocomplete="off" maxlength="200">
+      <button id="init-btn" class="primary">初始化并加密建库</button>
+      <p class="muted small">主密码不落盘；提示词会公开显示在登录页，忘了也能看见，所以别把密码本身写进去。</p>
+    </div>
+
+    <div id="gate-reset" class="gate-section" hidden>
+      <div id="hint-line">
+        <span class="muted small">主密码缺口提示：</span>
+        <div id="hint-boxes" class="hint-boxes"></div>
+      </div>
+      <div id="hint-text-line" class="hint-text-line" hidden></div>
+      <p class="muted small">对照提示输入完整主密码，并设置一个新的日常简易密码。</p>
+      <input type="password" id="reset-master" placeholder="完整主密码" autocomplete="new-password">
+      <input type="password" id="reset-quick" placeholder="新的简易密码（至少 4 位）" autocomplete="new-password">
+      <button id="reset-btn" class="primary">重置简易密码并进入</button>
+      <div class="gate-links">
+        <button type="button" class="gate-link-btn" id="reset-back">返回登录</button>
+        <button type="button" class="gate-link-btn" id="gate-keyfile">主密码也忘了？用密钥重置</button>
+      </div>
+      <div id="gate-keyfile-box" class="gate-subbox" hidden>
+        <p class="muted small">选择 U 盘密钥文件并设定新的主密码与简易密码，旧密钥用后即作废。</p>
+        <input type="file" id="keyfile-input" accept=".key,.txt" style="padding:6px">
+        <input type="password" id="kf-master" placeholder="新的主密码（至少 8 位）" autocomplete="new-password">
+        <input type="password" id="kf-check" placeholder="再输一遍新主密码" autocomplete="new-password">
+        <input type="password" id="kf-quick" placeholder="新的简易密码（至少 4 位）" autocomplete="new-password">
+        <input id="kf-pos" placeholder="提示露出位（可选，如 2,7,12）" autocomplete="off">
+        <div id="kf-hint-preview" class="hint-preview-wrap"></div>
+        <button type="button" id="kf-btn" class="primary">用密钥重加密并解锁</button>
+      </div>
+    </div>
+
+    <p class="err" id="gate-err"></p>
+  </div>
+</div>
+
+<div id="app" hidden>
+  <aside class="sidebar">
+    <div class="sb-head">
+      <div class="sb-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          <circle cx="12" cy="11" r="2"></circle>
+        </svg>
+      </div>
+      <div class="sb-title-wrap">
+        <div class="sb-title" id="sb-brand">密码本</div>
+        <div class="sb-sub">本地零知识图谱库</div>
+      </div>
+    </div>
+
+    <div class="sb-scroll">
+      <div>
+        <div class="sb-group-title">工作台</div>
+        <nav class="sb-nav" id="sb-nav"></nav>
+      </div>
+      <div>
+        <div class="sb-group-title">
+          <span>分类筛选</span>
+          <span class="sb-group-ops">
+            <button type="button" class="sb-inline-btn" id="sb-cat-clear" hidden>重置</button>
+            <button type="button" class="sb-inline-btn" id="sb-cat-add" title="新建空分组">+ 新建</button>
+          </span>
+        </div>
+        <nav class="sb-nav" id="sb-cats"></nav>
+      </div>
+    </div>
+
+    <div class="sb-foot">
+      <button type="button" class="sb-item" id="btn-gen-tool">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+        <span class="sb-label">密码生成器</span>
+      </button>
+      <button type="button" class="sb-item" id="btn-verifier" title="2FA 动态验证码">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span class="sb-label">2FA 验证器</span>
+        <span class="sb-count" id="sb-verifier-count">0</span>
+      </button>
+      <button type="button" class="sb-item" id="btn-settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span class="sb-label">设置与备份</span>
+        <span class="sb-count warn" id="sb-sync-dot" hidden>待备份</span>
+      </button>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:2px">
+        <button type="button" class="sm" id="btn-lock" title="立即清除内存密钥 (Ctrl+L)">锁定</button>
+        <button type="button" class="sm danger" id="btn-quit" title="关闭后台本地服务">退出服务</button>
+      </div>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div class="search-box">
+        <span class="search-ico" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </span>
+        <input id="search" placeholder="搜索平台、账号、邮箱、手机号、备注…" autocomplete="off" spellcheck="false">
+        <span class="search-kbd" id="search-kbd">Ctrl+K</span>
+        <button type="button" class="search-clear" id="search-clear" hidden title="清除搜索">✕</button>
+      </div>
+
+      <div class="seg-switch" id="layout-switch">
+        <button type="button" data-layout="list" class="on">列表</button>
+        <button type="button" data-layout="matrix">卡片矩阵</button>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="icon-btn" id="btn-theme" title="切换深浅主题"></button>
+        <button type="button" id="btn-add-identity">+ 邮箱/号码</button>
+        <button type="button" class="primary" id="btn-add-account">+ 账号</button>
+      </div>
+    </header>
+
+    <main class="main-stage">
+      <section id="view-accounts" class="view">
+        <div id="accounts-wrap"></div>
+      </section>
+
+      <section id="view-graph" class="view" hidden>
+        <div class="graph-controls">
+          <div class="graph-pill">
+            <button type="button" data-hops="1">1 跳直连</button>
+            <button type="button" data-hops="2" class="on">2 跳网络</button>
+          </div>
+          <div class="graph-pill" id="graph-filter-pill">
+            <button type="button" data-gfilter="all" class="on">全部节点</button>
+            <button type="button" data-gfilter="email">仅邮箱</button>
+            <button type="button" data-gfilter="phone">仅手机</button>
+            <button type="button" data-gfilter="other">他人号</button>
+            <button type="button" data-gfilter="reuse">⚠ 共用密码连线</button>
+          </div>
+          <div class="graph-pill">
+            <button type="button" id="btn-graph-fit">适应画面</button>
+            <button type="button" id="btn-graph-relayout">重排布局</button>
+          </div>
+        </div>
+        <div id="graph-focus-banner" class="graph-focus-banner" hidden></div>
+        <div id="graph"></div>
+        <div class="graph-hint">单击看关联 · 双击聚焦子图 · 滚轮缩放</div>
+        <div class="graph-legend">
+          <span><i class="lg-acc"></i>账号</span>
+          <span><i class="lg-mail"></i>邮箱</span>
+          <span><i class="lg-phone"></i>手机</span>
+          <span><i class="lg-other"></i>他人的</span>
+          <span><i class="lg-reuse"></i>共用密码</span>
+        </div>
+      </section>
+
+      <section id="view-identities" class="view" hidden>
+        <div id="identities-wrap"></div>
+      </section>
+
+      <section id="view-audit" class="view" hidden>
+        <div id="audit-wrap"></div>
+      </section>
+
+      <section id="view-verifier" class="view" hidden>
+        <div id="verifier-wrap"></div>
+      </section>
+    </main>
+  </div>
+
+  <aside id="detail" hidden></aside>
+</div>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-box" id="modal-box">
+    <div class="modal-head">
+      <h3 id="modal-title"></h3>
+      <button type="button" class="icon-btn" id="modal-x" title="关闭">✕</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-foot" id="modal-foot">
+      <button type="button" id="modal-cancel">取消</button>
+      <button type="button" id="modal-save" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast-stack" class="toast-stack"></div>
+<div id="batch-bar" class="batch-bar" hidden></div>
+<div id="ctx-menu" class="ctx-menu" hidden role="menu"></div>
+<div id="clip-pill" class="clip-pill" hidden></div>
+<div id="privacy-shield" class="privacy-shield" hidden>
+  <div class="privacy-shield-card">
+    <div class="privacy-shield-icon">🔒</div>
+    <div class="privacy-shield-title">隐私防窥遮罩已开启</div>
+    <div class="privacy-shield-sub">窗口切到后台时自动隐藏敏感内容 · 点击窗口任意处恢复显示</div>
+  </div>
+</div>
+
+<script src="/static/vis-network.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

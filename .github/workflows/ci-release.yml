@@ -1,0 +1,258 @@
+# 职责：pwgraph（密码本）持续集成与自动发版流水线。
+# 设计初心：日常 push / PR 只跑测试守门；打 v* 标签或网页手动触发时才产出安装包并发布 Release，仓库内不存任何签名密钥。
+# 数据源与口径：桌面端用系统 Python 3.12 + PyInstaller（版本锁定）；Android 用 JDK 17 + 仓库自带 Gradle Wrapper（8.11.1）。
+#               正式固定签名只在仓库 Secrets 四件套齐备时启用，缺省自动回退 debug 签名。
+# 上下游调用关系：调用 packaging/build.ps1 与 packaging/build_android.ps1；产物经 GitHub Releases 分发。
+
+name: CI & Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------- 桌面端：单元测试 + 单文件 exe 打包 ----------
+  desktop:
+    name: Desktop · pytest + 打包
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装构建依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "cryptography==50.0.2" "pyinstaller==6.22.3" "pytest==9.2.0"
+
+      - name: 解析版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "ci-${{ github.run_number }}" }
+          "value=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "构建版本：$v"
+
+      - name: 桌面端单元测试（pytest）
+        run: python -m pytest tests/test_pwgraph.py -q
+
+      - name: 打包 Windows 单文件 exe
+        run: pwsh -NoProfile -File packaging/build.ps1 -Version "${{ steps.ver.outputs.value }}"
+
+      - name: 核对产物
+        shell: pwsh
+        run: |
+          $zip = "releases/密码本-${{ steps.ver.outputs.value }}-win64.zip"
+          if (-not (Test-Path $zip)) { throw "未找到产物 $zip" }
+          Write-Host ("产物：{0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-package
+          path: releases/密码本-${{ steps.ver.outputs.value }}-win64.zip
+          if-no-files-found: error
+
+  # ---------- Android 端：JVM 单测 + 跨端互通测试 + APK 打包 ----------
+  android:
+    name: Android · 单测/互通测试/APK
+    runs-on: windows-latest
+    # 固定 Gradle 用户目录，让 actions/cache 真正命中（build_android.ps1 仅在未设置时才自己指路）
+    env:
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-home
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 Python 依赖（跨端互通测试用）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "cryptography==50.0.2" "pytest==9.2.0"
+
+      - name: 确保 Android SDK 36 就绪
+        shell: pwsh
+        run: |
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          if (-not $sdk) { throw "未找到 ANDROID_HOME / ANDROID_SDK_ROOT" }
+          Write-Host "SDK: $sdk"
+          if (Test-Path (Join-Path $sdk "platforms\android-36")) {
+            Write-Host "platforms;android-36 已存在"
+          } else {
+            $mgr = Get-ChildItem (Join-Path $sdk "cmdline-tools") -Recurse -Filter sdkmanager.bat -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($mgr) {
+              & $mgr.FullName "--sdk_root=$sdk" "platforms;android-36" "build-tools;36.0.0"
+              if ($LASTEXITCODE -ne 0) { throw "sdkmanager 安装 android-36 失败" }
+            } else {
+              Write-Host "未找到 sdkmanager，交给 AGP 自动下载"
+            }
+          }
+
+      - name: 缓存 Gradle
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.gradle-home
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: 解析版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "ci-${{ github.run_number }}" }
+          "value=$tag" >> $env:GITHUB_OUTPUT
+          "name=$($tag -replace '^v', '')" >> $env:GITHUB_OUTPUT
+          # versionCode 必须单调递增，手机端才能覆盖安装；基数 1000 留给历史版本，重建工作流后 run_number 归零也不会回退
+          "code=$(1000 + ${{ github.run_number }})" >> $env:GITHUB_OUTPUT
+          Write-Host "APK 版本：$tag（versionCode=$(1000 + ${{ github.run_number }})）"
+
+      - name: 准备正式签名（可选）
+        id: sign
+        shell: pwsh
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:KEYSTORE_B64)) {
+            Write-Host "未配置 ANDROID_KEYSTORE_BASE64，本次使用 debug 签名（可安装，但换构建机后无法覆盖升级）"
+            "SIGNED=false" >> $env:GITHUB_ENV
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:KEYSTORE_PASSWORD) -or [string]::IsNullOrWhiteSpace($env:KEY_ALIAS)) {
+            throw "已配置 ANDROID_KEYSTORE_BASE64，但 ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS 缺失"
+          }
+          $jks = Join-Path $env:RUNNER_TEMP "pwgraph-release.jks"
+          [IO.File]::WriteAllBytes($jks, [Convert]::FromBase64String($env:KEYSTORE_B64))
+          "PWGRAPH_KEYSTORE_PATH=$jks" >> $env:GITHUB_ENV
+          "SIGNED=true" >> $env:GITHUB_ENV
+          Write-Host "已解码正式签名证书到 RUNNER_TEMP（运行结束随机器销毁）"
+
+      - name: Gradle 单元测试 + 输出跨端测试类路径 + 打包 APK
+        env:
+          PWGRAPH_VERSION_CODE: ${{ steps.ver.outputs.code }}
+          PWGRAPH_VERSION_NAME: ${{ steps.ver.outputs.name }}
+          PWGRAPH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          PWGRAPH_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          PWGRAPH_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: pwsh -NoProfile -File packaging/build_android.ps1 -Version "${{ steps.ver.outputs.value }}"
+
+      - name: 跨端双向互通测试（Python ↔ Kotlin）
+        run: python -m pytest tests/test_android_interop.py -q
+
+      - name: 核对产物并校验签名
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $apk = "releases/pwgraph-android-${{ steps.ver.outputs.value }}.apk"
+          if (-not (Test-Path $apk)) { throw "未找到产物 $apk" }
+          Write-Host ("产物：{0} ({1:N1} MB) 签名模式={2}" -f $apk, ((Get-Item $apk).Length / 1MB), $env:SIGNED)
+
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          # 按 [version] 而不是字符串排序，避开 9.x / 10.x 这类位数差异选错老版本
+          $btDir = Get-ChildItem (Join-Path $sdk "build-tools") -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+(\.\d+)*$' } |
+            Sort-Object { [version]($_.Name -replace '[^\d.]', '') } -Descending |
+            Select-Object -First 1
+          if (-not $btDir) { throw "未找到 build-tools 目录，无法校验签名" }
+          $apksigner = Join-Path $btDir.FullName "apksigner.bat"
+          if (-not (Test-Path $apksigner)) { throw "未找到 apksigner：$apksigner" }
+          $certs = & $apksigner verify --print-certs $apk
+          if ($LASTEXITCODE -ne 0) { throw "APK 签名校验失败" }
+          $dn = ($certs | Select-String -Pattern "Signer #1 certificate DN:" | Select-Object -First 1).Line
+          $sha = ($certs | Select-String -Pattern "Signer #1 certificate SHA-256 digest:" | Select-Object -First 1).Line
+          if (-not $dn) { throw "已通过 apksigner 校验，但没能解析出签名 DN，不当作通过处理" }
+          Write-Host $dn
+          Write-Host $sha
+          # 声明用正式签名却不小心打出 debug 包时必须亮红灯，否则手机端覆盖安装会失败
+          if ($env:SIGNED -eq "true" -and $dn -match "CN=Android Debug") {
+            throw "已配置正式签名，但产物仍是 debug 证书签名：请检查四个 Secrets 是否与生成的 .jks 对应"
+          }
+          if ($env:SIGNED -eq "true") {
+            Write-Host "请与 keytool -list -v -keystore <你的.jks> 打印的 SHA256 指纹比对一次，确认这是你长期使用的那份证书"
+          }
+
+      - name: 清理临时签名文件
+        if: always()
+        shell: pwsh
+        run: |
+          $jks = Join-Path $env:RUNNER_TEMP "pwgraph-release.jks"
+          if (Test-Path $jks) { Remove-Item $jks -Force; Write-Host "已删除临时签名文件" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-package
+          path: releases/pwgraph-android-${{ steps.ver.outputs.value }}.apk
+          if-no-files-found: error
+
+  # ---------- 发布：仅在 v* 标签或手动触发时执行 ----------
+  release:
+    name: 发布 GitHub Release
+    needs: [desktop, android]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: 归集发行物（含许可文本）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # 先物化清单再拷贝，避免「边枚举边写入同一父目录」把自己当源
+          $found = @(Get-ChildItem dist -Recurse -File | Where-Object { $_.Extension -in ".zip", ".apk" })
+          if ($found.Count -ne 2) { throw "期望 desktop 与 android 各一个发行物，实际找到 $($found.Count) 个" }
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          foreach ($f in $found) { Copy-Item -LiteralPath $f.FullName -Destination $outDir }
+          foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")) { Copy-Item -LiteralPath $doc -Destination $outDir }
+          Get-ChildItem $outDir -File | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: 创建或更新 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $isTag = "${{ github.ref_type }}" -eq "tag"
+          $tag = if ($isTag) { "${{ github.ref_name }}" } else { "manual-${{ github.run_number }}" }
+          $assets = @(Get-ChildItem release-assets -File | ForEach-Object { $_.FullName })
+
+          # gh 非零退出不抛异常，这里显式取退出码判断，避免 EA=Stop 下被误中断
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = $LASTEXITCODE -eq 0
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            Write-Host "Release $tag 已存在，追加/覆盖发行物"
+            gh release upload $tag @assets --clobber
+          } else {
+            $createArgs = @("release", "create", $tag, "--title", $tag, "--generate-notes", "--target", "${{ github.sha }}")
+            if (-not $isTag) { $createArgs += "--prerelease" }
+            gh @createArgs @assets
+          }
+          if ($LASTEXITCODE -ne 0) { throw "发布失败（gh exit $LASTEXITCODE）" }

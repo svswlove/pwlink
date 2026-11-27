@@ -1,0 +1,2307 @@
+// 职责：实现 pwgraph 核心加密仓储层，负责 PWV1 容器读写、内存 SQLite 会话管理、账号/身份/绑定/分组排序 CRUD、15 条密码历史、安全删组、原子重加密、修订血缘比对、JSON 导入导出与内存态安全体检。
+// 设计初心：零 android.* 依赖并与桌面端 vault_db.py 保持字节级与契约级完全一致，且在写回 PWV1 时严守保留 Windows 端 qsalt/wrap/qver/qenv/boot_lock/last_boot 的跨端互不破坏护栏。
+// 数据源与口径：通过 SqlEngine 接口驱动纯内存 SQLite，磁盘文件仅保存 PWV1 整库密文容器。
+// 上下游调用关系：下游依赖 VaultCrypto、TotpEngine、PasswordTools；上游被 PwGraphViewModel、SafSyncManager 与跨端互通测试调用。
+
+package com.pwgraph.android.core.storage
+
+import com.pwgraph.android.core.crypto.PasswordTools
+import com.pwgraph.android.core.crypto.TotpEngine
+import com.pwgraph.android.core.crypto.VaultCrypto
+import com.pwgraph.android.core.model.AccountDraft
+import com.pwgraph.android.core.model.AccountHealthItem
+import com.pwgraph.android.core.model.AccountSummary
+import com.pwgraph.android.core.model.AuditReport
+import com.pwgraph.android.core.model.AuditSummary
+import com.pwgraph.android.core.model.CustomFieldItem
+import com.pwgraph.android.core.model.IdentityDraft
+import com.pwgraph.android.core.model.IdentityItem
+import com.pwgraph.android.core.model.LinkItem
+import com.pwgraph.android.core.model.PasswordHistoryItem
+import com.pwgraph.android.core.model.PendingQuickAddItem
+import com.pwgraph.android.core.model.PlainImportStats
+import com.pwgraph.android.core.model.PrivacyMaskConfig
+import com.pwgraph.android.core.model.PrivacyMaskFields
+import com.pwgraph.android.core.model.ReusedGroup
+import com.pwgraph.android.core.model.StoredTotpAccount
+import com.pwgraph.android.core.model.SyncRelation
+import com.pwgraph.android.core.model.VaultPublicStatus
+import com.pwgraph.android.core.model.VaultSnapshot
+import com.pwgraph.android.core.model.VaultSummaryInfo
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import java.io.File
+import java.io.RandomAccessFile
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Base64
+import kotlin.math.roundToInt
+
+class VaultRepository(
+    private val dbFile: File,
+    private val sqlEngine: SqlEngine,
+) {
+    private val ioLock = Any()
+    private var keyBytes: ByteArray? = null
+    private var memSession: SqlSession? = null
+    private var headerMeta: MutableMap<String, String> = linkedMapOf()
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    companion object {
+        const val MAX_HISTORY_PER_ACCOUNT = 15
+        const val DEFAULT_AUTO_LOCK_MINUTES = 15
+
+        private val NATIVE_EMAIL_HOSTS: List<Pair<List<String>, List<String>>> = listOf(
+            listOf("@gmail.com", "@googlemail.com") to listOf("谷歌", "google", "gmail"),
+            listOf("@163.com", "@126.com", "@yeah.net") to listOf("网易", "163", "126", "yeah"),
+            listOf("@qq.com", "@foxmail.com") to listOf("qq", "腾讯", "foxmail"),
+            listOf("@outlook.com", "@hotmail.com", "@live.com") to listOf("outlook", "hotmail", "微软", "microsoft"),
+            listOf("@icloud.com") to listOf("icloud", "apple", "苹果"),
+        )
+
+        fun isNativeEmailAccount(platform: String, username: String): Boolean {
+            val u = username.trim().lowercase()
+            val p = platform.trim().lowercase()
+            if ('@' !in u || p.isEmpty()) return false
+            return NATIVE_EMAIL_HOSTS.any { (domains, keywords) ->
+                domains.any { u.endsWith(it) } && keywords.any { it in p }
+            }
+        }
+
+        fun computeMergedEmailMap(
+            accounts: List<AccountSummary>,
+            identities: List<IdentityItem>,
+        ): Pair<Map<Long, Long>, Map<Long, IdentityItem>> {
+            val identToAcc = linkedMapOf<Long, Long>()
+            val accToIdent = linkedMapOf<Long, IdentityItem>()
+            for (ident in identities) {
+                if (ident.kind != "email") continue
+                val valLower = ident.value.trim().lowercase()
+                if (valLower.isEmpty()) continue
+                val host = accounts.firstOrNull { a ->
+                    a.username.trim().lowercase() == valLower &&
+                        isNativeEmailAccount(a.platform, a.username)
+                }
+                if (host != null && !accToIdent.containsKey(host.id)) {
+                    identToAcc[ident.id] = host.id
+                    accToIdent[host.id] = ident
+                }
+            }
+            return identToAcc to accToIdent
+        }
+
+        fun normalizeCategoryInput(raw: String?): String {
+            val s = raw?.trim().orEmpty()
+            return if (s.isEmpty() || s == "未分类") "" else s
+        }
+
+        fun normalizePrivacyMaskConfig(raw: String?, strict: Boolean = false): PrivacyMaskConfig {
+            if (raw.isNullOrBlank()) {
+                if (strict) throw IllegalArgumentException("隐私遮罩配置格式无效")
+                return PrivacyMaskConfig.DEFAULT
+            }
+            val obj = try {
+                Json.parseToJsonElement(raw).jsonObject
+            } catch (e: Exception) {
+                if (strict) throw IllegalArgumentException("隐私遮罩配置格式无效", e)
+                return PrivacyMaskConfig.DEFAULT
+            }
+            val defaultOn = obj["default_on"]?.jsonPrimitive?.booleanOrNull ?: true
+            val fObj = obj["fields"] as? JsonObject
+            val fields = PrivacyMaskFields(
+                username = fObj?.get("username")?.jsonPrimitive?.booleanOrNull ?: true,
+                identities = fObj?.get("identities")?.jsonPrimitive?.booleanOrNull ?: true,
+                url = fObj?.get("url")?.jsonPrimitive?.booleanOrNull ?: false,
+                platform = fObj?.get("platform")?.jsonPrimitive?.booleanOrNull ?: false,
+                category = fObj?.get("category")?.jsonPrimitive?.booleanOrNull ?: false,
+            )
+            if (!fields.anyEnabled()) {
+                if (strict) throw IllegalArgumentException("请至少勾选一项需要遮蔽的内容")
+                return PrivacyMaskConfig(defaultOn = defaultOn, fields = PrivacyMaskFields.DEFAULT)
+            }
+            return PrivacyMaskConfig(defaultOn = defaultOn, fields = fields)
+        }
+
+        fun inspectPwv1Bytes(
+            raw: ByteArray,
+            key: ByteArray? = null,
+            password: String? = null,
+            sqlEngine: SqlEngine,
+        ): Pair<VaultSummaryInfo, ByteArray> {
+            val parts = VaultCrypto.parsePwv1Bytes(raw)
+            var sqliteBytes: ByteArray? = null
+            var matchedKey: ByteArray? = null
+
+            if (key != null) {
+                try {
+                    sqliteBytes = VaultCrypto.decryptPwv1Payload(key, parts.nonce, parts.ciphertext)
+                    matchedKey = key.copyOf()
+                } catch (_: Exception) {
+                    sqliteBytes = null
+                }
+            }
+
+            if (sqliteBytes == null && !password.isNullOrEmpty()) {
+                val foundKey = VaultCrypto.verifyMasterPasswordForHeader(parts.headerMeta, password)
+                if (foundKey != null) {
+                    try {
+                        sqliteBytes = VaultCrypto.decryptPwv1Payload(foundKey, parts.nonce, parts.ciphertext)
+                        matchedKey = foundKey
+                    } catch (_: Exception) {
+                        foundKey.fill(0)
+                        sqliteBytes = null
+                    }
+                }
+            }
+
+            if (sqliteBytes == null || matchedKey == null) {
+                throw SecurityException("云端备份密钥不匹配")
+            }
+
+            sqlEngine.openFromBytes(sqliteBytes).use { tmp ->
+                val tables = tmp.query(
+                    "SELECT name FROM sqlite_master WHERE type='table'",
+                ).map { it.getString("name") }.toSet()
+                if (!tables.containsAll(setOf("meta", "accounts", "identities"))) {
+                    matchedKey.fill(0)
+                    throw IllegalArgumentException("密码库结构不完整")
+                }
+                return summarizeSession(tmp) to matchedKey
+            }
+        }
+
+        fun compareFreshness(local: VaultSummaryInfo, cloud: VaultSummaryInfo): SyncRelation {
+            val lId = local.editId
+            val cId = cloud.editId
+            val lRev = local.rev
+            val cRev = cloud.rev
+            if (lId.isNotEmpty() && cId.isNotEmpty() && lId == cId) {
+                return SyncRelation.IN_SYNC
+            }
+            if (lId.isEmpty() && cId.isEmpty()) {
+                return if (local.contentHash == cloud.contentHash) SyncRelation.IN_SYNC else SyncRelation.DIVERGED
+            }
+            if (cId.isNotEmpty() && cId in local.editHistory && lRev > cRev) {
+                return SyncRelation.LOCAL_NEWER
+            }
+            if (lId.isNotEmpty() && lId in cloud.editHistory && cRev > lRev) {
+                return SyncRelation.CLOUD_NEWER
+            }
+            if ((cId.isEmpty() || lId.isEmpty()) && local.contentHash == cloud.contentHash) {
+                return SyncRelation.IN_SYNC
+            }
+            return SyncRelation.DIVERGED
+        }
+
+        private fun summarizeSession(session: SqlSession): VaultSummaryInfo {
+            val rev = getMeta(session, "vault_rev")?.toIntOrNull() ?: 0
+            val updatedAt = getMeta(session, "vault_updated_at").orEmpty()
+            val editId = getMeta(session, "vault_edit_id").orEmpty()
+            val histRaw = getMeta(session, "vault_edit_history") ?: "[]"
+            val hist = try {
+                Json.parseToJsonElement(histRaw).jsonArray
+                    .mapNotNull { it.jsonPrimitive.content.takeIf { s -> s.isNotEmpty() } }
+            } catch (_: Exception) {
+                emptyList()
+            }
+
+            val accRows = session.query(
+                "SELECT id, platform, username, url, category, note, COALESCE(pinned, 0) AS pinned, updated_at, " +
+                    "(password_enc IS NOT NULL) AS hp, (totp_enc IS NOT NULL) AS ht, (custom_fields_enc IS NOT NULL) AS hc " +
+                    "FROM accounts ORDER BY id",
+            )
+            val idRows = session.query(
+                "SELECT id, kind, value, label, ownership, owner_note, note, updated_at " +
+                    "FROM identities ORDER BY id",
+            )
+            val lnkRows = session.query(
+                "SELECT account_id, identity_id, relation FROM links ORDER BY account_id, identity_id",
+            )
+            val histCnt = session.queryOne("SELECT COUNT(*) AS c FROM password_history")?.getInt("c") ?: 0
+            val hasCatTbl = session.queryOne(
+                "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='categories'",
+            ) != null
+            val catRows = if (hasCatTbl) {
+                session.query("SELECT name, sort_order FROM categories ORDER BY sort_order, name")
+            } else {
+                emptyList()
+            }
+            val uncatIdx = getMeta(session, "cat_uncat_index").orEmpty()
+            val pmCfg = getMeta(session, "privacy_mask_config").orEmpty()
+
+            val digestObj = buildJsonObject {
+                put(
+                    "a",
+                    buildJsonArray {
+                        for (r in accRows) {
+                            add(
+                                buildJsonArray {
+                                    add(JsonPrimitive(r.getLong("id")))
+                                    add(JsonPrimitive(r.getString("platform")))
+                                    add(JsonPrimitive(r.getStringOrNull("username") ?: ""))
+                                    add(JsonPrimitive(r.getStringOrNull("url") ?: ""))
+                                    add(JsonPrimitive(r.getStringOrNull("category") ?: ""))
+                                    add(JsonPrimitive(r.getStringOrNull("note") ?: ""))
+                                    add(JsonPrimitive(r.getInt("pinned")))
+                                    add(JsonPrimitive(r.getStringOrNull("updated_at") ?: ""))
+                                    add(JsonPrimitive(r.getInt("hp")))
+                                    add(JsonPrimitive(r.getInt("ht")))
+                                    add(JsonPrimitive(r.getInt("hc")))
+                                },
+                            )
+                        }
+                    },
+                )
+                put(
+                    "i",
+                    buildJsonArray {
+                        for (r in idRows) {
+                            add(
+                                buildJsonArray {
+                                    add(JsonPrimitive(r.getLong("id")))
+                                    add(JsonPrimitive(r.getString("kind")))
+                                    add(JsonPrimitive(r.getString("value")))
+                                    add(JsonPrimitive(r.getStringOrNull("label") ?: ""))
+                                    add(JsonPrimitive(r.getString("ownership")))
+                                    add(JsonPrimitive(r.getStringOrNull("owner_note") ?: ""))
+                                    add(JsonPrimitive(r.getStringOrNull("note") ?: ""))
+                                    add(JsonPrimitive(r.getStringOrNull("updated_at") ?: ""))
+                                },
+                            )
+                        }
+                    },
+                )
+                put(
+                    "l",
+                    buildJsonArray {
+                        for (r in lnkRows) {
+                            add(
+                                buildJsonArray {
+                                    add(JsonPrimitive(r.getLong("account_id")))
+                                    add(JsonPrimitive(r.getLong("identity_id")))
+                                    add(JsonPrimitive(r.getString("relation")))
+                                },
+                            )
+                        }
+                    },
+                )
+                put("h", histCnt)
+                put(
+                    "c",
+                    buildJsonArray {
+                        for (r in catRows) {
+                            add(
+                                buildJsonArray {
+                                    add(JsonPrimitive(r.getString("name")))
+                                    add(JsonPrimitive(r.getInt("sort_order")))
+                                },
+                            )
+                        }
+                    },
+                )
+                put("cu", uncatIdx)
+                put("pm", pmCfg)
+            }
+
+            return VaultSummaryInfo(
+                rev = rev,
+                updatedAt = updatedAt,
+                editId = editId,
+                editHistory = hist,
+                accounts = accRows.size,
+                identities = idRows.size,
+                contentHash = VaultCrypto.sha256Hex(digestObj.toString()),
+            )
+        }
+
+        private fun getMeta(session: SqlSession, key: String): String? =
+            session.queryOne("SELECT value FROM meta WHERE key=?", listOf(key))?.getStringOrNull("value")
+
+        private fun setMeta(session: SqlSession, key: String, value: String) {
+            session.execute(
+                "INSERT INTO meta(key,value) VALUES(?,?) " +
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                listOf(key, value),
+            )
+        }
+
+        private fun deleteMeta(session: SqlSession, key: String) {
+            session.execute("DELETE FROM meta WHERE key=?", listOf(key))
+        }
+    }
+
+    fun isUnlocked(): Boolean = synchronized(ioLock) { keyBytes != null && memSession != null }
+
+    fun currentKeyCopy(): ByteArray? = synchronized(ioLock) { keyBytes?.copyOf() }
+
+    fun readPublicStatus(): VaultPublicStatus = synchronized(ioLock) {
+        if (memSession != null) {
+            val s = memSession!!
+            val salt = getMeta(s, "salt").orEmpty()
+            val check = getMeta(s, "check").orEmpty()
+            val qsalt = getMeta(s, "qsalt").orEmpty()
+            val fwrap = getMeta(s, "fwrap").orEmpty()
+            val pwMode = getMeta(s, "pw_mode")?.trim()?.ifEmpty { "single" } ?: "single"
+            val pwGroups = (getMeta(s, "pw_groups")?.toIntOrNull() ?: 4).coerceIn(2, 8)
+            val name = getMeta(s, "name").orEmpty()
+            val hintText = if (qsalt.isNotEmpty()) getMeta(s, "hint_text").orEmpty() else getMeta(s, "hint_text").orEmpty()
+            val bootLock = getMeta(s, "boot_lock") == "1"
+            val kdfN = VaultCrypto.parseKdfN(getMeta(s, "kdf_n"))
+            return@synchronized VaultPublicStatus(
+                exists = dbFile.exists() && dbFile.length() > 0,
+                initialized = salt.isNotEmpty() && check.isNotEmpty(),
+                isPwv1 = true,
+                hasQuick = qsalt.isNotEmpty(),
+                hasKeyfile = fwrap.isNotEmpty(),
+                pwMode = pwMode,
+                pwGroups = pwGroups,
+                name = name,
+                hintText = hintText,
+                bootLock = bootLock,
+                salt = salt,
+                check = check,
+                kdfN = kdfN,
+            )
+        }
+
+        if (!dbFile.exists() || dbFile.length() == 0L) {
+            return@synchronized VaultPublicStatus(
+                exists = false,
+                initialized = false,
+                isPwv1 = false,
+                hasQuick = false,
+                hasKeyfile = false,
+                pwMode = "single",
+                pwGroups = 4,
+                name = "",
+                hintText = "",
+                bootLock = false,
+                salt = "",
+                check = "",
+                kdfN = VaultCrypto.SCRYPT_N_STRONG,
+            )
+        }
+
+        val raw = dbFile.readBytes()
+        if (VaultCrypto.isPwv1(raw)) {
+            val parts = VaultCrypto.parsePwv1Bytes(raw)
+            headerMeta = parts.headerMeta.toMutableMap()
+            val m = parts.headerMeta
+            val salt = m["salt"].orEmpty()
+            val check = m["check"].orEmpty()
+            val qsalt = m["qsalt"].orEmpty()
+            val fwrap = m["fwrap"].orEmpty()
+            val pwMode = m["pw_mode"]?.trim()?.ifEmpty { "single" } ?: "single"
+            val pwGroups = (m["pw_groups"]?.toIntOrNull() ?: 4).coerceIn(2, 8)
+            val name = m["name"].orEmpty()
+            val hintText = m["hint_text"].orEmpty()
+            val bootLock = m["boot_lock"] == "1"
+            val kdfN = VaultCrypto.parseKdfN(m["kdf_n"])
+            return@synchronized VaultPublicStatus(
+                exists = true,
+                initialized = salt.isNotEmpty() && check.isNotEmpty(),
+                isPwv1 = true,
+                hasQuick = qsalt.isNotEmpty(),
+                hasKeyfile = fwrap.isNotEmpty(),
+                pwMode = pwMode,
+                pwGroups = pwGroups,
+                name = name,
+                hintText = hintText,
+                bootLock = bootLock,
+                salt = salt,
+                check = check,
+                kdfN = kdfN,
+            )
+        }
+
+        if (VaultCrypto.isLegacySqlite(raw)) {
+            sqlEngine.openLegacyFile(dbFile.absolutePath).use { con ->
+                val salt = getMeta(con, "salt").orEmpty()
+                val check = getMeta(con, "check").orEmpty()
+                val qsalt = getMeta(con, "qsalt").orEmpty()
+                val fwrap = getMeta(con, "fwrap").orEmpty()
+                val pwMode = getMeta(con, "pw_mode")?.trim()?.ifEmpty { "single" } ?: "single"
+                val pwGroups = (getMeta(con, "pw_groups")?.toIntOrNull() ?: 4).coerceIn(2, 8)
+                val name = getMeta(con, "name").orEmpty()
+                val hintText = getMeta(con, "hint_text").orEmpty()
+                val bootLock = getMeta(con, "boot_lock") == "1"
+                val kdfN = VaultCrypto.parseKdfN(getMeta(con, "kdf_n"))
+                return@synchronized VaultPublicStatus(
+                    exists = true,
+                    initialized = salt.isNotEmpty() && check.isNotEmpty(),
+                    isPwv1 = false,
+                    hasQuick = qsalt.isNotEmpty(),
+                    hasKeyfile = fwrap.isNotEmpty(),
+                    pwMode = pwMode,
+                    pwGroups = pwGroups,
+                    name = name,
+                    hintText = hintText,
+                    bootLock = bootLock,
+                    salt = salt,
+                    check = check,
+                    kdfN = kdfN,
+                )
+            }
+        }
+
+        throw IllegalArgumentException("密码库文件格式损坏或不受支持")
+    }
+
+    fun initNewVault(
+        masterPassword: String,
+        name: String = "",
+        hintText: String = "",
+        pwMode: String = "single",
+        pwGroups: Int = 4,
+    ): ByteArray = synchronized(ioLock) {
+        if (dbFile.exists() && dbFile.length() > 0L) {
+            throw IllegalStateException("密码库已初始化")
+        }
+        val cleanMaster = VaultCrypto.normalizePassword(masterPassword.trim())
+        if (cleanMaster.length < 8) {
+            throw IllegalArgumentException("主密码至少 8 位")
+        }
+        val salt = Base64.getEncoder().encodeToString(VaultCrypto.randomBytes(16))
+        val key = VaultCrypto.deriveKey(cleanMaster, salt, VaultCrypto.SCRYPT_N_STRONG)
+        val check = VaultCrypto.encryptField(key, "vault-ok")
+            ?: throw IllegalStateException("check encryption failed")
+
+        closeSessionLocked()
+        val session = sqlEngine.createEmptySession()
+        try {
+            ensureSchema(session)
+            setMeta(session, "salt", salt)
+            setMeta(session, "kdf_n", VaultCrypto.SCRYPT_N_STRONG.toString())
+            setMeta(session, "check", check)
+            if (name.trim().isNotEmpty()) setMeta(session, "name", name.trim())
+            val ht = hintText.trim().take(200)
+            if (ht.isNotEmpty()) setMeta(session, "hint_text", ht)
+            if (pwMode == "words") {
+                setMeta(session, "pw_mode", "words")
+                setMeta(session, "pw_groups", pwGroups.coerceIn(2, 8).toString())
+            } else {
+                setMeta(session, "pw_mode", "single")
+            }
+            bumpRevisionCon(session)
+            keyBytes = key.copyOf()
+            memSession = session
+            flushLocked()
+            return key
+        } catch (e: Exception) {
+            key.fill(0)
+            session.close()
+            closeSessionLocked()
+            throw e
+        }
+    }
+
+    fun unlockWithMasterPassword(password: String): ByteArray = synchronized(ioLock) {
+        val status = readPublicStatus()
+        if (!status.exists || !status.initialized) {
+            throw IllegalStateException("密码库尚未初始化")
+        }
+        val header = if (status.isPwv1) {
+            VaultCrypto.parsePwv1Bytes(dbFile.readBytes()).headerMeta
+        } else {
+            mapOf(
+                "salt" to status.salt,
+                "check" to status.check,
+                "kdf_n" to status.kdfN.toString(),
+            )
+        }
+        val key = VaultCrypto.verifyMasterPasswordForHeader(header, password)
+            ?: throw SecurityException("主密码不对")
+        openVault(key)
+        return key
+    }
+
+    fun unlockWithKeyfile(keyfileB64: String): ByteArray = synchronized(ioLock) {
+        val status = readPublicStatus()
+        if (!status.exists || !status.initialized) {
+            throw IllegalStateException("密码库尚未初始化")
+        }
+        if (!status.hasKeyfile) {
+            throw IllegalStateException("当前库尚未启用救援密钥解锁")
+        }
+        val header = if (status.isPwv1) {
+            VaultCrypto.parsePwv1Bytes(dbFile.readBytes()).headerMeta
+        } else {
+            sqlEngine.openLegacyFile(dbFile.absolutePath).use { con ->
+                mapOf(
+                    "fwrap" to (getMeta(con, "fwrap") ?: ""),
+                    "check" to (getMeta(con, "check") ?: ""),
+                )
+            }
+        }
+        val key = VaultCrypto.verifyKeyfileForHeader(header, keyfileB64)
+            ?: throw SecurityException("救援密钥不对或已作废")
+        openVault(key)
+        return key
+    }
+
+    fun openVault(key: ByteArray): Boolean = synchronized(ioLock) {
+        val cur = keyBytes
+        if (memSession != null && cur != null && VaultCrypto.constantTimeEquals(cur, key)) {
+            return@synchronized false
+        }
+        closeSessionLocked()
+
+        if (!dbFile.exists() || dbFile.length() == 0L) {
+            val session = sqlEngine.createEmptySession()
+            try {
+                ensureSchema(session)
+                for ((mk, mv) in headerMeta) {
+                    if (mk in VaultCrypto.PUBLIC_HEADER_META_KEYS) {
+                        setMeta(session, mk, mv)
+                    }
+                }
+                keyBytes = key.copyOf()
+                memSession = session
+                flushLocked()
+                return@synchronized false
+            } catch (e: Exception) {
+                session.close()
+                closeSessionLocked()
+                throw e
+            }
+        }
+
+        val raw = dbFile.readBytes()
+        if (VaultCrypto.isPwv1(raw)) {
+            val parts = VaultCrypto.parsePwv1Bytes(raw)
+            val sqliteBytes = VaultCrypto.decryptPwv1Payload(key, parts.nonce, parts.ciphertext)
+            val needsHeaderScrub = parts.headerMeta.keys.any { it !in VaultCrypto.PUBLIC_HEADER_META_KEYS }
+            val session = sqlEngine.openFromBytes(sqliteBytes)
+            try {
+                ensureSchema(session)
+                val pubHeader = mountPwv1Con(session, parts.headerMeta)
+                keyBytes = key.copyOf()
+                memSession = session
+                headerMeta = pubHeader.toMutableMap()
+                if (needsHeaderScrub) {
+                    flushLocked()
+                }
+                return@synchronized false
+            } catch (e: Exception) {
+                session.close()
+                closeSessionLocked()
+                throw e
+            }
+        }
+
+        if (VaultCrypto.isLegacySqlite(raw)) {
+            val session = sqlEngine.openLegacyFile(dbFile.absolutePath)
+            try {
+                ensureSchema(session)
+                session.execute("DELETE FROM meta WHERE key IN ('hint', 'hint_positions')")
+                val expAcc = session.queryOne("SELECT COUNT(*) AS c FROM accounts")?.getInt("c") ?: 0
+                val expId = session.queryOne("SELECT COUNT(*) AS c FROM identities")?.getInt("c") ?: 0
+                val pubHeader = extractHeaderMeta(session)
+                val blob = VaultCrypto.buildPwv1Bytes(pubHeader, session.serializeBytes(), key)
+                verifyPwv1Roundtrip(blob, key, expAcc, expId)
+                atomicWriteBytes(blob)
+                keyBytes = key.copyOf()
+                memSession = session
+                headerMeta = pubHeader.toMutableMap()
+                secureUnlink(File(dbFile.absolutePath + "-wal"))
+                secureUnlink(File(dbFile.absolutePath + "-shm"))
+                return@synchronized true
+            } catch (e: Exception) {
+                session.close()
+                closeSessionLocked()
+                throw e
+            }
+        }
+
+        throw IllegalArgumentException("密码库文件格式损坏或不受支持")
+    }
+
+    fun closeVault() = synchronized(ioLock) {
+        closeSessionLocked()
+    }
+
+    private fun closeSessionLocked() {
+        try {
+            memSession?.close()
+        } catch (_: Exception) {
+        }
+        memSession = null
+        keyBytes?.fill(0)
+        keyBytes = null
+    }
+
+    fun backupPwv1Bytes(): ByteArray = synchronized(ioLock) {
+        val s = memSession
+        val k = keyBytes
+        if (s != null && k != null) {
+            val hdr = extractHeaderMeta(s)
+            return@synchronized VaultCrypto.buildPwv1Bytes(hdr, s.serializeBytes(), k)
+        }
+        if (dbFile.exists()) {
+            return@synchronized dbFile.readBytes()
+        }
+        throw IllegalStateException("密码库不存在")
+    }
+
+    fun replaceWithPwv1Bytes(raw: ByteArray, key: ByteArray) = synchronized(ioLock) {
+        val parts = VaultCrypto.parsePwv1Bytes(raw)
+        val sqliteBytes = VaultCrypto.decryptPwv1Payload(key, parts.nonce, parts.ciphertext)
+        val needsHeaderScrub = parts.headerMeta.keys.any { it !in VaultCrypto.PUBLIC_HEADER_META_KEYS }
+        val newSession = sqlEngine.openFromBytes(sqliteBytes)
+        try {
+            ensureSchema(newSession)
+            val pubHeader = mountPwv1Con(newSession, parts.headerMeta)
+            val outBlob = if (needsHeaderScrub) {
+                newSession.execute("DELETE FROM meta WHERE key IN ('hint', 'hint_positions')")
+                VaultCrypto.buildPwv1Bytes(extractHeaderMeta(newSession), newSession.serializeBytes(), key)
+            } else {
+                raw
+            }
+            atomicWriteBytes(outBlob)
+            closeSessionLocked()
+            memSession = newSession
+            keyBytes = key.copyOf()
+            headerMeta = pubHeader.toMutableMap()
+        } catch (e: Exception) {
+            newSession.close()
+            throw e
+        }
+    }
+
+    fun inspectLocalSummary(): VaultSummaryInfo = synchronized(ioLock) {
+        val s = requireSession()
+        summarizeSession(s)
+    }
+
+    fun ensureRevision() = synchronized(ioLock) {
+        val s = requireSession()
+        val curId = getMeta(s, "vault_edit_id").orEmpty()
+        val curRev = getMeta(s, "vault_rev")?.toIntOrNull() ?: 0
+        if (curId.isEmpty() || curRev <= 0) {
+            withWriteTransaction(s) {
+                bumpRevisionCon(s)
+            }
+        }
+    }
+
+    fun getAutoLockMinutes(): Int = synchronized(ioLock) {
+        val s = memSession ?: return@synchronized DEFAULT_AUTO_LOCK_MINUTES
+        val raw = getMeta(s, "auto_lock_minutes")?.toIntOrNull() ?: DEFAULT_AUTO_LOCK_MINUTES
+        raw.coerceIn(0, 240)
+    }
+
+    fun getPreferences(): Map<String, String> = synchronized(ioLock) {
+        val s = requireSession()
+        mapOf(
+            "name" to getMeta(s, "name").orEmpty(),
+            "auto_lock_minutes" to getAutoLockMinutes().toString(),
+            "boot_lock" to (if (getMeta(s, "boot_lock") == "1") "1" else "0"),
+            "hint_text" to getMeta(s, "hint_text").orEmpty(),
+            "pw_mode" to (getMeta(s, "pw_mode") ?: "single"),
+            "pw_groups" to (getMeta(s, "pw_groups") ?: "4"),
+            "has_keyfile" to (if (!getMeta(s, "fwrap").isNullOrEmpty()) "1" else "0"),
+        )
+    }
+
+    fun updatePreferences(
+        name: String? = null,
+        autoLockMinutes: Int? = null,
+        hintText: String? = null,
+        pwMode: String? = null,
+        pwGroups: Int? = null,
+        privacyMaskConfig: PrivacyMaskConfig? = null,
+    ) = synchronized(ioLock) {
+        val s = requireSession()
+        withWriteTransaction(s) {
+            var bumped = false
+            if (name != null) setMeta(s, "name", name.trim())
+            if (autoLockMinutes != null) {
+                setMeta(s, "auto_lock_minutes", autoLockMinutes.coerceIn(0, 240).toString())
+            }
+            if (hintText != null) {
+                setMeta(s, "hint_text", hintText.trim().take(200))
+            }
+            if (pwMode != null) {
+                val m = if (pwMode == "words") "words" else "single"
+                setMeta(s, "pw_mode", m)
+                if (m == "words" && pwGroups != null) {
+                    setMeta(s, "pw_groups", pwGroups.coerceIn(2, 8).toString())
+                }
+            }
+            if (privacyMaskConfig != null) {
+                if (!privacyMaskConfig.fields.anyEnabled()) {
+                    throw IllegalArgumentException("请至少勾选一项需要遮蔽的内容")
+                }
+                val encoded = encodePrivacyMaskConfig(privacyMaskConfig)
+                val old = getMeta(s, "privacy_mask_config").orEmpty()
+                if (old != encoded) {
+                    setMeta(s, "privacy_mask_config", encoded)
+                    bumpRevisionCon(s)
+                    bumped = true
+                }
+            }
+            if (!bumped && (name != null || hintText != null || pwMode != null)) {
+                // Header preference changes still flush PWV1
+            }
+        }
+    }
+
+    fun createAndSaveKeyfile(): String = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val (kfB64, fwrap) = VaultCrypto.createKeyfileWrap(k)
+        withWriteTransaction(s) {
+            setMeta(s, "fwrap", fwrap)
+        }
+        kfB64
+    }
+
+    fun disableKeyfile() = synchronized(ioLock) {
+        val s = requireSession()
+        withWriteTransaction(s) {
+            deleteMeta(s, "fwrap")
+        }
+    }
+
+    fun changeMasterPassword(
+        oldPassword: String,
+        newPassword: String,
+        hintText: String? = null,
+        pwMode: String? = null,
+        pwGroups: Int? = null,
+    ): Int = synchronized(ioLock) {
+        val s = requireSession()
+        val curKey = requireKey()
+        val header = extractHeaderMeta(s)
+        val verified = VaultCrypto.verifyMasterPasswordForHeader(header, oldPassword)
+            ?: throw SecurityException("原主密码不对")
+        val sameKey = VaultCrypto.constantTimeEquals(verified, curKey)
+        verified.fill(0)
+        if (!sameKey) {
+            throw SecurityException("原主密码不对")
+        }
+        val cleanNew = VaultCrypto.normalizePassword(newPassword.trim())
+        if (cleanNew.length < 8) {
+            throw IllegalArgumentException("新主密码至少 8 位")
+        }
+        val newSalt = Base64.getEncoder().encodeToString(VaultCrypto.randomBytes(16))
+        val newKey = VaultCrypto.deriveKey(cleanNew, newSalt, VaultCrypto.SCRYPT_N_STRONG)
+        val newCheck = VaultCrypto.encryptField(newKey, "vault-ok")
+            ?: throw IllegalStateException("check encryption failed")
+
+        val metaUpdates = linkedMapOf(
+            "salt" to newSalt,
+            "kdf_n" to VaultCrypto.SCRYPT_N_STRONG.toString(),
+            "check" to newCheck,
+        )
+        if (hintText != null) {
+            metaUpdates["hint_text"] = hintText.trim().take(200)
+        }
+        if (pwMode != null) {
+            val m = if (pwMode == "words") "words" else "single"
+            metaUpdates["pw_mode"] = m
+            if (m == "words") {
+                metaUpdates["pw_groups"] = (pwGroups ?: 4).coerceIn(2, 8).toString()
+            }
+        }
+        // 主密码切换后旧的 Windows quick wrap 与救援密钥都绑定旧主密钥，必须同步清除
+        return@synchronized reencryptAllInternal(
+            s = s,
+            oldKey = curKey,
+            newKey = newKey,
+            metaUpdates = metaUpdates,
+            deleteMetaKeys = listOf("fwrap", "qsalt", "wrap", "qver", "qenv", "hint", "hint_positions"),
+        )
+    }
+
+    fun resetMasterByKeyfile(
+        keyfileB64: String,
+        newMasterPassword: String,
+    ): Int = synchronized(ioLock) {
+        val oldKey = unlockWithKeyfile(keyfileB64)
+        val s = requireSession()
+        val cleanNew = VaultCrypto.normalizePassword(newMasterPassword.trim())
+        if (cleanNew.length < 8) {
+            throw IllegalArgumentException("新主密码至少 8 位")
+        }
+        val newSalt = Base64.getEncoder().encodeToString(VaultCrypto.randomBytes(16))
+        val newKey = VaultCrypto.deriveKey(cleanNew, newSalt, VaultCrypto.SCRYPT_N_STRONG)
+        val newCheck = VaultCrypto.encryptField(newKey, "vault-ok")
+            ?: throw IllegalStateException("check encryption failed")
+        val metaUpdates = linkedMapOf(
+            "salt" to newSalt,
+            "kdf_n" to VaultCrypto.SCRYPT_N_STRONG.toString(),
+            "check" to newCheck,
+        )
+        return@synchronized reencryptAllInternal(
+            s = s,
+            oldKey = oldKey,
+            newKey = newKey,
+            metaUpdates = metaUpdates,
+            deleteMetaKeys = listOf("fwrap", "qsalt", "wrap", "qver", "qenv", "hint", "hint_positions"),
+        )
+    }
+
+    private fun reencryptAllInternal(
+        s: SqlSession,
+        oldKey: ByteArray,
+        newKey: ByteArray,
+        metaUpdates: Map<String, String>,
+        deleteMetaKeys: List<String>,
+    ): Int {
+        val prevKey = oldKey.copyOf()
+        try {
+            val accRows = s.query("SELECT id, password_enc, totp_enc, custom_fields_enc FROM accounts")
+            val histRows = s.query("SELECT id, password_enc FROM password_history")
+
+            data class AccEncUpdate(val id: Long, val pw: String?, val totp: String?, val cf: String?)
+            val accUpdates = ArrayList<AccEncUpdate>()
+            var changed = 0
+
+            for (r in accRows) {
+                val id = r.getLong("id")
+                val pwEnc = r.getStringOrNull("password_enc")
+                val totpEnc = r.getStringOrNull("totp_enc")
+                val cfEnc = r.getStringOrNull("custom_fields_enc")
+                var newPw = pwEnc
+                var newTotp = totpEnc
+                var newCf = cfEnc
+                var touched = false
+                if (!pwEnc.isNullOrEmpty()) {
+                    val plain = VaultCrypto.decryptField(oldKey, pwEnc)
+                    newPw = VaultCrypto.encryptField(newKey, plain)
+                    changed++
+                    touched = true
+                }
+                if (!totpEnc.isNullOrEmpty()) {
+                    val plain = VaultCrypto.decryptField(oldKey, totpEnc)
+                    newTotp = VaultCrypto.encryptField(newKey, plain)
+                    touched = true
+                }
+                if (!cfEnc.isNullOrEmpty()) {
+                    val plain = VaultCrypto.decryptField(oldKey, cfEnc)
+                    newCf = VaultCrypto.encryptField(newKey, plain)
+                    touched = true
+                }
+                if (touched) {
+                    accUpdates.add(AccEncUpdate(id, newPw, newTotp, newCf))
+                }
+            }
+
+            val histUpdates = ArrayList<Pair<Long, String>>()
+            for (r in histRows) {
+                val hid = r.getLong("id")
+                val pwEnc = r.getStringOrNull("password_enc") ?: continue
+                try {
+                    val plain = VaultCrypto.decryptField(oldKey, pwEnc)
+                    val reEnc = VaultCrypto.encryptField(newKey, plain)
+                    if (reEnc != null) histUpdates.add(hid to reEnc)
+                } catch (_: Exception) {
+                }
+            }
+
+            s.beginTransaction()
+            try {
+                for (u in accUpdates) {
+                    s.execute(
+                        "UPDATE accounts SET password_enc=?, totp_enc=?, custom_fields_enc=? WHERE id=?",
+                        listOf(u.pw, u.totp, u.cf, u.id),
+                    )
+                }
+                for ((hid, enc) in histUpdates) {
+                    s.execute("UPDATE password_history SET password_enc=? WHERE id=?", listOf(enc, hid))
+                }
+                for ((k, v) in metaUpdates) {
+                    setMeta(s, k, v)
+                }
+                for (dk in deleteMetaKeys) {
+                    deleteMeta(s, dk)
+                }
+                bumpRevisionCon(s)
+                s.setTransactionSuccessful()
+            } finally {
+                s.endTransaction()
+            }
+            keyBytes?.fill(0)
+            keyBytes = newKey.copyOf()
+            flushLocked()
+            return changed
+        } catch (e: Exception) {
+            keyBytes?.fill(0)
+            keyBytes = prevKey
+            throw e
+        } finally {
+            newKey.fill(0)
+        }
+    }
+
+    fun commitPending(items: List<PendingQuickAddItem>): Int = synchronized(ioLock) {
+        if (items.isEmpty()) return@synchronized 0
+        val s = requireSession()
+        val k = requireKey()
+        val today = todayIso()
+        val now = nowIso()
+        var count = 0
+        withWriteTransaction(s) {
+            materializeCategoriesCon(s, now)
+            for (item in items) {
+                val platform = item.platform.trim()
+                if (platform.isEmpty()) continue
+                val pwEnc = if (item.password.isNotEmpty()) VaultCrypto.encryptField(k, item.password) else null
+                val cat = normalizeCategoryInput(item.category)
+                if (cat.isNotEmpty()) ensureCategoryExistsCon(s, cat, now)
+                val aid = s.insert(
+                    "INSERT INTO accounts(platform,username,url,category,note,password_enc,created_at,updated_at) " +
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                    listOf(
+                        platform,
+                        item.username.trim(),
+                        item.url.trim(),
+                        cat,
+                        item.note.trim(),
+                        pwEnc,
+                        item.createdAt.ifEmpty { today },
+                        now,
+                    ),
+                )
+                val unameLower = item.username.trim().lowercase()
+                val isHost = isNativeEmailAccount(platform, unameLower)
+                for ((kind, rawVal) in listOf("phone" to item.phone, "email" to item.email)) {
+                    val v = rawVal.trim()
+                    if (v.isEmpty()) continue
+                    if (kind == "email" && isHost && v.lowercase() == unameLower) continue
+                    val existing = s.queryOne(
+                        "SELECT id FROM identities WHERE kind=? AND lower(value)=lower(?)",
+                        listOf(kind, v),
+                    )
+                    val iid = existing?.getLong("id") ?: s.insert(
+                        "INSERT INTO identities(kind,value,ownership,created_at,updated_at) VALUES(?,?,?,?,?)",
+                        listOf(kind, v, "self", today, now),
+                    )
+                    s.execute(
+                        "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
+                        listOf(aid, iid, "bound"),
+                    )
+                }
+                count++
+            }
+            if (count > 0) bumpRevisionCon(s)
+        }
+        count
+    }
+
+    fun saveAccount(draft: AccountDraft): Long = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val platform = draft.platform.trim()
+        if (platform.isEmpty()) throw IllegalArgumentException("平台名不能为空")
+        val username = draft.username.trim()
+        val url = draft.url.trim()
+        val category = normalizeCategoryInput(draft.category)
+        val note = draft.note.trim()
+        val today = todayIso()
+        val now = nowIso()
+
+        var totpEnc: String? = null
+        if (draft.totpSupplied) {
+            val rawTotp = draft.totpSecret?.trim().orEmpty()
+            if (rawTotp.isNotEmpty()) {
+                TotpEngine.parseTotpSecret(rawTotp)
+                totpEnc = VaultCrypto.encryptField(k, rawTotp)
+            }
+        }
+
+        var cfEnc: String? = null
+        if (draft.customFieldsSupplied) {
+            val cleaned = (draft.customFields ?: emptyList()).mapNotNull { item ->
+                val lbl = item.label.trim()
+                val v = item.value.trim()
+                if (lbl.isEmpty() && v.isEmpty()) null
+                else CustomFieldItem(label = lbl.ifEmpty { "字段" }, value = v, secret = item.secret)
+            }
+            if (cleaned.isNotEmpty()) {
+                cfEnc = VaultCrypto.encryptField(k, json.encodeToString(cleaned))
+            }
+        }
+
+        var aid = draft.id
+        withWriteTransaction(s) {
+            materializeCategoriesCon(s, now)
+            if (category.isNotEmpty()) ensureCategoryExistsCon(s, category, now)
+            val oldEnc: String?
+            if (aid != null && aid > 0L) {
+                val existing = s.queryOne("SELECT id, password_enc FROM accounts WHERE id=?", listOf(aid))
+                    ?: throw NoSuchElementException("账号不存在")
+                s.execute(
+                    "UPDATE accounts SET platform=?,username=?,url=?,category=?,note=?,pinned=?,updated_at=? WHERE id=?",
+                    listOf(platform, username, url, category, note, if (draft.pinned) 1 else 0, now, aid),
+                )
+                oldEnc = existing.getStringOrNull("password_enc")
+            } else {
+                aid = s.insert(
+                    "INSERT INTO accounts(platform,username,url,category,note,password_enc,pinned,created_at,updated_at) " +
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                    listOf(platform, username, url, category, note, null, if (draft.pinned) 1 else 0, today, now),
+                )
+                oldEnc = null
+            }
+
+            val targetId = aid!!
+            if (draft.clearPassword) {
+                recordPasswordHistory(s, targetId, oldEnc)
+                s.execute("UPDATE accounts SET password_enc=NULL, updated_at=? WHERE id=?", listOf(now, targetId))
+            } else {
+                val newPw = draft.password
+                if (!newPw.isNullOrEmpty() && newPw != "\u2022".repeat(8)) {
+                    val sameAsOld = if (!oldEnc.isNullOrEmpty()) {
+                        try {
+                            VaultCrypto.decryptField(k, oldEnc) == newPw
+                        } catch (_: Exception) {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if (!sameAsOld) {
+                        recordPasswordHistory(s, targetId, oldEnc)
+                        s.execute(
+                            "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
+                            listOf(VaultCrypto.encryptField(k, newPw), now, targetId),
+                        )
+                    }
+                }
+            }
+
+            if (draft.totpSupplied) {
+                s.execute("UPDATE accounts SET totp_enc=?, updated_at=? WHERE id=?", listOf(totpEnc, now, targetId))
+            }
+            if (draft.customFieldsSupplied) {
+                s.execute("UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?", listOf(cfEnc, now, targetId))
+            }
+
+            if (draft.identityIds != null) {
+                val wanted = draft.identityIds.toSet()
+                val current = s.query("SELECT identity_id FROM links WHERE account_id=?", listOf(targetId))
+                    .map { it.getLong("identity_id") }.toSet()
+                for (iid in current - wanted) {
+                    s.execute("DELETE FROM links WHERE account_id=? AND identity_id=?", listOf(targetId, iid))
+                }
+                for (iid in wanted) {
+                    s.execute(
+                        "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
+                        listOf(targetId, iid, "bound"),
+                    )
+                }
+            }
+
+            if (draft.newIdentities.isNotEmpty()) {
+                val isHost = isNativeEmailAccount(platform, username)
+                for (ni in draft.newIdentities) {
+                    val kind = ni.kind.trim().ifEmpty { "email" }
+                    val v = ni.value.trim()
+                    if (v.isEmpty()) continue
+                    if (kind == "email" && isHost && v.lowercase() == username.lowercase()) continue
+                    val row = s.queryOne(
+                        "SELECT id FROM identities WHERE kind=? AND lower(value)=lower(?)",
+                        listOf(kind, v),
+                    )
+                    val iid = row?.getLong("id") ?: s.insert(
+                        "INSERT INTO identities(kind,value,ownership,created_at,updated_at) VALUES(?,?,?,?,?)",
+                        listOf(kind, v, ni.ownership.trim().ifEmpty { "self" }, today, now),
+                    )
+                    s.execute(
+                        "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
+                        listOf(targetId, iid, "bound"),
+                    )
+                }
+            }
+
+            bumpRevisionCon(s)
+        }
+        return aid!!
+    }
+
+    fun pinAccount(accountId: Long, pinned: Boolean): Boolean = synchronized(ioLock) {
+        val s = requireSession()
+        var ok = false
+        withWriteTransaction(s) {
+            val changed = s.execute(
+                "UPDATE accounts SET pinned=? WHERE id=?",
+                listOf(if (pinned) 1 else 0, accountId),
+            )
+            if (changed > 0) {
+                bumpRevisionCon(s)
+                ok = true
+            }
+        }
+        ok
+    }
+
+    fun deleteAccount(accountId: Long) = synchronized(ioLock) {
+        val s = requireSession()
+        withWriteTransaction(s) {
+            val c1 = s.execute("DELETE FROM password_history WHERE account_id=?", listOf(accountId))
+            val c2 = s.execute("DELETE FROM links WHERE account_id=?", listOf(accountId))
+            val c3 = s.execute("DELETE FROM accounts WHERE id=?", listOf(accountId))
+            if (c1 + c2 + c3 > 0) bumpRevisionCon(s)
+        }
+    }
+
+    fun saveIdentity(draft: IdentityDraft): Long = synchronized(ioLock) {
+        val s = requireSession()
+        val kind = draft.kind.trim().let { if (it in setOf("email", "phone", "other")) it else "other" }
+        val value = draft.value.trim()
+        if (value.isEmpty()) throw IllegalArgumentException("邮箱/号码不能为空")
+        val label = draft.label.trim()
+        val ownership = draft.ownership.trim().let { if (it in setOf("self", "other")) it else "self" }
+        val ownerNote = draft.ownerNote.trim()
+        val note = draft.note.trim()
+        val today = todayIso()
+        val now = nowIso()
+
+        var iid = draft.id
+        withWriteTransaction(s) {
+            if (iid != null && iid > 0L) {
+                s.execute(
+                    "UPDATE identities SET kind=?,value=?,label=?,ownership=?,owner_note=?,note=?,updated_at=? WHERE id=?",
+                    listOf(kind, value, label, ownership, ownerNote, note, now, iid),
+                )
+            } else {
+                iid = s.insert(
+                    "INSERT INTO identities(kind,value,label,ownership,owner_note,note,created_at,updated_at) " +
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                    listOf(kind, value, label, ownership, ownerNote, note, today, now),
+                )
+            }
+            bumpRevisionCon(s)
+        }
+        return iid!!
+    }
+
+    fun deleteIdentity(identityId: Long) = synchronized(ioLock) {
+        val s = requireSession()
+        withWriteTransaction(s) {
+            val c1 = s.execute("DELETE FROM links WHERE identity_id=?", listOf(identityId))
+            val c2 = s.execute("DELETE FROM identities WHERE id=?", listOf(identityId))
+            if (c1 + c2 > 0) bumpRevisionCon(s)
+        }
+    }
+
+    fun link(accountId: Long, identityId: Long, relation: String = "bound") = synchronized(ioLock) {
+        val s = requireSession()
+        withWriteTransaction(s) {
+            val c = s.execute(
+                "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
+                listOf(accountId, identityId, relation.ifEmpty { "bound" }),
+            )
+            if (c > 0) bumpRevisionCon(s)
+        }
+    }
+
+    fun unlink(accountId: Long, identityId: Long) = synchronized(ioLock) {
+        val s = requireSession()
+        withWriteTransaction(s) {
+            val c = s.execute(
+                "DELETE FROM links WHERE account_id=? AND identity_id=?",
+                listOf(accountId, identityId),
+            )
+            if (c > 0) bumpRevisionCon(s)
+        }
+    }
+
+    fun createCategory(name: String, allowExisting: Boolean = false): String = synchronized(ioLock) {
+        val clean = name.trim()
+        if (clean.isEmpty()) throw IllegalArgumentException("分组名称不能为空")
+        if (clean.length > 60) throw IllegalArgumentException("分组名称不能超过 60 个字")
+        if (clean == "未分类") throw IllegalArgumentException("「未分类」为系统默认分组名称")
+        val s = requireSession()
+        val now = nowIso()
+        withWriteTransaction(s) {
+            materializeCategoriesCon(s, now)
+            val exists = s.queryOne("SELECT 1 FROM categories WHERE name=?", listOf(clean)) != null
+            if (exists) {
+                if (!allowExisting) throw IllegalArgumentException("该分组已存在")
+            } else {
+                ensureCategoryExistsCon(s, clean, now)
+                bumpRevisionCon(s)
+            }
+        }
+        clean
+    }
+
+    fun renameCategory(oldName: String, newName: String): Int = synchronized(ioLock) {
+        val oldClean = oldName.trim()
+        val newClean = newName.trim()
+        if (newClean.isEmpty()) throw IllegalArgumentException("新分组名称不能为空")
+        if (newClean.length > 60) throw IllegalArgumentException("分组名称不能超过 60 个字")
+        if (newClean == "未分类") throw IllegalArgumentException("「未分类」为系统默认分组名称")
+        val s = requireSession()
+        val now = nowIso()
+        var updatedAcc = 0
+        withWriteTransaction(s) {
+            materializeCategoriesCon(s, now)
+            if (oldClean.isEmpty() || oldClean == "未分类") {
+                val cnt = s.execute(
+                    "UPDATE accounts SET category=?, updated_at=? " +
+                        "WHERE category IS NULL OR TRIM(category)='' OR TRIM(category)='未分类'",
+                    listOf(newClean, now),
+                )
+                val created = ensureCategoryExistsCon(s, newClean, now)
+                if (cnt > 0 || created) bumpRevisionCon(s)
+                updatedAcc = cnt
+                return@withWriteTransaction
+            }
+            if (oldClean == newClean) {
+                updatedAcc = 0
+                return@withWriteTransaction
+            }
+            val oldInCat = s.queryOne("SELECT 1 FROM categories WHERE name=?", listOf(oldClean)) != null
+            val oldInAcc = s.queryOne("SELECT 1 FROM accounts WHERE category=?", listOf(oldClean)) != null
+            if (!oldInCat && !oldInAcc) throw NoSuchElementException("原分组不存在")
+
+            val targetExists = s.queryOne("SELECT 1 FROM categories WHERE name=?", listOf(newClean)) != null
+            if (targetExists) {
+                s.execute("DELETE FROM categories WHERE name=?", listOf(oldClean))
+                val rows = s.query("SELECT name FROM categories ORDER BY sort_order ASC, rowid ASC")
+                rows.forEachIndexed { idx, r ->
+                    s.execute("UPDATE categories SET sort_order=? WHERE name=?", listOf(idx, r.getString("name")))
+                }
+            } else if (oldInCat) {
+                s.execute("UPDATE categories SET name=?, updated_at=? WHERE name=?", listOf(newClean, now, oldClean))
+            } else {
+                ensureCategoryExistsCon(s, newClean, now)
+            }
+            updatedAcc = s.execute(
+                "UPDATE accounts SET category=?, updated_at=? WHERE category=?",
+                listOf(newClean, now, oldClean),
+            )
+            bumpRevisionCon(s)
+        }
+        updatedAcc
+    }
+
+    /**
+     * 安全铁律：删除分组只移除分组名并把组内账号归回「未分类」（category=''），绝不删除任何账号。
+     */
+    fun deleteCategory(name: String): Int = synchronized(ioLock) {
+        val clean = name.trim()
+        if (clean.isEmpty() || clean == "未分类") {
+            throw IllegalArgumentException("「未分类」是默认兜底分组，不能删除")
+        }
+        val s = requireSession()
+        val now = nowIso()
+        var moved = 0
+        withWriteTransaction(s) {
+            materializeCategoriesCon(s, now)
+            val delCnt = s.execute("DELETE FROM categories WHERE name=?", listOf(clean))
+            moved = s.execute("UPDATE accounts SET category='', updated_at=? WHERE category=?", listOf(now, clean))
+            if (delCnt == 0 && moved == 0) {
+                throw NoSuchElementException("分组不存在")
+            }
+            val rows = s.query("SELECT name FROM categories ORDER BY sort_order ASC, rowid ASC")
+            rows.forEachIndexed { idx, r ->
+                s.execute("UPDATE categories SET sort_order=? WHERE name=?", listOf(idx, r.getString("name")))
+            }
+            bumpRevisionCon(s)
+        }
+        moved
+    }
+
+    fun reorderCategories(order: List<String>, uncategorizedIndex: Int? = null): List<String> = synchronized(ioLock) {
+        val cleaned = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (raw in order) {
+            val c = normalizeCategoryInput(raw)
+            if (c.isEmpty() || c in seen) continue
+            if (c.length > 60) throw IllegalArgumentException("分组名称不能超过 60 个字")
+            seen.add(c)
+            cleaned.add(c)
+        }
+        val newUncatStr = uncategorizedIndex?.coerceAtLeast(0)?.toString()
+
+        val s = requireSession()
+        val now = nowIso()
+        var resultOrder: List<String> = emptyList()
+        withWriteTransaction(s) {
+            materializeCategoriesCon(s, now)
+            val curNames = s.query("SELECT name FROM categories ORDER BY sort_order ASC, rowid ASC")
+                .map { it.getString("name") }
+            val curSet = curNames.toSet()
+            val curUncat = getMeta(s, "cat_uncat_index")
+            val finalOrder = ArrayList(cleaned)
+            for (cName in curNames) {
+                if (cName !in seen) finalOrder.add(cName)
+            }
+            val effUncat = newUncatStr ?: curUncat
+            if (finalOrder != curNames || effUncat != curUncat) {
+                finalOrder.forEachIndexed { idx, cname ->
+                    if (cname in curSet) {
+                        s.execute(
+                            "UPDATE categories SET sort_order=?, updated_at=? WHERE name=?",
+                            listOf(idx, now, cname),
+                        )
+                    } else {
+                        s.execute(
+                            "INSERT INTO categories(name, sort_order, created_at, updated_at) VALUES(?,?,?,?)",
+                            listOf(cname, idx, now, now),
+                        )
+                    }
+                }
+                if (effUncat != null) {
+                    setMeta(s, "cat_uncat_index", effUncat)
+                }
+                bumpRevisionCon(s)
+            }
+            resultOrder = finalOrder
+        }
+        resultOrder
+    }
+
+    fun batchSetCategory(accountIds: List<Long>, category: String?): Int = synchronized(ioLock) {
+        val ids = accountIds.filter { it > 0L }.distinct()
+        if (ids.isEmpty()) throw IllegalArgumentException("请先选择至少一个账号")
+        val rawCat = category?.trim().orEmpty()
+        if (rawCat.length > 60) throw IllegalArgumentException("分组名称不能超过 60 个字")
+        val cat = normalizeCategoryInput(rawCat)
+
+        val s = requireSession()
+        val now = nowIso()
+        var updated = 0
+        withWriteTransaction(s) {
+            val placeholders = ids.joinToString(",") { "?" }
+            val matchedCnt = s.queryOne(
+                "SELECT COUNT(*) AS c FROM accounts WHERE id IN ($placeholders)",
+                ids,
+            )?.getInt("c") ?: 0
+            if (matchedCnt == 0) throw NoSuchElementException("未找到所选账号")
+            materializeCategoriesCon(s, now)
+            val catCreated = if (cat.isNotEmpty()) ensureCategoryExistsCon(s, cat, now) else false
+            val args = ArrayList<Any?>().apply {
+                add(cat)
+                add(now)
+                addAll(ids)
+                add(cat)
+            }
+            updated = s.execute(
+                "UPDATE accounts SET category=?, updated_at=? WHERE id IN ($placeholders) AND COALESCE(category, '') != ?",
+                args,
+            )
+            if (updated > 0 || catCreated) {
+                bumpRevisionCon(s)
+            }
+        }
+        updated
+    }
+
+    fun revealPassword(accountId: Long): String? = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val row = s.queryOne("SELECT password_enc FROM accounts WHERE id=?", listOf(accountId)) ?: return@synchronized null
+        VaultCrypto.decryptField(k, row.getStringOrNull("password_enc"))
+    }
+
+    fun revealTotpSecret(accountId: Long): String? = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val row = s.queryOne("SELECT totp_enc FROM accounts WHERE id=?", listOf(accountId)) ?: return@synchronized null
+        val enc = row.getStringOrNull("totp_enc")
+        if (enc.isNullOrEmpty()) "" else VaultCrypto.decryptField(k, enc)
+    }
+
+    fun listTotp(nowSeconds: Double = System.currentTimeMillis() / 1000.0): List<StoredTotpAccount> = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val rows = s.query(
+            "SELECT id, platform, username, url, category, totp_enc, COALESCE(pinned, 0) AS pinned " +
+                "FROM accounts WHERE totp_enc IS NOT NULL AND totp_enc != '' " +
+                "ORDER BY COALESCE(pinned, 0) DESC, platform COLLATE NOCASE",
+        )
+        rows.map { r ->
+            val id = r.getLong("id")
+            val platform = r.getString("platform")
+            val username = r.getStringOrNull("username").orEmpty()
+            val url = r.getStringOrNull("url").orEmpty()
+            val category = r.getStringOrNull("category").orEmpty()
+            val pinned = r.getInt("pinned") != 0
+            try {
+                val secret = VaultCrypto.decryptField(k, r.getStringOrNull("totp_enc"))
+                val meta = TotpEngine.parseTotpSecret(secret)
+                val res = TotpEngine.generateTotp(secret, nowSeconds)
+                StoredTotpAccount(
+                    id = id,
+                    platform = platform,
+                    username = username,
+                    url = url,
+                    category = category,
+                    pinned = pinned,
+                    code = res.code,
+                    remaining = res.remaining,
+                    period = res.period,
+                    digits = res.digits,
+                    algorithm = res.algorithm,
+                    issuer = meta.issuer,
+                    label = meta.label,
+                )
+            } catch (_: Exception) {
+                StoredTotpAccount(
+                    id = id,
+                    platform = platform,
+                    username = username,
+                    url = url,
+                    category = category,
+                    pinned = pinned,
+                    error = "密钥无法解析",
+                )
+            }
+        }
+    }
+
+    fun getCustomFields(accountId: Long): List<CustomFieldItem>? = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val row = s.queryOne("SELECT custom_fields_enc FROM accounts WHERE id=?", listOf(accountId))
+            ?: return@synchronized null
+        val enc = row.getStringOrNull("custom_fields_enc")
+        if (enc.isNullOrEmpty()) return@synchronized emptyList()
+        val plain = VaultCrypto.decryptField(k, enc)
+        try {
+            json.decodeFromString<List<CustomFieldItem>>(plain)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun getHistory(accountId: Long): List<PasswordHistoryItem>? = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        s.queryOne("SELECT 1 FROM accounts WHERE id=?", listOf(accountId)) ?: return@synchronized null
+        val rows = s.query(
+            "SELECT id, password_enc, changed_at FROM password_history WHERE account_id=? ORDER BY id DESC",
+            listOf(accountId),
+        )
+        rows.map { r ->
+            val pw = try {
+                VaultCrypto.decryptField(k, r.getStringOrNull("password_enc"))
+            } catch (_: Exception) {
+                ""
+            }
+            PasswordHistoryItem(
+                id = r.getLong("id"),
+                password = pw,
+                changedAt = r.getString("changed_at"),
+            )
+        }
+    }
+
+    fun deleteHistory(historyId: Long? = null, accountId: Long? = null) = synchronized(ioLock) {
+        val s = requireSession()
+        withWriteTransaction(s) {
+            val cnt = when {
+                historyId != null -> s.execute("DELETE FROM password_history WHERE id=?", listOf(historyId))
+                accountId != null -> s.execute("DELETE FROM password_history WHERE account_id=?", listOf(accountId))
+                else -> 0
+            }
+            if (cnt > 0) bumpRevisionCon(s)
+        }
+    }
+
+    fun buildGraphAndAudit(today: LocalDate = LocalDate.now()): VaultSnapshot = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+
+        val accRows = s.query(
+            "SELECT id, platform, username, url, category, note, created_at, updated_at, " +
+                "COALESCE(pinned, 0) AS pinned, password_enc, " +
+                "(totp_enc IS NOT NULL AND totp_enc != '') AS has_totp, " +
+                "(custom_fields_enc IS NOT NULL AND custom_fields_enc != '') AS has_custom_fields, " +
+                "(SELECT COUNT(*) FROM password_history ph WHERE ph.account_id = accounts.id) AS history_count " +
+                "FROM accounts ORDER BY COALESCE(pinned, 0) DESC, platform COLLATE NOCASE",
+        )
+        val identities = s.query("SELECT * FROM identities ORDER BY kind, value").map { r ->
+            IdentityItem(
+                id = r.getLong("id"),
+                kind = r.getString("kind"),
+                value = r.getString("value"),
+                label = r.getStringOrNull("label").orEmpty(),
+                ownership = r.getString("ownership"),
+                ownerNote = r.getStringOrNull("owner_note").orEmpty(),
+                note = r.getStringOrNull("note").orEmpty(),
+                createdAt = r.getStringOrNull("created_at").orEmpty(),
+                updatedAt = r.getStringOrNull("updated_at").orEmpty(),
+            )
+        }
+        val links = s.query("SELECT account_id, identity_id, relation FROM links").map { r ->
+            LinkItem(
+                accountId = r.getLong("account_id"),
+                identityId = r.getLong("identity_id"),
+                relation = r.getString("relation"),
+            )
+        }
+        val (orderedCategories, uncatIndex) = readOrderedCategoriesCon(s)
+        val pmCfg = normalizePrivacyMaskConfig(getMeta(s, "privacy_mask_config"), strict = false)
+
+        val identityMap = identities.associateBy { it.id }
+        val linksByAcc = linkedMapOf<Long, MutableList<Long>>()
+        val linkedIdentIds = HashSet<Long>()
+        for (l in links) {
+            linksByAcc.getOrPut(l.accountId) { ArrayList() }.add(l.identityId)
+            linkedIdentIds.add(l.identityId)
+        }
+
+        val hashGroups = linkedMapOf<String, MutableList<Long>>()
+        val accounts = ArrayList<AccountSummary>(accRows.size)
+        val evalCache = linkedMapOf<Long, com.pwgraph.android.core.model.PasswordEvaluation>()
+
+        for (r in accRows) {
+            val id = r.getLong("id")
+            val pwEnc = r.getStringOrNull("password_enc")
+            val hasPw = !pwEnc.isNullOrEmpty()
+            val summary = AccountSummary(
+                id = id,
+                platform = r.getString("platform"),
+                username = r.getStringOrNull("username").orEmpty(),
+                url = r.getStringOrNull("url").orEmpty(),
+                category = r.getStringOrNull("category").orEmpty(),
+                note = r.getStringOrNull("note").orEmpty(),
+                createdAt = r.getStringOrNull("created_at").orEmpty(),
+                updatedAt = r.getStringOrNull("updated_at").orEmpty(),
+                pinned = r.getInt("pinned") != 0,
+                hasPassword = hasPw,
+                hasTotp = r.getInt("has_totp") != 0,
+                hasCustomFields = r.getInt("has_custom_fields") != 0,
+                historyCount = r.getInt("history_count"),
+            )
+            accounts.add(summary)
+
+            if (hasPw) {
+                val plain = try {
+                    VaultCrypto.decryptField(k, pwEnc)
+                } catch (_: Exception) {
+                    ""
+                }
+                if (plain.isNotEmpty()) {
+                    val digest = VaultCrypto.sha256Hex(plain)
+                    hashGroups.getOrPut(digest) { ArrayList() }.add(id)
+                    evalCache[id] = PasswordTools.evaluatePassword(plain)
+                } else {
+                    evalCache[id] = PasswordTools.evaluatePassword("")
+                }
+            } else {
+                evalCache[id] = PasswordTools.evaluatePassword("")
+            }
+        }
+
+        val sortedReuseEntries = hashGroups.entries
+            .filter { it.value.size >= 2 }
+            .sortedWith(compareByDescending<Map.Entry<String, MutableList<Long>>> { it.value.size }.thenBy { it.value.first() })
+
+        val reusedGroups = ArrayList<ReusedGroup>(sortedReuseEntries.size)
+        val reusedMap = linkedMapOf<Long, Int>()
+        sortedReuseEntries.forEachIndexed { index, entry ->
+            val gid = index + 1
+            val aids = entry.value.toList()
+            reusedGroups.add(ReusedGroup(groupId = gid, accountIds = aids, count = aids.size))
+            for (aid in aids) {
+                reusedMap[aid] = aids.size
+            }
+        }
+
+        val accountHealth = linkedMapOf<Long, AccountHealthItem>()
+        var weakAccounts = 0
+        var missingPwAccounts = 0
+        var unlinkedAccounts = 0
+        var otherIdentityAccounts = 0
+        var totpAccounts = 0
+        var pinnedAccounts = 0
+
+        for (a in accounts) {
+            val ev = evalCache[a.id]!!
+            val issues = ArrayList<String>()
+            if (!a.hasPassword || ev.level == "missing") {
+                issues.add("missing_pw")
+                missingPwAccounts++
+            } else if (ev.score <= 2) {
+                issues.add("weak")
+                weakAccounts++
+            }
+
+            val reusedCnt = reusedMap[a.id] ?: 0
+            if (reusedCnt >= 2) issues.add("reused")
+
+            val boundIds = linksByAcc[a.id].orEmpty()
+            if (boundIds.isEmpty()) {
+                issues.add("no_identity")
+                unlinkedAccounts++
+            } else if (boundIds.any { identityMap[it]?.ownership == "other" }) {
+                issues.add("other_identity")
+                otherIdentityAccounts++
+            }
+
+            val dateStr = (a.updatedAt.ifEmpty { a.createdAt }).take(10)
+            if (dateStr.length == 10 && a.hasPassword) {
+                try {
+                    val dt = LocalDate.parse(dateStr)
+                    if (ChronoUnit.DAYS.between(dt, today) > 365L) {
+                        issues.add("stale")
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            if (a.hasTotp) totpAccounts++
+            if (a.pinned) pinnedAccounts++
+
+            accountHealth[a.id] = AccountHealthItem(
+                score = ev.score,
+                level = ev.level,
+                strengthIssues = ev.issues,
+                issues = issues,
+                reusedCount = reusedCnt,
+            )
+        }
+
+        val total = accounts.size
+        val reusedAccounts = reusedMap.size
+        val healthScore = if (total == 0) {
+            100
+        } else {
+            val penalty = (reusedAccounts.toDouble() / total) * 42.0 +
+                (weakAccounts.toDouble() / total) * 28.0 +
+                (missingPwAccounts.toDouble() / total) * 24.0 +
+                (unlinkedAccounts.toDouble() / total) * 6.0
+            val bonus = (totpAccounts.toDouble() / total) * 8.0
+            (100.0 - penalty + bonus).roundToInt().coerceIn(0, 100)
+        }
+
+        val idleIdentities = identities.count { it.id !in linkedIdentIds }
+
+        return@synchronized VaultSnapshot(
+            accounts = accounts,
+            identities = identities,
+            links = links,
+            categories = orderedCategories,
+            uncategorizedIndex = uncatIndex,
+            privacyMaskConfig = pmCfg,
+            audit = AuditReport(
+                summary = AuditSummary(
+                    healthScore = healthScore,
+                    totalAccounts = total,
+                    totalIdentities = identities.size,
+                    totalLinks = links.size,
+                    reusedAccounts = reusedAccounts,
+                    reusedGroupsCount = reusedGroups.size,
+                    weakAccounts = weakAccounts,
+                    missingPwAccounts = missingPwAccounts,
+                    unlinkedAccounts = unlinkedAccounts,
+                    otherIdentityAccounts = otherIdentityAccounts,
+                    totpAccounts = totpAccounts,
+                    pinnedAccounts = pinnedAccounts,
+                    idleIdentities = idleIdentities,
+                ),
+                reusedGroups = reusedGroups,
+                accountHealth = accountHealth,
+            ),
+        )
+    }
+
+    fun exportPlainJson(): String = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val accRows = s.query("SELECT * FROM accounts ORDER BY id")
+        val idRows = s.query("SELECT * FROM identities ORDER BY id")
+        val lnkRows = s.query("SELECT * FROM links")
+        val (orderedCategories, _) = readOrderedCategoriesCon(s)
+        val pmCfg = normalizePrivacyMaskConfig(getMeta(s, "privacy_mask_config"), strict = false)
+
+        val root = buildJsonObject {
+            put("version", 2)
+            put("exported_at", nowIso())
+            put(
+                "accounts",
+                buildJsonArray {
+                    for (r in accRows) {
+                        val pw = VaultCrypto.decryptField(k, r.getStringOrNull("password_enc"))
+                        val totpEnc = r.getStringOrNull("totp_enc")
+                        val totpSecret = if (!totpEnc.isNullOrEmpty()) VaultCrypto.decryptField(k, totpEnc) else ""
+                        val cfEnc = r.getStringOrNull("custom_fields_enc")
+                        val cfElement: JsonElement = if (!cfEnc.isNullOrEmpty()) {
+                            try {
+                                json.parseToJsonElement(VaultCrypto.decryptField(k, cfEnc)).jsonArray
+                            } catch (_: Exception) {
+                                JsonArray(emptyList())
+                            }
+                        } else {
+                            JsonArray(emptyList())
+                        }
+                        add(
+                            buildJsonObject {
+                                put("id", r.getLong("id"))
+                                put("platform", r.getString("platform"))
+                                put("username", r.getStringOrNull("username").orEmpty())
+                                put("url", r.getStringOrNull("url").orEmpty())
+                                put("category", r.getStringOrNull("category").orEmpty())
+                                put("note", r.getStringOrNull("note").orEmpty())
+                                put("pinned", r.getInt("pinned"))
+                                put("created_at", r.getStringOrNull("created_at").orEmpty())
+                                put("updated_at", r.getStringOrNull("updated_at").orEmpty())
+                                put("password", pw)
+                                put("totp_secret", totpSecret)
+                                put("custom_fields", cfElement)
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "identities",
+                buildJsonArray {
+                    for (r in idRows) {
+                        add(
+                            buildJsonObject {
+                                put("id", r.getLong("id"))
+                                put("kind", r.getString("kind"))
+                                put("value", r.getString("value"))
+                                put("label", r.getStringOrNull("label").orEmpty())
+                                put("ownership", r.getString("ownership"))
+                                put("owner_note", r.getStringOrNull("owner_note").orEmpty())
+                                put("note", r.getStringOrNull("note").orEmpty())
+                                put("created_at", r.getStringOrNull("created_at").orEmpty())
+                                put("updated_at", r.getStringOrNull("updated_at").orEmpty())
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "links",
+                buildJsonArray {
+                    for (r in lnkRows) {
+                        add(
+                            buildJsonObject {
+                                put("account_id", r.getLong("account_id"))
+                                put("identity_id", r.getLong("identity_id"))
+                                put("relation", r.getString("relation"))
+                            },
+                        )
+                    }
+                },
+            )
+            put("categories", buildJsonArray { orderedCategories.forEach { add(JsonPrimitive(it)) } })
+            put("privacy_mask_config", privacyMaskConfigJson(pmCfg))
+        }
+        Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), root)
+    }
+
+    fun importPlainJson(rawJson: String, mode: String = "merge"): PlainImportStats = synchronized(ioLock) {
+        val obj = try {
+            json.parseToJsonElement(rawJson).jsonObject
+        } catch (e: Exception) {
+            throw IllegalArgumentException("导入文件不是有效 JSON", e)
+        }
+        val rawAccounts = obj["accounts"] as? JsonArray
+            ?: throw IllegalArgumentException("导入文件缺少 accounts 数组")
+        val rawIdentities = obj["identities"] as? JsonArray ?: JsonArray(emptyList())
+        val rawLinks = obj["links"] as? JsonArray ?: JsonArray(emptyList())
+        val rawCategories = obj["categories"] as? JsonArray ?: JsonArray(emptyList())
+        val rawPmCfg = obj["privacy_mask_config"] as? JsonObject
+
+        val s = requireSession()
+        val k = requireKey()
+        val today = todayIso()
+        val now = nowIso()
+
+        var addedIdentities = 0
+        var addedAccounts = 0
+        var skippedAccounts = 0
+        var addedLinks = 0
+        var addedCategories = 0
+        var importedPm = false
+
+        val oldIdToNewIdent = HashMap<Long, Long>()
+        val oldIdToNewAcc = HashMap<Long, Long>()
+
+        withWriteTransaction(s) {
+            materializeCategoriesCon(s, now)
+            if (rawPmCfg != null && getMeta(s, "privacy_mask_config").isNullOrEmpty()) {
+                val normPm = normalizePrivacyMaskConfig(rawPmCfg.toString(), strict = false)
+                setMeta(s, "privacy_mask_config", encodePrivacyMaskConfig(normPm))
+                importedPm = true
+            }
+            for (el in rawCategories) {
+                val cName = normalizeCategoryInput(el.jsonPrimitive.content)
+                if (cName.isNotEmpty() && cName.length <= 60) {
+                    if (ensureCategoryExistsCon(s, cName, now)) addedCategories++
+                }
+            }
+
+            val existingIdents = HashMap<Pair<String, String>, Long>()
+            for (r in s.query("SELECT id, kind, value FROM identities")) {
+                existingIdents[r.getString("kind") to r.getString("value").trim().lowercase()] = r.getLong("id")
+            }
+
+            for (el in rawIdentities) {
+                val ident = el as? JsonObject ?: continue
+                val kind = ident.str("kind").ifEmpty { "email" }
+                val value = ident.str("value")
+                if (value.isEmpty()) continue
+                val keyPair = kind to value.lowercase()
+                val newIid = existingIdents[keyPair] ?: run {
+                    val inserted = s.insert(
+                        "INSERT INTO identities(kind,value,label,ownership,owner_note,note,created_at,updated_at) " +
+                            "VALUES(?,?,?,?,?,?,?,?)",
+                        listOf(
+                            kind,
+                            value,
+                            ident.str("label"),
+                            ident.str("ownership").ifEmpty { "self" },
+                            ident.str("owner_note"),
+                            ident.str("note"),
+                            ident.str("created_at").ifEmpty { today },
+                            ident.str("updated_at").ifEmpty { now },
+                        ),
+                    )
+                    existingIdents[keyPair] = inserted
+                    addedIdentities++
+                    inserted
+                }
+                val oldId = ident["id"]?.jsonPrimitive?.longOrNull
+                if (oldId != null) oldIdToNewIdent[oldId] = newIid
+            }
+
+            val existingAccs = HashMap<Pair<String, String>, Long>()
+            for (r in s.query("SELECT id, platform, username FROM accounts")) {
+                val p = r.getString("platform").trim().lowercase()
+                val u = r.getStringOrNull("username").orEmpty().trim().lowercase()
+                existingAccs[p to u] = r.getLong("id")
+            }
+
+            for (el in rawAccounts) {
+                val acc = el as? JsonObject ?: continue
+                val platform = acc.str("platform")
+                if (platform.isEmpty()) continue
+                val username = acc.str("username")
+                val pair = platform.lowercase() to username.lowercase()
+                val oldId = acc["id"]?.jsonPrimitive?.longOrNull
+                if (mode == "merge" && existingAccs.containsKey(pair)) {
+                    if (oldId != null) oldIdToNewAcc[oldId] = existingAccs[pair]!!
+                    skippedAccounts++
+                    continue
+                }
+
+                val pwPlain = acc.rawStr("password")
+                val totpPlain = acc.str("totp_secret")
+                val totpEnc = if (totpPlain.isNotEmpty()) {
+                    try {
+                        TotpEngine.parseTotpSecret(totpPlain)
+                        VaultCrypto.encryptField(k, totpPlain)
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                val cfArr = acc["custom_fields"] as? JsonArray
+                val cfEnc = if (cfArr != null && cfArr.isNotEmpty()) {
+                    VaultCrypto.encryptField(k, cfArr.toString())
+                } else {
+                    null
+                }
+                val accCat = normalizeCategoryInput(acc.str("category"))
+                if (accCat.isNotEmpty() && accCat.length <= 60) {
+                    if (ensureCategoryExistsCon(s, accCat, now)) addedCategories++
+                }
+                val pinnedInt = if ((acc["pinned"]?.jsonPrimitive?.intOrNull ?: 0) != 0 ||
+                    (acc["pinned"]?.jsonPrimitive?.booleanOrNull == true)
+                ) {
+                    1
+                } else {
+                    0
+                }
+
+                val newAid = s.insert(
+                    "INSERT INTO accounts(platform,username,password_enc,url,category,note,pinned,totp_enc,custom_fields_enc,created_at,updated_at) " +
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    listOf(
+                        platform,
+                        username,
+                        if (pwPlain.isNotEmpty()) VaultCrypto.encryptField(k, pwPlain) else null,
+                        acc.str("url"),
+                        accCat,
+                        acc.str("note"),
+                        pinnedInt,
+                        totpEnc,
+                        cfEnc,
+                        acc.str("created_at").ifEmpty { today },
+                        acc.str("updated_at").ifEmpty { now },
+                    ),
+                )
+                existingAccs[pair] = newAid
+                addedAccounts++
+                if (oldId != null) oldIdToNewAcc[oldId] = newAid
+            }
+
+            for (el in rawLinks) {
+                val lnk = el as? JsonObject ?: continue
+                val oldAid = lnk["account_id"]?.jsonPrimitive?.longOrNull ?: continue
+                val oldIid = lnk["identity_id"]?.jsonPrimitive?.longOrNull ?: continue
+                val newAid = oldIdToNewAcc[oldAid] ?: continue
+                val newIid = oldIdToNewIdent[oldIid] ?: continue
+                val rel = lnk.str("relation").ifEmpty { "bound" }
+                addedLinks += s.execute(
+                    "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
+                    listOf(newAid, newIid, rel),
+                )
+            }
+
+            if (addedAccounts > 0 || addedIdentities > 0 || addedLinks > 0 || addedCategories > 0 || importedPm) {
+                bumpRevisionCon(s)
+            }
+        }
+
+        PlainImportStats(
+            addedAccounts = addedAccounts,
+            skippedAccounts = skippedAccounts,
+            addedIdentities = addedIdentities,
+            addedLinks = addedLinks,
+            addedCategories = addedCategories,
+        )
+    }
+
+    // ---------- 内部事务与存储细节 ----------
+
+    private fun requireSession(): SqlSession = memSession ?: throw IllegalStateException("密码库已锁定")
+
+    private fun requireKey(): ByteArray = keyBytes ?: throw IllegalStateException("密码库已锁定")
+
+    private inline fun withWriteTransaction(session: SqlSession, block: () -> Unit) {
+        val before = session.totalChanges()
+        session.beginTransaction()
+        try {
+            block()
+            session.setTransactionSuccessful()
+        } finally {
+            session.endTransaction()
+        }
+        if (session.totalChanges() != before) {
+            flushLocked()
+        }
+    }
+
+    private fun flushLocked() {
+        val s = memSession ?: return
+        val k = keyBytes ?: return
+        s.execute("DELETE FROM meta WHERE key IN ('hint', 'hint_positions')")
+        val extractedHeader = extractHeaderMeta(s)
+        val sqliteBytes = s.serializeBytes()
+        val blob = VaultCrypto.buildPwv1Bytes(extractedHeader, sqliteBytes, k)
+        atomicWriteBytes(blob)
+        headerMeta = extractedHeader.toMutableMap()
+    }
+
+    private fun extractHeaderMeta(session: SqlSession): Map<String, String> {
+        val rows = session.query("SELECT key, value FROM meta")
+        val out = linkedMapOf<String, String>()
+        for (r in rows) {
+            val k = r.getString("key")
+            val v = r.getStringOrNull("value")
+            if (v != null && k in VaultCrypto.PUBLIC_HEADER_META_KEYS) {
+                out[k] = v
+            }
+        }
+        return out
+    }
+
+    private fun mountPwv1Con(session: SqlSession, rawHeader: Map<String, String>): Map<String, String> {
+        session.beginTransaction()
+        try {
+            for ((mk, mv) in rawHeader) {
+                if (mk !in VaultCrypto.PUBLIC_HEADER_META_KEYS && mk !in VaultCrypto.DEPRECATED_META_KEYS) {
+                    session.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?,?)", listOf(mk, mv))
+                }
+            }
+            val wipeKeys = (VaultCrypto.PUBLIC_HEADER_META_KEYS + VaultCrypto.DEPRECATED_META_KEYS).toList()
+            val placeholders = wipeKeys.joinToString(",") { "?" }
+            session.execute("DELETE FROM meta WHERE key IN ($placeholders)", wipeKeys)
+            val publicHeader = linkedMapOf<String, String>()
+            for ((mk, mv) in rawHeader) {
+                if (mk in VaultCrypto.PUBLIC_HEADER_META_KEYS) {
+                    publicHeader[mk] = mv
+                    session.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", listOf(mk, mv))
+                }
+            }
+            session.setTransactionSuccessful()
+            return publicHeader
+        } finally {
+            session.endTransaction()
+        }
+    }
+
+    private fun verifyPwv1Roundtrip(
+        blob: ByteArray,
+        key: ByteArray,
+        expectedAccounts: Int,
+        expectedIdentities: Int,
+    ) {
+        val parts = VaultCrypto.parsePwv1Bytes(blob)
+        val sqliteBytes = VaultCrypto.decryptPwv1Payload(key, parts.nonce, parts.ciphertext)
+        sqlEngine.openFromBytes(sqliteBytes).use { check ->
+            val gotAcc = check.queryOne("SELECT COUNT(*) AS c FROM accounts")?.getInt("c") ?: -1
+            val gotId = check.queryOne("SELECT COUNT(*) AS c FROM identities")?.getInt("c") ?: -1
+            if (gotAcc != expectedAccounts || gotId != expectedIdentities) {
+                throw IllegalStateException("迁移自检未通过，已中止覆盖原库")
+            }
+        }
+    }
+
+    private fun ensureSchema(session: SqlSession) {
+        session.exec(
+            """
+            CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS identities(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              kind TEXT NOT NULL DEFAULT 'email',
+              value TEXT NOT NULL,
+              label TEXT,
+              ownership TEXT NOT NULL DEFAULT 'self',
+              owner_note TEXT,
+              note TEXT
+            );
+            CREATE TABLE IF NOT EXISTS accounts(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              platform TEXT NOT NULL,
+              username TEXT,
+              password_enc TEXT,
+              url TEXT,
+              category TEXT,
+              note TEXT
+            );
+            CREATE TABLE IF NOT EXISTS links(
+              account_id INTEGER NOT NULL,
+              identity_id INTEGER NOT NULL,
+              relation TEXT NOT NULL DEFAULT 'bound',
+              PRIMARY KEY(account_id, identity_id)
+            );
+            CREATE TABLE IF NOT EXISTS password_history(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              account_id INTEGER NOT NULL,
+              password_enc TEXT NOT NULL,
+              changed_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS categories(
+              name TEXT PRIMARY KEY,
+              sort_order INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT,
+              updated_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_pw_hist_acc ON password_history(account_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_links_acc ON links(account_id);
+            CREATE INDEX IF NOT EXISTS idx_links_ident ON links(identity_id);
+            """.trimIndent(),
+        )
+        val accCols = session.query("PRAGMA table_info(accounts)").map { it.getString("name") }.toSet()
+        for ((col, def) in listOf(
+            "created_at" to "TEXT",
+            "updated_at" to "TEXT",
+            "pinned" to "INTEGER NOT NULL DEFAULT 0",
+            "totp_enc" to "TEXT",
+            "custom_fields_enc" to "TEXT",
+        )) {
+            if (col !in accCols) {
+                session.exec("ALTER TABLE accounts ADD COLUMN $col $def")
+            }
+        }
+        val idCols = session.query("PRAGMA table_info(identities)").map { it.getString("name") }.toSet()
+        for ((col, def) in listOf("created_at" to "TEXT", "updated_at" to "TEXT")) {
+            if (col !in idCols) {
+                session.exec("ALTER TABLE identities ADD COLUMN $col $def")
+            }
+        }
+    }
+
+    private fun recordPasswordHistory(session: SqlSession, accountId: Long, oldEnc: String?) {
+        if (oldEnc.isNullOrEmpty()) return
+        session.execute(
+            "INSERT INTO password_history(account_id, password_enc, changed_at) VALUES(?,?,?)",
+            listOf(accountId, oldEnc, nowIso()),
+        )
+        session.execute(
+            "DELETE FROM password_history WHERE account_id=? AND id NOT IN (" +
+                "SELECT id FROM password_history WHERE account_id=? ORDER BY id DESC LIMIT ?)",
+            listOf(accountId, accountId, MAX_HISTORY_PER_ACCOUNT),
+        )
+    }
+
+    private fun bumpRevisionCon(session: SqlSession) {
+        val rev = getMeta(session, "vault_rev")?.toIntOrNull() ?: 0
+        val histRaw = getMeta(session, "vault_edit_history") ?: "[]"
+        val hist = try {
+            Json.parseToJsonElement(histRaw).jsonArray
+                .mapNotNull { it.jsonPrimitive.content.takeIf { s -> s.isNotEmpty() } }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val editId = VaultCrypto.randomHex(6)
+        val nextHist = hist.takeLast(49) + editId
+        setMeta(session, "vault_rev", (rev + 1).toString())
+        setMeta(session, "vault_updated_at", utcNowIso())
+        setMeta(session, "vault_edit_id", editId)
+        setMeta(
+            session,
+            "vault_edit_history",
+            buildJsonArray { nextHist.forEach { add(JsonPrimitive(it)) } }.toString(),
+        )
+    }
+
+    private fun materializeCategoriesCon(session: SqlSession, now: String) {
+        val existing = session.query("SELECT name FROM categories").map { it.getString("name") }.toSet()
+        val rows = session.query(
+            "SELECT TRIM(category) AS cat, COUNT(*) AS cnt " +
+                "FROM accounts " +
+                "WHERE category IS NOT NULL AND TRIM(category) != '' AND TRIM(category) != '未分类' " +
+                "GROUP BY TRIM(category) " +
+                "ORDER BY cnt DESC, cat COLLATE NOCASE ASC",
+        )
+        val missing = rows.map { it.getString("cat") }.filter { it !in existing }
+        if (missing.isEmpty()) return
+        val maxOrder = session.queryOne("SELECT COALESCE(MAX(sort_order), -1) AS m FROM categories")?.getInt("m") ?: -1
+        var nextOrder = maxOrder + 1
+        for (cat in missing) {
+            session.execute(
+                "INSERT OR IGNORE INTO categories(name, sort_order, created_at, updated_at) VALUES(?,?,?,?)",
+                listOf(cat, nextOrder, now, now),
+            )
+            nextOrder++
+        }
+    }
+
+    private fun ensureCategoryExistsCon(session: SqlSession, name: String, now: String): Boolean {
+        val clean = normalizeCategoryInput(name)
+        if (clean.isEmpty()) return false
+        if (session.queryOne("SELECT 1 FROM categories WHERE name=?", listOf(clean)) != null) return false
+        val maxOrder = session.queryOne("SELECT COALESCE(MAX(sort_order), -1) AS m FROM categories")?.getInt("m") ?: -1
+        session.execute(
+            "INSERT INTO categories(name, sort_order, created_at, updated_at) VALUES(?,?,?,?)",
+            listOf(clean, maxOrder + 1, now, now),
+        )
+        return true
+    }
+
+    private fun readOrderedCategoriesCon(session: SqlSession): Pair<List<String>, Int?> {
+        val hasTbl = session.queryOne(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='categories'",
+        ) != null
+        val saved = if (hasTbl) {
+            session.query("SELECT name FROM categories ORDER BY sort_order ASC, rowid ASC")
+                .map { it.getString("name") }
+                .filter { it.isNotEmpty() && it != "未分类" }
+        } else {
+            emptyList()
+        }
+        val savedSet = saved.toSet()
+        val accRows = session.query(
+            "SELECT TRIM(category) AS cat, COUNT(*) AS cnt " +
+                "FROM accounts " +
+                "WHERE category IS NOT NULL AND TRIM(category) != '' AND TRIM(category) != '未分类' " +
+                "GROUP BY TRIM(category)",
+        )
+        val extra = accRows
+            .map { it.getString("cat") to it.getInt("cnt") }
+            .filter { it.first !in savedSet }
+            .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first.lowercase() })
+            .map { it.first }
+        val ordered = saved + extra
+        val uncatRaw = getMeta(session, "cat_uncat_index")?.trim()
+        val uncatIdx = uncatRaw?.toIntOrNull()?.takeIf { it >= 0 }
+        return ordered to uncatIdx
+    }
+
+    private fun privacyMaskConfigJson(cfg: PrivacyMaskConfig): JsonObject = buildJsonObject {
+        put("default_on", cfg.defaultOn)
+        put(
+            "fields",
+            buildJsonObject {
+                put("username", cfg.fields.username)
+                put("identities", cfg.fields.identities)
+                put("url", cfg.fields.url)
+                put("platform", cfg.fields.platform)
+                put("category", cfg.fields.category)
+            },
+        )
+    }
+
+    private fun encodePrivacyMaskConfig(cfg: PrivacyMaskConfig): String =
+        privacyMaskConfigJson(cfg).toString()
+
+    private fun atomicWriteBytes(blob: ByteArray) {
+        val parent = dbFile.absoluteFile.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val tmpFile = File(parent, "${dbFile.name}.${VaultCrypto.randomHex(6)}.swap")
+        try {
+            java.io.FileOutputStream(tmpFile).use { fos ->
+                fos.write(blob)
+                fos.flush()
+                fos.fd.sync()
+            }
+            replaceWithRetry(tmpFile, dbFile)
+        } finally {
+            if (tmpFile.exists()) {
+                tmpFile.delete()
+            }
+        }
+    }
+
+    private fun replaceWithRetry(src: File, dst: File) {
+        for (attempt in 0 until 5) {
+            if (src.renameTo(dst)) return
+            if (dst.exists() && dst.delete() && src.renameTo(dst)) return
+            if (attempt < 4) Thread.sleep(50)
+        }
+        src.copyTo(dst, overwrite = true)
+        src.delete()
+    }
+
+    private fun secureUnlink(file: File) {
+        if (!file.isFile) return
+        try {
+            val len = file.length().coerceAtMost(4L * 1024L * 1024L).toInt()
+            if (len > 0) {
+                RandomAccessFile(file, "rw").use { raf ->
+                    raf.seek(0)
+                    raf.write(ByteArray(len))
+                    raf.fd.sync()
+                }
+            }
+            file.delete()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun nowIso(): String = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"))
+    private fun todayIso(): String = LocalDate.now().toString()
+    private fun utcNowIso(): String = Instant.now().atOffset(ZoneOffset.UTC)
+        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'"))
+
+    private fun JsonObject.str(key: String): String =
+        (this[key] as? JsonPrimitive)?.takeIf { it.content != "null" }?.content?.trim().orEmpty()
+
+    private fun JsonObject.rawStr(key: String): String =
+        (this[key] as? JsonPrimitive)?.takeIf { it.content != "null" }?.content.orEmpty()
+}

@@ -1,0 +1,4576 @@
+/* pwgraph 本地密码本与关系图谱 - 前端交互主模块 */
+
+const ICONS = {
+  copy: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  check: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+  eye: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+  eyeOff: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
+  star: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+  starFill: '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" stroke="currentColor" stroke-width="1.5"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+  graph: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><line x1="8.5" y1="7.5" x2="10.8" y2="15.3"/><line x1="15.5" y1="7.5" x2="13.2" y2="15.3"/><line x1="9" y1="6" x2="15" y2="6"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>',
+  link: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+  sun: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+  all: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+  ident: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+  key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  grip: '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><circle cx="5" cy="4" r="1.2"/><circle cx="11" cy="4" r="1.2"/><circle cx="5" cy="8" r="1.2"/><circle cx="11" cy="8" r="1.2"/><circle cx="5" cy="12" r="1.2"/><circle cx="11" cy="12" r="1.2"/></svg>',
+};
+
+const $ = (s, r = document) => r.querySelector(s);
+const CLIENT_ID = (crypto.randomUUID ? crypto.randomUUID() : ("c_" + Math.random().toString(36).slice(2) + Date.now()));
+const syncChan = (typeof BroadcastChannel !== "undefined") ? new BroadcastChannel("pwgraph_sync") : null;
+function broadcastSync(type) {
+  if (!syncChan) return;
+  try { syncChan.postMessage({ type, sender: CLIENT_ID }); } catch (e) {}
+}
+
+function normalizeLayoutPref(raw) {
+  return ["cards", "treemap", "matrix"].includes(raw) ? "matrix" : "list";
+}
+
+const DEFAULT_MASK_FIELDS = {
+  username: true,
+  identities: true,
+  url: false,
+  platform: false,
+  category: false,
+};
+
+const MASK_FIELD_DEFS = [
+  { key: "username", label: "账号 / 用户名", tip: "登录名、邮箱账号等敏感标识" },
+  { key: "identities", label: "绑定手机 / 邮箱", tip: "关联的手机号、邮箱地址及身份备注" },
+  { key: "url", label: "网址域名", tip: "网站地址或后台域名" },
+  { key: "platform", label: "平台名与图标", tip: "如 GitHub、银行名等（默认不遮蔽）" },
+  { key: "category", label: "分类名称", tip: "侧边栏与卡片分组名（默认不遮蔽）" },
+];
+
+function normalizeMaskFields(raw) {
+  const src = (raw && typeof raw === "object") ? raw : {};
+  const out = {};
+  for (const [k, dv] of Object.entries(DEFAULT_MASK_FIELDS)) {
+    out[k] = src[k] === undefined ? dv : !!src[k];
+  }
+  if (!Object.values(out).some(Boolean)) {
+    return { ...DEFAULT_MASK_FIELDS };
+  }
+  return out;
+}
+
+function syncMaskAttrsOnApp() {
+  const appEl = $("#app");
+  if (!appEl) return;
+  for (const { key } of MASK_FIELD_DEFS) {
+    appEl.dataset["mask" + key.charAt(0).toUpperCase() + key.slice(1)] = state.maskFields[key] ? "1" : "0";
+  }
+}
+
+const state = {
+  accounts: [],
+  identities: [],
+  links: [],
+  categories: [],
+  uncategorizedIndex: null,
+  audit: { summary: {}, reused_groups: [], account_health: {} },
+  nav: "all",          // 'all' | 'pinned' | 'verifier' | 'graph' | 'identities' | 'audit'
+  layout: normalizeLayoutPref(localStorage.getItem("pwgraph_layout")), // 'list' | 'matrix'
+  sortBy: localStorage.getItem("pwgraph_sort") || "platform",
+  catFilter: "",
+  identFilter: "all",
+  onlyIssues: false,
+  sel: null,           // { type: 'account'|'identity', id: number }
+  selectedIds: new Set(),
+  privacyDefaultOn: true,
+  maskFields: { ...DEFAULT_MASK_FIELDS },
+  privacyMask: true,   // 刚解锁打开默认开启毛玻璃遮罩，防止屏幕或截图泄露
+  _justEntered: false,
+  revealedAccountIds: new Set(),
+  revealedIdentityIds: new Set(),
+  query: "",
+  gateMode: null,
+  status: null,
+  csrfToken: "",
+  pending: 0,
+  syncDirty: false,
+  syncDir: "",
+  theme: localStorage.getItem("pwgraph_theme") || "light",
+  graphHops: 2,
+  graphFilter: "all",  // 'all' | 'email' | 'phone' | 'other' | 'reuse'
+  initPwMode: "single", // 'single' | 'words'
+};
+
+let network = null;
+let nodesDS = null;
+let edgesDS = null;
+let focusNode = null;
+let _graphSig = "";
+let keyfileData = null;
+let unlockKeyfileData = null;
+let initWordCount = 4;
+let gateWordMode = false;
+let totpTimer = null;
+let totpGen = 0;
+let detailRefreshHook = null;
+// 后台不刷新验证码（省电、不白拉）；回到前台立刻补一次，避免把过期码当有效码用。
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (typeof detailRefreshHook === "function") detailRefreshHook();
+  if (verifierTimer) {
+    vfRefreshStored();
+    if (vfPreviewData) vfRunPreview(false);
+  }
+});
+let clipboardTimer = null;
+let clipboardCountdown = 0;
+let clipboardNative = false;
+let _suppressBlurShield = false;
+
+function isBlurGuardEnabled() {
+  try { return localStorage.getItem("pw_blur_guard") !== "0"; } catch (e) { return true; }
+}
+function setBlurGuardEnabled(on) {
+  try { localStorage.setItem("pw_blur_guard", on ? "1" : "0"); } catch (e) {}
+}
+function setPrivacyShield(show) {
+  const el = $("#privacy-shield");
+  if (!el) return;
+  if (!show) {
+    el.hidden = true;
+    return;
+  }
+  const appEl = $("#app");
+  if (!appEl || appEl.hidden || !isBlurGuardEnabled() || _suppressBlurShield) return;
+  el.hidden = false;
+}
+window.addEventListener("blur", () => setPrivacyShield(true));
+window.addEventListener("focus", () => setPrivacyShield(false));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") setPrivacyShield(true);
+  else if (document.visibilityState === "visible" && document.hasFocus()) setPrivacyShield(false);
+});
+
+const _params = new URLSearchParams(location.search);
+if (["graph", "verifier", "identities", "audit"].includes(_params.get("view"))) state.nav = _params.get("view");
+let _initSel = _params.get("sel");
+let _initQuery = _params.get("q") || "";
+
+const AVATAR_PALETTE = [
+  "linear-gradient(135deg,#2563eb,#1d4ed8)",
+  "linear-gradient(135deg,#0891b2,#0e7490)",
+  "linear-gradient(135deg,#7c3aed,#5b21b6)",
+  "linear-gradient(135deg,#059669,#047857)",
+  "linear-gradient(135deg,#d97706,#b45309)",
+  "linear-gradient(135deg,#db2777,#be185d)",
+  "linear-gradient(135deg,#4f46e5,#3730a3)",
+  "linear-gradient(135deg,#0d9488,#115e59)",
+];
+
+const CAT_COLORS = {
+  "邮箱": "#16a34a",
+  "开发": "#2563eb",
+  "交易": "#ea580c",
+  "服务器": "#7c3aed",
+  "卡商": "#db2777",
+  "网盘": "#0891b2",
+  "工具": "#ca8a04",
+  "网络": "#0284c7",
+  "账号": "#64748b",
+};
+
+function catStroke(cat) {
+  if (!cat) return "#64748b";
+  if (CAT_COLORS[cat]) return CAT_COLORS[cat];
+  const cols = Object.values(CAT_COLORS);
+  let h = 0;
+  for (let i = 0; i < cat.length; i++) h = (h * 31 + cat.charCodeAt(i)) >>> 0;
+  return cols[h % cols.length];
+}
+
+function avatarBg(name) {
+  let h = 0;
+  const s = name || "?";
+  for (let i = 0; i < s.length; i++) h = (h * 33 + s.charCodeAt(i)) >>> 0;
+  return AVATAR_PALETTE[h % AVATAR_PALETTE.length];
+}
+
+function avatarText(name) {
+  const s = (name || "?").trim();
+  if (!s) return "?";
+  const ascii = s.match(/^[A-Za-z0-9]+/);
+  if (ascii) return ascii[0].slice(0, 2).toUpperCase();
+  return s.slice(0, 1);
+}
+
+/* ---------------- 主题与通知 ---------------- */
+function applyTheme(t) {
+  state.theme = t === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = state.theme;
+  localStorage.setItem("pwgraph_theme", state.theme);
+  const ico = state.theme === "dark" ? ICONS.sun : ICONS.moon;
+  if ($("#btn-theme")) $("#btn-theme").innerHTML = ico;
+  if ($("#gate-theme-btn")) $("#gate-theme-btn").innerHTML = ico;
+  if (state.nav === "graph" && network) {
+    _graphSig = "";
+    renderGraph();
+  }
+}
+
+function toast(msg, type = "info", duration = 2800) {
+  const stack = $("#toast-stack");
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.innerHTML = `<span>${escapeHtml(msg)}</span>`;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity .2s";
+    setTimeout(() => el.remove(), 220);
+  }, duration);
+}
+
+function confirmDialog(title, desc, dangerText = "确定") {
+  return new Promise(resolve => {
+    openModal(title, `<p class="muted" style="line-height:1.6">${escapeHtml(desc)}</p>`, () => {
+      closeModal();
+      resolve(true);
+    }, {
+      saveText: dangerText,
+      dangerSave: true,
+      onCancel: () => resolve(false),
+    });
+  });
+}
+
+/* ---------------- API 封装 ---------------- */
+async function api(path, body, auto) {
+  const headers = {};
+  if (state.csrfToken) headers["X-PWGraph-Token"] = state.csrfToken;
+  if (auto) headers["X-PWGraph-Auto"] = "1";
+  const opt = body !== undefined
+    ? { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body) }
+    : { headers };
+  const res = await fetch(path, opt);
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = {}; }
+  if (res.status === 401 && path !== "/api/unlock" && path !== "/api/quick" && path !== "/api/change_master" && path !== "/api/unlock_file" && path !== "/api/reset_by_keyfile") {
+    lockUI();
+    throw new Error("locked");
+  }
+  return data;
+}
+
+/* ---------------- 启动与门禁 ---------------- */
+async function boot() {
+  applyTheme(state.theme);
+  const st = await api("/api/status");
+  state.status = st;
+  state.csrfToken = st.csrf_token || "";
+  state.pending = st.pending || 0;
+  const brandName = st.name || "密码本";
+  $("#gate-title").textContent = brandName;
+  $("#sb-brand").textContent = brandName;
+
+  if (!st.initialized) showGate("init");
+  else if (st.unlocked) {
+    if (st.needs_quick_setup) showGate("setup");
+    else enter();
+  } else {
+    showGate("login");
+  }
+}
+
+function renderHintBoxes(hint) {
+  const wrap = $("#hint-boxes");
+  wrap.innerHTML = "";
+  for (const ch of String(hint || "")) {
+    const span = document.createElement("span");
+    const isRev = ch !== "*";
+    span.className = "hint-char" + (isRev ? " revealed" : "");
+    span.textContent = isRev ? ch : "•";
+    wrap.appendChild(span);
+  }
+}
+
+function parseHintPositions(raw) {
+  const out = [];
+  const seen = new Set();
+  for (const part of String(raw || "").replace(/，/g, ",").split(",")) {
+    const n = parseInt(part.trim(), 10);
+    if (Number.isFinite(n) && n >= 1 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+/* ---------------- 助记词分组输入（主密码） ---------------- */
+function setInitMode(mode) {
+  state.initPwMode = mode === "words" ? "words" : "single";
+  const sw = $("#init-mode-switch");
+  if (sw) sw.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.mode === state.initPwMode));
+  const single = $("#init-single");
+  const words = $("#init-words");
+  if (single) single.hidden = state.initPwMode !== "single";
+  if (words) words.hidden = state.initPwMode !== "words";
+  if (state.initPwMode === "words") {
+    const rows = $("#init-word-rows");
+    if (rows && !rows.children.length) renderInitWords(4);
+    setTimeout(() => { const el = $("#init-word-rows input"); if (el) el.focus(); }, 40);
+  }
+}
+
+function renderInitWords(count) {
+  initWordCount = Math.max(2, Math.min(8, Number(count) || 4));
+  const wrap = $("#init-word-rows");
+  if (!wrap) return;
+  wrap.innerHTML = Array.from({ length: initWordCount }, (_, i) => `
+    <div class="word-row">
+      <span class="word-idx">${i + 1}</span>
+      <input type="password" class="word-a" placeholder="第 ${i + 1} 组" autocomplete="new-password">
+      <input type="password" class="word-b" placeholder="核对" autocomplete="new-password">
+    </div>`).join("");
+  enhancePasswordFields(wrap);
+  wrap.querySelectorAll("input").forEach(el => el.addEventListener("input", updInitWordTip));
+  const addBtn = $("#init-add-word");
+  if (addBtn) addBtn.disabled = initWordCount >= 8;
+  updInitWordTip();
+}
+
+function collectInitWords(sel) {
+  return [...document.querySelectorAll("#init-word-rows .word-row")].map(row => {
+    const el = row.querySelector(sel);
+    return el ? el.value.trim() : "";
+  });
+}
+
+function updInitWordTip() {
+  const tip = $("#init-word-tip");
+  if (!tip) return;
+  const parts = collectInitWords(".word-a");
+  const total = Array.from(parts.join("")).length;
+  const filled = parts.filter(Boolean).length;
+  tip.textContent = filled
+    ? `拼接后共 ${total} 位（${filled}/${initWordCount} 组已填）`
+    : "各组按顺序直接连起来就是主密码";
+}
+
+function renderGateWords(n) {
+  const wrap = $("#gate-words");
+  if (!wrap) return;
+  const count = Math.max(2, Math.min(8, Number(n) || 4));
+  wrap.innerHTML = Array.from({ length: count }, (_, i) =>
+    `<input type="password" class="gate-word" placeholder="第 ${i + 1} 组" autocomplete="new-password">`).join("");
+  enhancePasswordFields(wrap);
+  wrap.querySelectorAll("input").forEach(el => {
+    el.onkeydown = (e) => { if (e.key === "Enter") submitLogin(); };
+  });
+}
+
+function collectGateWords() {
+  return [...document.querySelectorAll("#gate-words .gate-word")].map(x => x.value.trim());
+}
+
+function mountHintPreview({ primaryInput, fallbackInput, posInput, container, savedHint = "" }) {
+  if (!posInput || !container) return;
+  const draw = () => {
+    const p1 = (primaryInput && primaryInput.value) || "";
+    const p2 = (fallbackInput && fallbackInput.value) || "";
+    const text = p1 || p2;
+    // 统一按 Unicode 码点计数：一个表情算一位，否则与后端算出的位置错位
+    const chars = text ? Array.from(text) : [];
+    const hintChars = Array.from(savedHint || "");
+    const n = text ? chars.length : (hintChars.length || 12);
+    const parsed = parseHintPositions(posInput.value);
+    let idxSet;
+    if (parsed.length) {
+      idxSet = new Set(parsed.filter(p => p >= 1 && p <= n).map(p => p - 1));
+      if (!idxSet.size && n > 0) idxSet = new Set([0]);
+    } else if (n > 0) {
+      const mid = Math.floor(n / 2) + 1;
+      idxSet = new Set([1, mid - 1, n - 1].filter(i => i >= 0 && i < n));
+    } else {
+      idxSet = new Set();
+    }
+
+    const modeTip = text
+      ? "点击方格切换揭露位"
+      : (savedHint ? `按当前主密码共 ${n} 位预览，输入密码可见真实字符` : "输入主密码即可实时预览真实字符");
+
+    const cells = [];
+    for (let i = 0; i < n; i++) {
+      const rev = idxSet.has(i);
+      const ch = rev ? (text ? chars[i] : "露") : "•";
+      cells.push(`<button type="button" class="hint-cell ${rev ? "revealed" : ""}" data-pos="${i + 1}" title="第 ${i + 1} 位：点击${rev ? "遮蔽" : "揭露"}">
+        <span class="hc-ch">${escapeHtml(ch)}</span>
+        <span class="hc-idx">${i + 1}</span>
+      </button>`);
+    }
+
+    container.innerHTML = `
+      <div class="hint-preview-head">
+        <span>遮罩预览（共 ${n} 位 · 揭露 ${idxSet.size} 位）</span>
+        <span>${escapeHtml(modeTip)}</span>
+      </div>
+      <div class="hint-boxes" style="margin-top:0">${cells.join("")}</div>`;
+
+    container.querySelectorAll(".hint-cell").forEach(btn => {
+      btn.onclick = () => {
+        const pos = Number(btn.dataset.pos);
+        const cur = parseHintPositions(posInput.value);
+        const base = cur.length ? cur : [...idxSet].map(x => x + 1);
+        const next = base.includes(pos) ? base.filter(x => x !== pos) : [...base, pos].sort((a, b) => a - b);
+        posInput.value = next.join(",");
+        draw();
+      };
+    });
+  };
+
+  if (primaryInput) primaryInput.addEventListener("input", draw);
+  if (fallbackInput) fallbackInput.addEventListener("input", draw);
+  posInput.addEventListener("input", draw);
+  draw();
+}
+
+function showGate(mode) {
+  state.gateMode = mode;
+  stopTotpTimer();
+  stopVerifierTimer();
+  $("#app").hidden = true;
+  $("#gate").hidden = false;
+  enhancePasswordFields($("#gate"));
+  $("#gate-err").textContent = "";
+  $("#gate-login").hidden = mode !== "login";
+  $("#gate-init").hidden = mode !== "init";
+  $("#gate-reset").hidden = mode !== "reset" && mode !== "setup";
+
+  const banner = $("#gate-pending-banner");
+  if (state.pending > 0 && mode !== "init") {
+    banner.hidden = false;
+    banner.textContent = `⏳ 内存中有 ${state.pending} 条待确认账号，解锁后需要你逐条确认才会入库。`;
+  } else {
+    banner.hidden = true;
+  }
+
+  if (mode === "init") {
+    $("#gate-tip").textContent = "首次启用 · 设置主密码与日常简易密码";
+    ["init-master", "init-master2", "init-quick", "init-hint-text"].forEach(id => {
+      const el = $("#" + id);
+      if (el) el.value = "";
+    });
+    setInitMode("single");
+    renderInitWords(4);
+    setTimeout(() => $("#init-master").focus(), 40);
+  } else if (mode === "login") {
+    $("#gate-tip").textContent = "本地零知识密码库 · 输入密码解锁";
+    $("#gate-pw").value = "";
+    $("#gate-quick-box").hidden = true;
+    $("#gate-unlock-kf-box").hidden = true;
+    $("#gate-unlock-kf").hidden = !(state.status && state.status.has_keyfile);
+    gateWordMode = false;
+    const gw = $("#gate-words");
+    if (gw) { gw.hidden = true; gw.innerHTML = ""; }
+    const gatePwWrap = $("#gate-pw").closest(".pw-wrap") || $("#gate-pw");
+    gatePwWrap.hidden = false;
+    const toggle = $("#gate-word-toggle");
+    if (toggle) {
+      const canWords = !!(state.status && state.status.pw_mode === "words");
+      toggle.hidden = !canWords;
+      toggle.textContent = "改成按助记词组输入主密码";
+    }
+    const hintBox = $("#gate-hint-text");
+    if (hintBox) {
+      const ht = (state.status && state.status.hint_text) || "";
+      hintBox.hidden = !ht;
+      hintBox.textContent = ht ? `提示：${ht}` : "";
+    }
+    const envTip = $("#gate-env-tip");
+    if (envTip) {
+      if (state.status && state.status.env_changed) {
+        envTip.hidden = false;
+        envTip.textContent = "这台机器的环境变了（换过硬件或重装过系统），简易密码已自动失效。请先用主密码解锁，进去后在设置里重设一次简易密码即可。";
+      } else {
+        envTip.hidden = true;
+      }
+    }
+    setTimeout(() => $("#gate-pw").focus(), 40);
+  } else if (mode === "reset") {
+    $("#gate-tip").textContent = "忘记简易密码 · 验证主密码重置";
+    const hint = (state.status && state.status.hint) || "";
+    $("#hint-line").hidden = !hint;
+    renderHintBoxes(hint);
+    const htLine = $("#hint-text-line");
+    if (htLine) {
+      const ht = (state.status && state.status.hint_text) || "";
+      htLine.hidden = !ht;
+      htLine.textContent = ht ? `提示词：${ht}` : "";
+    }
+    $("#gate-keyfile-box").hidden = true;
+    keyfileData = null;
+    ["reset-master", "reset-quick", "kf-master", "kf-check", "kf-quick", "kf-pos"].forEach(id => { $("#" + id).value = ""; });
+    mountHintPreview({
+      primaryInput: $("#kf-master"),
+      posInput: $("#kf-pos"),
+      container: $("#kf-hint-preview"),
+      savedHint: hint,
+    });
+    setTimeout(() => $("#reset-master").focus(), 40);
+  } else if (mode === "setup") {
+    $("#gate-tip").textContent = "当前库尚未设定日常简易密码";
+    $("#hint-line").hidden = true;
+    ["reset-master", "reset-quick"].forEach(id => { $("#" + id).value = ""; });
+    setTimeout(() => $("#reset-master").focus(), 40);
+  }
+}
+
+async function submitLogin() {
+  const err = $("#gate-err");
+  err.textContent = "";
+  let pw = "";
+  if (gateWordMode) {
+    const parts = collectGateWords();
+    if (parts.some(x => !x)) { err.textContent = "每一组都要填"; return; }
+    pw = parts.join("");
+  } else {
+    pw = $("#gate-pw").value;
+  }
+  if (!pw) { err.textContent = "请输入密码"; return; }
+  const r = await api("/api/unlock", { password: pw });
+  if (r.error) { err.textContent = r.error; return; }
+  if (r.needs_quick_setup) {
+    state.status = await api("/api/status");
+    state.pending = state.status.pending || 0;
+    showGate("setup");
+    return;
+  }
+  enter();
+}
+
+async function submitInit() {
+  const err = $("#gate-err");
+  err.textContent = "";
+  const mode = state.initPwMode === "words" ? "words" : "single";
+  let master = "";
+  if (mode === "words") {
+    const a = collectInitWords(".word-a");
+    const b = collectInitWords(".word-b");
+    if (a.some(x => !x)) { err.textContent = "每一组都要填，空组请删掉"; return; }
+    if (a.join("") !== b.join("")) { err.textContent = "两遍助记词不一致，请核对"; return; }
+    master = a.join("");
+  } else {
+    master = $("#init-master").value;
+    if (master !== $("#init-master2").value) { err.textContent = "两次主密码不一致"; return; }
+  }
+  const quick = $("#init-quick").value;
+  if (master.length < 8) { err.textContent = "主密码至少 8 位（几组助记词拼起来算总长）"; return; }
+  if (quick.length < 4) { err.textContent = "简易密码至少 4 位"; return; }
+  if (quick === master) { err.textContent = "简易密码不能和主密码相同"; return; }
+  const payload = {
+    master,
+    quick,
+    hint_text: $("#init-hint-text").value.trim(),
+    pw_mode: mode,
+  };
+  if (mode === "words") payload.pw_groups = initWordCount;
+  const r = await api("/api/init", payload);
+  if (r.error) { err.textContent = r.error; return; }
+  enter();
+}
+
+async function submitReset() {
+  const master = $("#reset-master").value;
+  const quick = $("#reset-quick").value;
+  const err = $("#gate-err");
+  err.textContent = "";
+  if (!master) { err.textContent = "请输入主密码"; return; }
+  if (quick.length < 4) { err.textContent = "简易密码至少 4 位"; return; }
+  const r = await api("/api/quick", { master, quick });
+  if (r.error) { err.textContent = r.error; return; }
+  toast("简易密码已重置", "success");
+  enter();
+}
+
+async function enter() {
+  $("#gate").hidden = true;
+  $("#app").hidden = false;
+  state._justEntered = true;
+  state.privacyMask = true;
+  state.revealedAccountIds.clear();
+  state.revealedIdentityIds.clear();
+  state.selectedIds.clear();
+  syncMaskAttrsOnApp();
+  if (typeof closeContextMenu === "function") closeContextMenu();
+  if (_initQuery) {
+    state.query = _initQuery;
+    $("#search").value = _initQuery;
+    _initQuery = "";
+  }
+  state.status = await api("/api/status");
+  state.csrfToken = state.status.csrf_token || state.csrfToken;
+  state.pending = state.status.pending || 0;
+  $("#sb-brand").textContent = state.status.name || "密码本";
+  await loadData();
+  broadcastSync("unlocked");
+  maybeShowPending();
+}
+
+/**
+ * 解锁后如果有人通过「快速添加」接口往暂存区塞了东西，弹窗逐条确认。
+ * 暂存是未认证就写进来的，没经验证，所以不能自动入库。
+ */
+async function maybeShowPending() {
+  const st = state.status || {};
+  if (!st.pending) return;
+  let items = [];
+  try {
+    const r = await api("/api/pending_list");
+    items = r.items || [];
+  } catch (e) {
+    return;
+  }
+  if (!items.length) return;
+
+  const rows = items.map(it => `
+    <label class="pend-row">
+      <input type="checkbox" class="pend-chk" value="${it.idx}" checked>
+      <span class="pend-main">${escapeHtml(it.platform || "未命名")}</span>
+      <span class="pend-sub muted small">${escapeHtml(it.username || "")}${it.created_at ? " · " + escapeHtml(it.created_at) : ""}</span>
+    </label>`).join("");
+
+  const allRow = items.length > 1 ? `
+    <label class="pend-row pend-all">
+      <input type="checkbox" id="pend-all" checked>
+      <span class="pend-main">全选 / 全不选</span>
+      <span class="pend-sub muted small">共 ${items.length} 条</span>
+    </label>` : "";
+
+  openModal(`有 ${items.length} 条待确认的账号`, `
+    <p class="muted small" style="margin:0 0 10px">这些是通过「快速添加」接口进来的，写入时没有密码保护。勾选确认后才会加密入库。</p>
+    <div class="pend-list">${allRow}${rows}</div>
+  `, async () => {
+    const picked = [...document.querySelectorAll(".pend-chk:checked")].map(x => Number(x.value));
+    if (!picked.length) return toast("没有选中任何一条", "warn");
+    const rr = await api("/api/pending_commit", { indexes: picked });
+    if (rr.error) return toast(rr.error, "error");
+    closeModal();
+    toast(`已入库 ${rr.committed} 条${rr.left ? `，还剩 ${rr.left} 条` : ""}`, "success", 4000);
+    state.status = await api("/api/status");
+    state.pending = state.status.pending || 0;
+    await loadData();
+    broadcastSync("reload");
+  }, { saveText: "确认入库选中" });
+
+  const cancelBtn = $("#modal-cancel");
+  if (cancelBtn) {
+    cancelBtn.textContent = "全部丢弃";
+    cancelBtn.onclick = async () => {
+      const rr = await api("/api/pending_discard", { indexes: null });
+      closeModal();
+      toast("已丢弃全部暂存", "warn");
+      state.status = await api("/api/status");
+      state.pending = state.status.pending || 0;
+      await loadData();
+      broadcastSync("reload");
+    };
+  }
+
+  // 大批量时逐条取消太麻烦，给一个全选/全不选的总开关
+  const allBox = $("#pend-all");
+  if (allBox) {
+    allBox.onchange = () => {
+      document.querySelectorAll(".pend-chk").forEach(x => { x.checked = allBox.checked; });
+    };
+  }
+}
+
+function lockUI(fromSync = false) {
+  stopTotpTimer();
+  stopVerifierTimer();
+  vfPreviewData = null;
+  vfLastRaw = "";
+  vfStored = [];
+  state.accounts = [];
+  state.identities = [];
+  state.links = [];
+  state.categories = [];
+  state.uncategorizedIndex = null;
+  state.audit = { summary: {}, reused_groups: [], account_health: {} };
+  state.sel = null;
+  state.selectedIds.clear();
+  state.privacyDefaultOn = true;
+  state.maskFields = { ...DEFAULT_MASK_FIELDS };
+  state.privacyMask = true;
+  state._justEntered = false;
+  state.revealedAccountIds.clear();
+  state.revealedIdentityIds.clear();
+  syncMaskAttrsOnApp();
+  closeContextMenu();
+  renderBatchBar();
+  focusNode = null;
+  _graphSig = "";
+  if (network) { network.destroy(); network = null; }
+  $("#detail").hidden = true;
+  if (clipboardTimer) { clearInterval(clipboardTimer); clipboardTimer = null; }
+  clipboardCountdown = 0;
+  clipboardNative = false;
+  renderClipPill();
+  setPrivacyShield(false);
+  state.syncDirty = false;
+  const syncDot = $("#sb-sync-dot");
+  if (syncDot) syncDot.hidden = true;
+  if (!fromSync) broadcastSync("locked");
+  showGate("login");
+}
+
+async function refreshSyncBadge() {
+  try {
+    const st = await api("/api/sync/status", undefined, true);
+    state.syncDir = st.sync_dir || "";
+    state.syncDirty = !!st.needs_backup;
+    const dot = $("#sb-sync-dot");
+    if (dot) dot.hidden = !state.syncDirty;
+    return st;
+  } catch (e) {
+    return null;
+  }
+}
+
+/* ---------------- 数据加载 ---------------- */
+async function loadData() {
+  const d = await api("/api/graph");
+  state.accounts = d.accounts || [];
+  state.identities = d.identities || [];
+  state.links = d.links || [];
+  state.categories = d.categories || [];
+  state.uncategorizedIndex = d.uncategorized_index ?? null;
+  const pm = d.privacy_mask_config;
+  if (pm && typeof pm === "object") {
+    state.privacyDefaultOn = pm.default_on !== undefined ? !!pm.default_on : true;
+    state.maskFields = normalizeMaskFields(pm.fields);
+  }
+  if (state._justEntered) {
+    state.privacyMask = state.privacyDefaultOn;
+    state._justEntered = false;
+  }
+  syncMaskAttrsOnApp();
+  state.audit = d.audit || { summary: {}, reused_groups: [], account_health: {} };
+
+  const validAccIds = new Set(state.accounts.map(a => a.id));
+  for (const id of [...state.selectedIds]) {
+    if (!validAccIds.has(id)) state.selectedIds.delete(id);
+  }
+  for (const id of [...state.revealedAccountIds]) {
+    if (!validAccIds.has(id)) state.revealedAccountIds.delete(id);
+  }
+
+  if (_initSel) {
+    const type = _initSel[0] === "a" ? "account" : "identity";
+    const id = Number(_initSel.slice(1));
+    const pool = type === "account" ? state.accounts : state.identities;
+    if (pool.some(x => x.id === id)) state.sel = { type, id };
+    _initSel = null;
+  }
+  render();
+  refreshSyncBadge();
+}
+
+function identitiesOf(accountId) {
+  const ids = state.links.filter(l => l.account_id === accountId).map(l => l.identity_id);
+  return ids.map(id => state.identities.find(i => i.id === id)).filter(Boolean);
+}
+
+function accountsOf(identityId) {
+  const ids = state.links.filter(l => l.identity_id === identityId).map(l => l.account_id);
+  return ids.map(id => state.accounts.find(a => a.id === id)).filter(Boolean);
+}
+
+function matchQuery(...parts) {
+  if (!state.query) return true;
+  const q = state.query.toLowerCase();
+  return parts.filter(Boolean).some(p => String(p).toLowerCase().includes(q));
+}
+
+function matchAccount(a) {
+  if (state.catFilter) {
+    const cat = (a.category && a.category !== "未分类") ? a.category : "未分类";
+    if (cat !== state.catFilter) return false;
+  }
+  if (state.nav === "pinned" && !a.pinned) return false;
+  if (state.onlyIssues) {
+    const h = (state.audit.account_health || {})[String(a.id)];
+    if (!h || !h.issues || !h.issues.length) return false;
+  }
+  const ids = identitiesOf(a.id);
+  return matchQuery(
+    a.platform, a.username, a.url, a.category, a.note,
+    ...ids.map(i => i.value), ...ids.map(i => i.label), ...ids.map(i => i.owner_note),
+  );
+}
+
+/* ---------------- 隐私遮罩总开关、自定义范围与单条显隐 ---------------- */
+function privacyToggleButtonHtml() {
+  const on = !!state.privacyMask;
+  return `<span class="privacy-ctl ${on ? "on" : ""}">
+    <button type="button" class="privacy-eye-btn" data-toggle-privacy title="${on ? "当前已按设定范围遮蔽，点击清晰显示（右键可调范围）" : "点击恢复毛玻璃隐私遮罩"}">${on ? ICONS.eyeOff : ICONS.eye}<span>${on ? "隐私遮蔽" : "已显明文"}</span></button>
+    <button type="button" class="privacy-cfg-btn" data-open-privacy-menu title="设置哪些内容需要遮蔽">▾</button>
+  </span>`;
+}
+
+async function savePrivacyMaskConfig(nextDefaultOn, nextFields, onToggle = null) {
+  const fields = { ...DEFAULT_MASK_FIELDS };
+  for (const { key } of MASK_FIELD_DEFS) {
+    fields[key] = !!(nextFields && nextFields[key]);
+  }
+  if (!Object.values(fields).some(Boolean)) {
+    toast("请至少保留一项需要遮蔽的内容", "warn");
+    return false;
+  }
+  state.privacyDefaultOn = !!nextDefaultOn;
+  state.maskFields = fields;
+  syncMaskAttrsOnApp();
+  if (typeof onToggle === "function") onToggle();
+  else render();
+
+  try {
+    const r = await api("/api/preferences", {
+      privacy_mask_config: {
+        default_on: state.privacyDefaultOn,
+        fields: state.maskFields,
+      },
+    });
+    if (r && r.error) {
+      toast(r.error, "error");
+      return false;
+    }
+    if (r && r.privacy_mask_config) {
+      state.privacyDefaultOn = !!r.privacy_mask_config.default_on;
+      state.maskFields = normalizeMaskFields(r.privacy_mask_config.fields);
+      syncMaskAttrsOnApp();
+    }
+    refreshSyncBadge();
+    broadcastSync("reload");
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function openPrivacyScopeMenu(x, y, onToggle = null) {
+  const menu = $("#ctx-menu");
+  if (!menu) return;
+  const drawMenu = () => {
+    menu.innerHTML = `
+      <div class="ctx-head">遮蔽内容范围（立即保存）</div>
+      ${MASK_FIELD_DEFS.map(d => {
+        const checked = !!state.maskFields[d.key];
+        return `<button type="button" class="ctx-item" data-pm-field="${d.key}" title="${escapeAttr(d.tip)}">
+          <span class="ctx-mark" style="width:14px;text-align:center">${checked ? "✓" : ""}</span>
+          <span class="ctx-label">${escapeHtml(d.label)}</span>
+        </button>`;
+      }).join("")}
+      <div class="ctx-sep"></div>
+      <button type="button" class="ctx-item" data-pm-settings>${ICONS.edit}<span class="ctx-label">打开全局隐私防护设置…</span></button>
+    `;
+    menu.querySelectorAll("[data-pm-field]").forEach(btn => {
+      btn.onclick = async e => {
+        e.stopPropagation();
+        const k = btn.dataset.pmField;
+        const next = { ...state.maskFields, [k]: !state.maskFields[k] };
+        const ok = await savePrivacyMaskConfig(state.privacyDefaultOn, next, onToggle);
+        if (ok) drawMenu();
+      };
+    });
+    const setBtn = menu.querySelector("[data-pm-settings]");
+    if (setBtn) {
+      setBtn.onclick = e => {
+        e.stopPropagation();
+        closeContextMenu();
+        openSettingsModal("sec");
+      };
+    }
+  };
+  drawMenu();
+  positionContextMenu(menu, x, y);
+}
+
+function bindPrivacyToggle(root = document, onToggle = null) {
+  root.querySelectorAll("[data-toggle-privacy]").forEach(btn => {
+    btn.onclick = e => {
+      e.stopPropagation();
+      closeContextMenu();
+      state.privacyMask = !state.privacyMask;
+      state.revealedAccountIds.clear();
+      state.revealedIdentityIds.clear();
+      if (typeof onToggle === "function") onToggle();
+      else render();
+    };
+    btn.oncontextmenu = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      openPrivacyScopeMenu(e.clientX, e.clientY, onToggle);
+    };
+  });
+  root.querySelectorAll("[data-open-privacy-menu]").forEach(btn => {
+    btn.onclick = e => {
+      e.stopPropagation();
+      const rect = btn.getBoundingClientRect();
+      openPrivacyScopeMenu(rect.right - 210, rect.bottom + 6, onToggle);
+    };
+  });
+}
+
+/* ---------------- 侧边栏分组排序与右键菜单 ---------------- */
+function getOrderedSidebarCategories() {
+  const catMap = {};
+  state.accounts.forEach(a => {
+    const c = (a.category && a.category !== "未分类") ? a.category : "未分类";
+    catMap[c] = (catMap[c] || 0) + 1;
+  });
+  const named = [];
+  const seen = new Set();
+  for (const c of state.categories || []) {
+    if (!c || c === "未分类" || seen.has(c)) continue;
+    seen.add(c);
+    named.push(c);
+  }
+  const extra = Object.entries(catMap)
+    .filter(([c]) => c !== "未分类" && !seen.has(c))
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-Hans-CN"))
+    .map(([c]) => c);
+  const allNamed = [...named, ...extra];
+
+  const uncatCnt = catMap["未分类"] || 0;
+  const showUncat = uncatCnt > 0 || state.catFilter === "未分类";
+  const result = allNamed.map(name => ({ name, count: catMap[name] || 0, isUncat: false }));
+  if (showUncat) {
+    const rawIdx = state.uncategorizedIndex;
+    const insertAt = (typeof rawIdx === "number" && rawIdx >= 0)
+      ? Math.min(rawIdx, result.length)
+      : result.length;
+    result.splice(insertAt, 0, { name: "未分类", count: uncatCnt, isUncat: true });
+  }
+  return result;
+}
+
+function closeContextMenu() {
+  const menu = $("#ctx-menu");
+  if (!menu) return;
+  menu.hidden = true;
+  menu.innerHTML = "";
+}
+
+function positionContextMenu(menu, x, y) {
+  menu.hidden = false;
+  const pad = 8;
+  const mw = menu.offsetWidth || 210;
+  const mh = menu.offsetHeight || 240;
+  const left = Math.max(pad, Math.min(x, window.innerWidth - mw - pad));
+  const top = Math.max(pad, Math.min(y, window.innerHeight - mh - pad));
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+}
+
+function openCategoryCreateModal(onCreated = null) {
+  openModal("新建分组", `
+    <div class="field">
+      <label>分组名称（支持创建空分组，稍后往里加账号）</label>
+      <input id="cat-create-name" maxlength="60" placeholder="如：银行金融 / 开发平台 / 常用邮箱" autocomplete="off">
+    </div>
+  `, async () => {
+    const name = ($("#cat-create-name") || {}).value.trim();
+    if (!name) return toast("分组名称不能为空", "warn");
+    if (name === "未分类") return toast("「未分类」为系统保留名称", "warn");
+    const r = await api("/api/category_create", { name });
+    if (r.error) return toast(r.error, "error");
+    closeModal();
+    toast(`已创建分组「${r.name}」`, "success");
+    await loadData();
+    broadcastSync("reload");
+    if (typeof onCreated === "function") onCreated(r.name);
+  }, { saveText: "创建分组" });
+  const inp = $("#cat-create-name");
+  if (inp) {
+    inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $("#modal-save").click(); } };
+    setTimeout(() => inp.focus(), 40);
+  }
+}
+
+function openCategoryRenameModal(oldName) {
+  const isUncat = oldName === "未分类";
+  openModal(isUncat ? "把「未分类」账号移入分组" : `重命名分组 · ${oldName}`, `
+    <div class="field">
+      <label>${isUncat ? "目标分组名称（全部未分类账号将归入此组）" : "新分组名称（组内全部账号同步更新）"}</label>
+      <input id="cat-rename-name" maxlength="60" value="${isUncat ? "" : escapeAttr(oldName)}" placeholder="输入新名称" autocomplete="off">
+    </div>
+  `, async () => {
+    const newName = ($("#cat-rename-name") || {}).value.trim();
+    if (!newName) return toast("新分组名称不能为空", "warn");
+    if (newName === "未分类") return toast("「未分类」为系统保留名称", "warn");
+    const r = await api("/api/category_rename", { old_name: oldName, new_name: newName });
+    if (r.error) return toast(r.error, "error");
+    if (state.catFilter === oldName) state.catFilter = r.name;
+    closeModal();
+    toast(`已更新为「${r.name}」（同步 ${r.updated_accounts || 0} 个账号）`, "success");
+    await loadData();
+    broadcastSync("reload");
+  }, { saveText: "保存名称" });
+  const inp = $("#cat-rename-name");
+  if (inp) {
+    inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $("#modal-save").click(); } };
+    setTimeout(() => { inp.focus(); inp.select(); }, 40);
+  }
+}
+
+async function handleDeleteCategory(cat, count) {
+  if (!cat || cat === "未分类") return;
+  const ok = await confirmDialog(
+    "删除分组",
+    `确定删除分组「${cat}」？\n\n安全保证：删除分组绝对不会删除组里的任何账号！原组内 ${count} 个账号将全部保留并自动归回「未分类」。`,
+    "确认删除分组",
+  );
+  if (!ok) return;
+  const r = await api("/api/category_delete", { name: cat });
+  if (r.error) return toast(r.error, "error");
+  if (state.catFilter === cat) state.catFilter = "";
+  toast(`已删除分组「${cat}」，${r.moved_to_uncategorized || 0} 个账号已归回「未分类」`, "success", 3400);
+  await loadData();
+  broadcastSync("reload");
+}
+
+function openCategoryContextMenu(x, y, cat, count) {
+  const menu = $("#ctx-menu");
+  if (!menu) return;
+  const isUncat = cat === "未分类";
+  menu.innerHTML = `
+    <div class="ctx-head">${escapeHtml(cat)}（${count} 个账号）</div>
+    <button type="button" class="ctx-item" data-cact="add">${ICONS.plus}<span class="ctx-label">在此分组添加账号</span></button>
+    <button type="button" class="ctx-item" data-cact="rename">${ICONS.edit}<span class="ctx-label">${isUncat ? "全部归入指定分组…" : "编辑 / 改名…"}</span></button>
+    <div class="ctx-sep"></div>
+    <button type="button" class="ctx-item danger" data-cact="delete" ${isUncat ? "disabled title=\"默认兜底分组不可删除\"" : ""}>${ICONS.trash}<span class="ctx-label">删除分组（账号归未分类）</span></button>
+  `;
+  positionContextMenu(menu, x, y);
+  menu.querySelector('[data-cact="add"]').onclick = () => {
+    closeContextMenu();
+    openAccountModal(null, { category: isUncat ? "" : cat });
+  };
+  menu.querySelector('[data-cact="rename"]').onclick = () => {
+    closeContextMenu();
+    openCategoryRenameModal(cat);
+  };
+  const delBtn = menu.querySelector('[data-cact="delete"]');
+  if (delBtn && !isUncat) {
+    delBtn.onclick = () => {
+      closeContextMenu();
+      handleDeleteCategory(cat, count);
+    };
+  }
+}
+
+async function applyBatchCategory(accountIds, category) {
+  const ids = [...new Set((accountIds || []).map(Number).filter(n => n > 0))];
+  if (!ids.length) return;
+  const r = await api("/api/accounts_batch_category", { account_ids: ids, category });
+  if (r.error) return toast(r.error, "error");
+  const label = r.category ? `「${r.category}」` : "「未分类」";
+  toast(`已将 ${ids.length} 个账号移入 ${label}`, "success");
+  state.selectedIds.clear();
+  renderBatchBar();
+  await loadData();
+  broadcastSync("reload");
+}
+
+function openAccountCategoryMenu(x, y, targetIds) {
+  const menu = $("#ctx-menu");
+  if (!menu || !targetIds.length) return;
+  const targets = targetIds.map(id => state.accounts.find(a => a.id === id)).filter(Boolean);
+  const allUncat = targets.length > 0 && targets.every(a => !a.category || a.category === "未分类");
+  const namedCats = getOrderedSidebarCategories().filter(c => !c.isUncat);
+  const headText = targets.length === 1
+    ? (state.privacyMask && state.maskFields.platform && !state.revealedAccountIds.has(targets[0].id)
+      ? "已选 1 个账号 · 移动到分组"
+      : `${targets[0].platform} · 移动到分组`)
+    : `已选 ${targets.length} 个账号 · 批量改分组`;
+
+  menu.innerHTML = `
+    <div class="ctx-head">${escapeHtml(headText)}</div>
+    <button type="button" class="ctx-item" data-bact="new">${ICONS.plus}<span class="ctx-label">新建分组并移入…</span></button>
+    <div class="ctx-sep"></div>
+    ${namedCats.map(c => {
+      const allIn = targets.length > 0 && targets.every(a => a.category === c.name);
+      return `<button type="button" class="ctx-item" data-bcat="${escapeAttr(c.name)}">
+        <span class="cat-dot" style="background:${catStroke(c.name)}"></span>
+        <span class="ctx-label">${escapeHtml(c.name)}</span>
+        ${allIn ? `<span class="ctx-mark">✓</span>` : `<span class="ctx-sub">${c.count}</span>`}
+      </button>`;
+    }).join("") || `<div class="muted small" style="padding:5px 9px">暂无命名分组</div>`}
+    <div class="ctx-sep"></div>
+    <button type="button" class="ctx-item" data-bcat="">
+      <span class="cat-dot" style="background:${catStroke("")}"></span>
+      <span class="ctx-label">归回「未分类」</span>
+      ${allUncat ? `<span class="ctx-mark">✓</span>` : ""}
+    </button>
+    ${targets.length === 1 ? `
+      <div class="ctx-sep"></div>
+      <button type="button" class="ctx-item" data-bact="edit">${ICONS.edit}<span class="ctx-label">编辑账号详情</span></button>
+    ` : ""}
+  `;
+  positionContextMenu(menu, x, y);
+
+  menu.querySelector('[data-bact="new"]').onclick = () => {
+    closeContextMenu();
+    openModal(`新建分组并移入（${targets.length} 个账号）`, `
+      <div class="field">
+        <label>新分组名称</label>
+        <input id="batch-new-cat" maxlength="60" placeholder="输入分组名称" autocomplete="off">
+      </div>
+    `, async () => {
+      const name = ($("#batch-new-cat") || {}).value.trim();
+      if (!name) return toast("分组名称不能为空", "warn");
+      if (name === "未分类") return toast("「未分类」为系统保留名称", "warn");
+      closeModal();
+      await applyBatchCategory(targetIds, name);
+    }, { saveText: "创建并移入" });
+    const inp = $("#batch-new-cat");
+    if (inp) {
+      inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $("#modal-save").click(); } };
+      setTimeout(() => inp.focus(), 40);
+    }
+  };
+
+  menu.querySelectorAll("[data-bcat]").forEach(btn => {
+    btn.onclick = () => {
+      const cat = btn.dataset.bcat;
+      closeContextMenu();
+      applyBatchCategory(targetIds, cat);
+    };
+  });
+
+  const editBtn = menu.querySelector('[data-bact="edit"]');
+  if (editBtn && targets.length === 1) {
+    editBtn.onclick = () => {
+      closeContextMenu();
+      openAccountModal(targets[0].id);
+    };
+  }
+}
+
+function renderBatchBar() {
+  const bar = $("#batch-bar");
+  if (!bar) return;
+  const isAccView = state.nav === "all" || state.nav === "pinned";
+  if (!isAccView || state.selectedIds.size === 0 || ($("#app") && $("#app").hidden)) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  bar.hidden = false;
+  bar.classList.toggle("above-clip", clipboardCountdown > 0);
+  bar.innerHTML = `
+    <span class="batch-count">已选 <strong>${state.selectedIds.size}</strong> 个账号</span>
+    <button type="button" class="sm" id="batch-select-all">全选当前</button>
+    <button type="button" class="sm primary" id="batch-move-btn">${ICONS.folder} 批量改分组 ▾</button>
+    <button type="button" class="sm ghost" id="batch-cancel-btn">取消 (Esc)</button>
+  `;
+  $("#batch-select-all", bar).onclick = e => {
+    e.stopPropagation();
+    const visible = state.accounts.filter(matchAccount);
+    visible.forEach(a => state.selectedIds.add(a.id));
+    syncMultiSelectionDom();
+  };
+  $("#batch-move-btn", bar).onclick = e => {
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    openAccountCategoryMenu(rect.left, Math.max(12, rect.top - 240), [...state.selectedIds]);
+  };
+  $("#batch-cancel-btn", bar).onclick = e => {
+    e.stopPropagation();
+    state.selectedIds.clear();
+    closeContextMenu();
+    syncMultiSelectionDom();
+  };
+}
+
+function syncMultiSelectionDom() {
+  const wrap = $("#accounts-wrap");
+  if (wrap) {
+    wrap.querySelectorAll("[data-aid]").forEach(el => {
+      const aid = Number(el.dataset.aid);
+      const isMulti = state.selectedIds.has(aid);
+      el.classList.toggle("multi-sel", isMulti);
+      const av = el.querySelector(".plat-avatar");
+      if (av) {
+        let badge = av.querySelector(".sel-check-badge");
+        if (isMulti && !badge) {
+          badge = document.createElement("span");
+          badge.className = "sel-check-badge";
+          badge.textContent = "✓";
+          av.appendChild(badge);
+        } else if (!isMulti && badge) {
+          badge.remove();
+        }
+      }
+    });
+  }
+  renderBatchBar();
+}
+
+/* ---------------- 侧边栏与主渲染 ---------------- */
+function renderSidebar() {
+  const sum = state.audit.summary || {};
+  const riskCount = (sum.reused_accounts || 0) + (sum.weak_accounts || 0) + (sum.missing_pw_accounts || 0);
+  const pinnedCount = state.accounts.filter(a => a.pinned).length;
+
+  const navDefs = [
+    { id: "all", label: "全部账号", icon: ICONS.all, count: state.accounts.length },
+    { id: "pinned", label: "收藏置顶", icon: ICONS.star, count: pinnedCount },
+    { id: "graph", label: "关系图谱", icon: ICONS.graph, count: state.links.length },
+    { id: "identities", label: "身份簿", icon: ICONS.ident, count: state.identities.length },
+    { id: "audit", label: "安全体检", icon: ICONS.shield, count: riskCount > 0 ? riskCount : "优", warnCls: riskCount > 0 ? (sum.reused_accounts ? "danger" : "warn") : "" },
+  ];
+
+  $("#sb-nav").innerHTML = navDefs.map(n => `
+    <button type="button" class="sb-item ${state.nav === n.id ? "active" : ""}" data-nav="${n.id}">
+      ${n.icon}
+      <span class="sb-label">${n.label}</span>
+      <span class="sb-count ${n.warnCls || ""}">${n.count}</span>
+    </button>
+  `).join("");
+
+  $("#sb-nav").querySelectorAll("[data-nav]").forEach(btn => {
+    btn.onclick = () => {
+      state.nav = btn.dataset.nav;
+      render();
+    };
+  });
+
+  const cats = getOrderedSidebarCategories();
+  $("#sb-cat-clear").hidden = !state.catFilter;
+  $("#sb-cat-clear").onclick = () => { state.catFilter = ""; render(); };
+  const addCatBtn = $("#sb-cat-add");
+  if (addCatBtn) addCatBtn.onclick = () => openCategoryCreateModal();
+
+  const catWrap = $("#sb-cats");
+  catWrap.classList.toggle("is-masked", !!state.privacyMask);
+  catWrap.innerHTML = cats.map(it => `
+    <button type="button" draggable="true" class="sb-item sb-cat-item ${state.catFilter === it.name && (state.nav === "all" || state.nav === "pinned") ? "active" : ""}" data-cat="${escapeAttr(it.name)}" data-cat-count="${it.count}" title="左键筛选 · 拖动排序 · 右键管理分组">
+      <span class="cat-grip" aria-hidden="true">${ICONS.grip}</span>
+      <span class="cat-dot" style="background:${catStroke(it.isUncat ? "" : it.name)}"></span>
+      <span class="sb-label"${it.isUncat ? "" : ' data-priv="category"'}>${escapeHtml(it.name)}</span>
+      <span class="sb-count">${it.count}</span>
+      <span class="cat-more-btn" role="button" tabindex="-1" data-cat-more="${escapeAttr(it.name)}" title="分组菜单">⋯</span>
+    </button>
+  `).join("") || '<div class="muted small" style="padding:4px 10px">暂无分组，点击上方 + 新建</div>';
+
+  let draggedCat = null;
+  const clearDragMarks = () => {
+    catWrap.querySelectorAll(".sb-cat-item").forEach(el => {
+      el.classList.remove("dragging", "drag-over-top", "drag-over-bottom");
+    });
+  };
+
+  catWrap.querySelectorAll("[data-cat]").forEach(btn => {
+    const c = btn.dataset.cat;
+    const cnt = Number(btn.dataset.catCount || 0);
+
+    btn.onclick = e => {
+      const more = e.target.closest("[data-cat-more]");
+      if (more) {
+        e.stopPropagation();
+        const r = more.getBoundingClientRect();
+        openCategoryContextMenu(r.right + 4, r.top, c, cnt);
+        return;
+      }
+      state.catFilter = state.catFilter === c ? "" : c;
+      if (state.nav !== "all" && state.nav !== "pinned") state.nav = "all";
+      render();
+    };
+
+    btn.oncontextmenu = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      openCategoryContextMenu(e.clientX, e.clientY, c, cnt);
+    };
+
+    btn.ondragstart = e => {
+      draggedCat = c;
+      btn.classList.add("dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", c);
+      }
+    };
+
+    btn.ondragover = e => {
+      if (!draggedCat || draggedCat === c) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      const rect = btn.getBoundingClientRect();
+      const before = (e.clientY - rect.top) < rect.height / 2;
+      btn.classList.toggle("drag-over-top", before);
+      btn.classList.toggle("drag-over-bottom", !before);
+    };
+
+    btn.ondragleave = () => {
+      btn.classList.remove("drag-over-top", "drag-over-bottom");
+    };
+
+    btn.ondrop = async e => {
+      e.preventDefault();
+      const src = draggedCat || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
+      draggedCat = null;
+      const rect = btn.getBoundingClientRect();
+      const before = (e.clientY - rect.top) < rect.height / 2;
+      clearDragMarks();
+      if (!src || src === c) return;
+
+      const names = cats.map(x => x.name);
+      const fromIdx = names.indexOf(src);
+      if (fromIdx < 0) return;
+      names.splice(fromIdx, 1);
+      let targetIdx = names.indexOf(c);
+      if (targetIdx < 0) return;
+      if (!before) targetIdx += 1;
+      names.splice(targetIdx, 0, src);
+
+      const uncatPos = names.indexOf("未分类");
+      const namedOrder = names.filter(n => n !== "未分类");
+      state.categories = namedOrder;
+      if (uncatPos >= 0) state.uncategorizedIndex = uncatPos;
+      renderSidebar();
+      if (state.layout === "matrix" && (state.nav === "all" || state.nav === "pinned")) {
+        renderAccountsView();
+      }
+      try {
+        const rr = await api("/api/category_reorder", {
+          order: namedOrder,
+          uncategorized_index: uncatPos >= 0 ? uncatPos : null,
+        });
+        if (rr && rr.error) toast(rr.error, "error");
+        else {
+          refreshSyncBadge();
+          broadcastSync("reload");
+        }
+      } catch (err) {
+        toast("保存分组顺序失败", "error");
+      }
+    };
+
+    btn.ondragend = () => {
+      draggedCat = null;
+      clearDragMarks();
+    };
+  });
+}
+
+function render() {
+  renderSidebar();
+
+  const isAccView = state.nav === "all" || state.nav === "pinned";
+  if (state.nav === "verifier") state.sel = null;
+  const vfBtn = $("#btn-verifier");
+  if (vfBtn) {
+    vfBtn.classList.toggle("active", state.nav === "verifier");
+    const vc = $("#sb-verifier-count");
+    if (vc) {
+      const n = state.accounts.filter(a => a.has_totp).length;
+      vc.textContent = n;
+      vc.hidden = n === 0;
+    }
+  }
+  $("#layout-switch").hidden = !isAccView;
+  $("#view-accounts").hidden = !isAccView;
+  $("#view-graph").hidden = state.nav !== "graph";
+  $("#view-identities").hidden = state.nav !== "identities";
+  $("#view-audit").hidden = state.nav !== "audit";
+  $("#view-verifier").hidden = state.nav !== "verifier";
+  if (state.nav !== "verifier") stopVerifierTimer();
+
+  $("#search-clear").hidden = !state.query;
+  $("#search-kbd").hidden = !!state.query;
+
+  document.querySelectorAll("#layout-switch button").forEach(b => {
+    b.classList.toggle("on", b.dataset.layout === state.layout);
+  });
+
+  if (isAccView) renderAccountsView();
+  else if (state.nav === "graph") renderGraph();
+  else if (state.nav === "identities") renderIdentitiesView();
+  else if (state.nav === "audit") renderAuditView();
+  else if (state.nav === "verifier") renderVerifierView();
+
+  renderBatchBar();
+  renderDetail();
+}
+
+/* ---------------- 账号列表 / 卡片矩阵二合一视图 ---------------- */
+function sortAccounts(list) {
+  const arr = list.slice();
+  arr.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (state.sortBy === "updated") {
+      return (b.updated_at || b.created_at || "").localeCompare(a.updated_at || a.created_at || "");
+    }
+    if (state.sortBy === "created") {
+      return (b.created_at || "").localeCompare(a.created_at || "");
+    }
+    if (state.sortBy === "links") {
+      return identitiesOf(b.id).length - identitiesOf(a.id).length;
+    }
+    return (a.platform || "").localeCompare(b.platform || "", "zh-Hans-CN");
+  });
+  return arr;
+}
+
+function accountRiskBadge(aid) {
+  const h = (state.audit.account_health || {})[String(aid)];
+  if (!h || !h.issues) return "";
+  if (h.issues.includes("reused")) return `<span class="badge danger" title="与其它账号共用密码">共用密码</span>`;
+  if (h.issues.includes("missing_pw")) return `<span class="badge warning">未设密码</span>`;
+  if (h.issues.includes("weak")) return `<span class="badge warning">弱密码</span>`;
+  return "";
+}
+
+function renderAccountCardHtml(a) {
+  const ids = identitiesOf(a.id);
+  const isSel = state.sel && state.sel.type === "account" && state.sel.id === a.id;
+  const isMulti = state.selectedIds.has(a.id);
+  const isMasked = state.privacyMask && !state.revealedAccountIds.has(a.id);
+  const catLabel = (a.category && a.category !== "未分类") ? a.category : "";
+  return `<div class="acc-card ${isSel ? "sel" : ""} ${isMulti ? "multi-sel" : ""} ${isMasked ? "is-masked" : ""}" data-aid="${a.id}">
+    <div class="acc-card-head">
+      <div class="plat-avatar" style="background:${avatarBg(a.platform)}">
+        <span class="plat-avatar-txt" data-priv="platform">${escapeHtml(avatarText(a.platform))}</span>
+        ${isMulti ? `<span class="sel-check-badge">✓</span>` : ""}
+      </div>
+      <div class="acc-main">
+        <div class="acc-title">
+          <span class="plat-name" data-priv="platform">${escapeHtml(a.platform)}</span>
+          ${a.pinned ? `<span style="color:var(--warning)" title="已置顶">★</span>` : ""}
+          ${a.has_totp ? `<span class="badge success">2FA</span>` : ""}
+          ${accountRiskBadge(a.id)}
+        </div>
+        <div class="acc-card-user">
+          <span class="acc-user-text mono" data-priv="username">${escapeHtml(a.username || "未填用户名")}</span>
+          ${a.username ? `<button type="button" class="icon-btn inline-copy" data-copy-user="${a.id}" title="复制账号">${ICONS.copy}</button>` : ""}
+        </div>
+      </div>
+    </div>
+    <div class="acc-chips" data-priv="identities">
+      ${ids.slice(0, 3).map(it => identityChip(it, isMasked && state.maskFields.identities)).join("")}
+      ${ids.length > 3 ? `<span class="badge neutral">+${ids.length - 3}</span>` : ""}
+      ${!ids.length ? `<span class="muted small">未绑定身份</span>` : ""}
+    </div>
+    <div class="acc-card-foot">
+      <span class="muted small"${catLabel ? ' data-priv="category"' : ""}>${escapeHtml(catLabel || "未分类")}</span>
+      <div style="display:flex;gap:3px">
+        ${state.privacyMask ? `<button type="button" class="icon-btn priv-peek-btn" data-peek-aid="${a.id}" title="${isMasked ? "临时查看此条" : "恢复遮蔽此条"}">${isMasked ? ICONS.eye : ICONS.eyeOff}</button>` : ""}
+        ${a.has_password ? `<button type="button" class="icon-btn" data-copy-pw="${a.id}" title="复制密码（30s自动清除）">${ICONS.copy}</button>` : ""}
+        <button type="button" class="icon-btn ${a.pinned ? "active" : ""}" data-pin="${a.id}" title="${a.pinned ? "取消置顶" : "收藏置顶"}">${a.pinned ? ICONS.starFill : ICONS.star}</button>
+        <button type="button" class="icon-btn" data-locate="${a.id}" title="在图谱中定位">${ICONS.graph}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderAccountsView() {
+  const wrap = $("#accounts-wrap");
+  if (!state.accounts.length) {
+    wrap.innerHTML = `
+      <div class="empty-state">
+        <b>密码库还是空的</b>
+        <p class="muted">点击右上角「+ 账号」录入第一条凭据，或在左下角打开密码生成器。</p>
+      </div>`;
+    return;
+  }
+
+  const filtered = sortAccounts(state.accounts.filter(matchAccount));
+  const heading = state.catFilter
+    ? `分类：${state.catFilter}`
+    : (state.nav === "pinned" ? "收藏置顶" : "全部账号");
+
+  const toolbarHtml = `
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <h2 class="view-heading">${escapeHtml(heading)} <span class="badge neutral">${filtered.length}</span></h2>
+        ${state.catFilter ? `<button type="button" class="sm" id="btn-clear-cat">清除分类筛选</button>` : ""}
+        <button type="button" class="sm ${state.onlyIssues ? "primary" : ""}" id="btn-only-issues">仅看待优化项</button>
+        <span class="muted small">按住 Ctrl 多选 · 右键快捷分组</span>
+      </div>
+      <div class="toolbar-right">
+        ${privacyToggleButtonHtml()}
+        <select id="sort-select" title="排序方式">
+          <option value="platform" ${state.sortBy === "platform" ? "selected" : ""}>按平台 A–Z</option>
+          <option value="updated" ${state.sortBy === "updated" ? "selected" : ""}>最近修改</option>
+          <option value="created" ${state.sortBy === "created" ? "selected" : ""}>最近添加</option>
+          <option value="links" ${state.sortBy === "links" ? "selected" : ""}>绑定身份数</option>
+        </select>
+      </div>
+    </div>`;
+
+  if (!filtered.length) {
+    const canQuickAddInCat = !!(state.catFilter && !state.query && !state.onlyIssues);
+    wrap.innerHTML = toolbarHtml + `
+      <div class="empty-state">
+        <b>${canQuickAddInCat ? `分组「${escapeHtml(state.catFilter)}」暂时没有账号` : "没有匹配的账号"}</b>
+        <p class="muted">${canQuickAddInCat ? "你可以直接在该分组下添加新账号，或从其它分组右键移入。" : "试试换个关键词或清除当前筛选条件。"}</p>
+        ${canQuickAddInCat ? `<button type="button" class="primary" id="btn-empty-add-cat">+ 在「${escapeHtml(state.catFilter)}」添加账号</button>` : ""}
+      </div>`;
+    bindAccountsToolbar(wrap);
+    const addEmptyBtn = $("#btn-empty-add-cat", wrap);
+    if (addEmptyBtn) {
+      addEmptyBtn.onclick = () => openAccountModal(null, { category: state.catFilter === "未分类" ? "" : state.catFilter });
+    }
+    return;
+  }
+
+  if (state.layout === "matrix") {
+    const grouped = new Map();
+    filtered.forEach(a => {
+      const key = (a.category && a.category !== "未分类") ? a.category : "未分类";
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(a);
+    });
+    const orderList = getOrderedSidebarCategories().map(x => x.name);
+    const orderedKeys = [];
+    const seenKeys = new Set();
+    orderList.forEach(k => {
+      if (grouped.has(k) && !seenKeys.has(k)) {
+        seenKeys.add(k);
+        orderedKeys.push(k);
+      }
+    });
+    for (const k of grouped.keys()) {
+      if (!seenKeys.has(k)) orderedKeys.push(k);
+    }
+
+    const total = filtered.length || 1;
+    const clustersHtml = orderedKeys.map(catName => {
+      const items = grouped.get(catName) || [];
+      const isUncat = catName === "未分类";
+      const color = catStroke(isUncat ? "" : catName);
+      const pct = Math.max(4, Math.round((items.length / total) * 100));
+      const spanCls = (orderedKeys.length === 1 || items.length >= 3)
+        ? "span-12"
+        : (items.length === 2 ? "span-6" : "span-4");
+      return `
+        <section class="matrix-cluster ${spanCls}" data-cluster-cat="${escapeAttr(catName)}" style="--c:${color}">
+          <div class="matrix-cluster-head${state.privacyMask ? " is-masked" : ""}" title="右键管理该分组">
+            <div class="matrix-cluster-title">
+              <span class="cat-dot" style="background:${color}"></span>
+              <span class="matrix-cluster-name"${isUncat ? "" : ' data-priv="category"'}>${escapeHtml(catName)}</span>
+              <span class="matrix-cluster-count">${items.length}</span>
+              <span class="matrix-share-wrap" title="占当前视图 ${pct}%">
+                <span class="matrix-share-bar"><i style="width:${pct}%"></i></span>
+                <span class="muted small">${pct}%</span>
+              </span>
+            </div>
+            <div class="matrix-cluster-ops">
+              <button type="button" class="sm ghost" data-cluster-filter="${escapeAttr(catName)}" title="${state.catFilter === catName ? "显示全部分类" : "只看此分组"}">${state.catFilter === catName ? "显示全部" : "只看此组"}</button>
+              <button type="button" class="icon-btn" data-cluster-add="${escapeAttr(catName)}" title="在此分组添加账号">${ICONS.plus}</button>
+            </div>
+          </div>
+          <div class="cluster-card-grid">
+            ${items.map(renderAccountCardHtml).join("")}
+          </div>
+        </section>`;
+    }).join("");
+
+    wrap.innerHTML = toolbarHtml + `<div class="matrix-board">${clustersHtml}</div>`;
+    bindAccountsToolbar(wrap);
+    bindAccountItemEvents(wrap);
+    wrap.querySelectorAll("[data-cluster-filter]").forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const c = btn.dataset.clusterFilter;
+        state.catFilter = state.catFilter === c ? "" : c;
+        render();
+      };
+    });
+    wrap.querySelectorAll("[data-cluster-add]").forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const c = btn.dataset.clusterAdd;
+        openAccountModal(null, { category: c === "未分类" ? "" : c });
+      };
+    });
+    wrap.querySelectorAll("[data-cluster-cat]").forEach(sec => {
+      const head = $(".matrix-cluster-head", sec);
+      if (!head) return;
+      head.oncontextmenu = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const c = sec.dataset.clusterCat;
+        const cnt = state.accounts.filter(a => ((a.category && a.category !== "未分类") ? a.category : "未分类") === c).length;
+        openCategoryContextMenu(e.clientX, e.clientY, c, cnt);
+      };
+    });
+    return;
+  }
+
+  // 默认模式：现代高密度列表
+  wrap.innerHTML = toolbarHtml + `<div class="acc-list">${filtered.map(a => {
+    const ids = identitiesOf(a.id);
+    const isSel = state.sel && state.sel.type === "account" && state.sel.id === a.id;
+    const isMulti = state.selectedIds.has(a.id);
+    const isMasked = state.privacyMask && !state.revealedAccountIds.has(a.id);
+    const catText = (a.category && a.category !== "未分类") ? a.category : "";
+    return `<div class="acc-row ${isSel ? "sel" : ""} ${isMulti ? "multi-sel" : ""} ${isMasked ? "is-masked" : ""}" data-aid="${a.id}">
+      <div class="plat-avatar" style="background:${avatarBg(a.platform)}">
+        <span class="plat-avatar-txt" data-priv="platform">${escapeHtml(avatarText(a.platform))}</span>
+        ${isMulti ? `<span class="sel-check-badge">✓</span>` : ""}
+      </div>
+      <div class="acc-main">
+        <div class="acc-title">
+          <span class="plat-name" data-priv="platform">${escapeHtml(a.platform)}</span>
+          ${a.pinned ? `<span style="color:var(--warning)" title="已置顶">★</span>` : ""}
+          ${a.has_totp ? `<span class="badge success">2FA</span>` : ""}
+          ${accountRiskBadge(a.id)}
+        </div>
+        <div class="acc-sub">
+          ${catText ? `<span data-priv="category">${escapeHtml(catText)}</span>` : ""}
+          ${a.url ? `<span data-priv="url">${escapeHtml(shortHost(a.url))}</span>` : ""}
+          ${a.updated_at ? `<span>更新于 ${escapeHtml(a.updated_at.slice(0, 10))}</span>` : ""}
+        </div>
+      </div>
+      <div class="acc-user">
+        <span class="acc-user-text mono" data-priv="username">${escapeHtml(a.username || "—")}</span>
+        ${a.username ? `<button type="button" class="icon-btn inline-copy" data-copy-user="${a.id}" title="复制账号">${ICONS.copy}</button>` : ""}
+      </div>
+      <div class="acc-chips" data-priv="identities">
+        ${ids.slice(0, 2).map(it => identityChip(it, isMasked && state.maskFields.identities)).join("")}
+        ${ids.length > 2 ? `<span class="badge neutral">+${ids.length - 2}</span>` : ""}
+      </div>
+      <div class="acc-quick-ops">
+        ${state.privacyMask ? `<button type="button" class="icon-btn priv-peek-btn" data-peek-aid="${a.id}" title="${isMasked ? "临时查看此条" : "恢复遮蔽此条"}">${isMasked ? ICONS.eye : ICONS.eyeOff}</button>` : ""}
+        ${a.has_password ? `<button type="button" class="icon-btn" data-copy-pw="${a.id}" title="复制密码（30s自动清除）">${ICONS.copy}</button>` : ""}
+        <button type="button" class="icon-btn ${a.pinned ? "active" : ""}" data-pin="${a.id}" title="${a.pinned ? "取消置顶" : "收藏置顶"}">${a.pinned ? ICONS.starFill : ICONS.star}</button>
+        <button type="button" class="icon-btn" data-locate="${a.id}" title="在图谱中定位">${ICONS.graph}</button>
+      </div>
+    </div>`;
+  }).join("")}</div>`;
+
+  bindAccountsToolbar(wrap);
+  bindAccountItemEvents(wrap);
+}
+
+function bindAccountsToolbar(wrap) {
+  const clr = $("#btn-clear-cat", wrap);
+  if (clr) clr.onclick = () => { state.catFilter = ""; render(); };
+  const iss = $("#btn-only-issues", wrap);
+  if (iss) iss.onclick = () => { state.onlyIssues = !state.onlyIssues; render(); };
+  const sort = $("#sort-select", wrap);
+  if (sort) sort.onchange = () => {
+    state.sortBy = sort.value;
+    localStorage.setItem("pwgraph_sort", state.sortBy);
+    renderAccountsView();
+  };
+  bindPrivacyToggle(wrap);
+}
+
+function flashCopyBtn(btn) {
+  if (!btn) return;
+  const orig = btn.innerHTML;
+  btn.innerHTML = ICONS.check;
+  btn.classList.add("copy-ok");
+  setTimeout(() => {
+    btn.innerHTML = orig;
+    btn.classList.remove("copy-ok");
+  }, 850);
+}
+
+function bindAccountItemEvents(wrap) {
+  wrap.querySelectorAll("[data-aid]").forEach(el => {
+    const aid = Number(el.dataset.aid);
+    el.onclick = e => {
+      if (e.target.closest("button")) return;
+      closeContextMenu();
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        if (state.selectedIds.has(aid)) state.selectedIds.delete(aid);
+        else state.selectedIds.add(aid);
+        syncMultiSelectionDom();
+        return;
+      }
+      if (state.selectedIds.size > 0) {
+        state.selectedIds.clear();
+      }
+      state.sel = { type: "account", id: aid };
+      render();
+    };
+    el.oncontextmenu = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!state.selectedIds.has(aid)) {
+        state.selectedIds.clear();
+        state.selectedIds.add(aid);
+        syncMultiSelectionDom();
+      }
+      openAccountCategoryMenu(e.clientX, e.clientY, [...state.selectedIds]);
+    };
+  });
+  wrap.querySelectorAll("[data-peek-aid]").forEach(btn => {
+    btn.onclick = e => {
+      e.stopPropagation();
+      const aid = Number(btn.dataset.peekAid);
+      if (state.revealedAccountIds.has(aid)) state.revealedAccountIds.delete(aid);
+      else state.revealedAccountIds.add(aid);
+      renderAccountsView();
+    };
+  });
+  wrap.querySelectorAll("[data-copy-user]").forEach(btn => {
+    btn.onclick = e => {
+      e.stopPropagation();
+      const a = state.accounts.find(x => x.id === Number(btn.dataset.copyUser));
+      if (a && a.username) { copyText(a.username, "账号"); flashCopyBtn(btn); }
+    };
+  });
+  wrap.querySelectorAll("[data-copy-pw]").forEach(btn => {
+    btn.onclick = async e => {
+      e.stopPropagation();
+      const r = await api("/api/reveal?id=" + btn.dataset.copyPw);
+      if (r.password != null) { copyText(r.password, "密码", true); flashCopyBtn(btn); }
+    };
+  });
+  wrap.querySelectorAll("[data-pin]").forEach(btn => {
+    btn.onclick = async e => {
+      e.stopPropagation();
+      const aid = Number(btn.dataset.pin);
+      const a = state.accounts.find(x => x.id === aid);
+      if (!a) return;
+      await api("/api/account_pin", { id: aid, pinned: !a.pinned });
+      await loadData();
+      broadcastSync("reload");
+    };
+  });
+  wrap.querySelectorAll("[data-locate]").forEach(btn => {
+    btn.onclick = e => {
+      e.stopPropagation();
+      locateInGraph("account", Number(btn.dataset.locate));
+    };
+  });
+}
+
+function identityChip(i, masked = false) {
+  const cls = ["chip"];
+  if (i.kind === "phone") cls.push("phone");
+  if (i.ownership === "other") cls.push("other");
+  const prefix = i.kind === "phone" ? "☎" : (i.kind === "email" ? "@" : "•");
+  const text = i.label ? `${i.label} · ${i.value}` : i.value;
+  return `<span class="${cls.join(" ")}"${masked ? "" : ` title="${escapeAttr(text)}"`}>${prefix} ${escapeHtml(text)}</span>`;
+}
+
+function treemap(items, x, y, w, h, vertical) {
+  if (!items.length) return [];
+  if (items.length === 1) return [{ ...items[0], x, y, w, h }];
+  const total = items.reduce((s, it) => s + it.value, 0);
+  if (total <= 0) return [];
+  let acc = 0, split = 0;
+  for (let i = 0; i < items.length; i++) {
+    acc += items[i].value;
+    split = i;
+    if (acc >= total / 2) break;
+  }
+  const first = items.slice(0, split + 1);
+  const second = items.slice(split + 1);
+  if (!second.length) return [{ ...items[0], x, y, w, h }];
+  const ratio = first.reduce((s, it) => s + it.value, 0) / total;
+  if (vertical) {
+    const w1 = w * ratio;
+    return [...treemap(first, x, y, w1, h, false), ...treemap(second, x + w1, y, w - w1, h, false)];
+  }
+  const h1 = h * ratio;
+  return [...treemap(first, x, y, w, h1, true), ...treemap(second, x, y + h1, w, h - h1, true)];
+}
+
+/* ---------------- 身份簿视图 ---------------- */
+function renderIdentitiesView() {
+  const wrap = $("#identities-wrap");
+  const items = state.identities.filter(i => {
+    if (state.identFilter === "email" && i.kind !== "email") return false;
+    if (state.identFilter === "phone" && i.kind !== "phone") return false;
+    if (state.identFilter === "other" && i.ownership !== "other") return false;
+    if (state.identFilter === "unused" && accountsOf(i.id).length > 0) return false;
+    return matchQuery(i.value, i.label, i.owner_note, i.note, ...accountsOf(i.id).map(a => a.platform));
+  });
+
+  const filterBar = `
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <h2 class="view-heading">身份簿 <span class="badge neutral">${items.length}</span></h2>
+        <div class="seg-switch" id="ident-filter-seg">
+          <button type="button" data-if="all" class="${state.identFilter === "all" ? "on" : ""}">全部</button>
+          <button type="button" data-if="email" class="${state.identFilter === "email" ? "on" : ""}">邮箱</button>
+          <button type="button" data-if="phone" class="${state.identFilter === "phone" ? "on" : ""}">手机号</button>
+          <button type="button" data-if="other" class="${state.identFilter === "other" ? "on" : ""}">他人号</button>
+          <button type="button" data-if="unused" class="${state.identFilter === "unused" ? "on" : ""}">闲置未绑</button>
+        </div>
+      </div>
+      <div class="toolbar-right">
+        ${privacyToggleButtonHtml()}
+      </div>
+    </div>`;
+
+  if (!items.length) {
+    wrap.innerHTML = filterBar + `<div class="empty-state"><b>没有符合条件的邮箱或号码</b></div>`;
+  } else {
+    const { identToAcc } = computeMergedEmailMap();
+    wrap.innerHTML = filterBar + `<div class="ident-grid">${items.map(i => {
+      const accts = accountsOf(i.id);
+      const hostId = identToAcc[i.id];
+      const hostAcc = hostId ? state.accounts.find(a => a.id === hostId) : null;
+      const isSel = state.sel && state.sel.type === "identity" && state.sel.id === i.id;
+      const isMasked = state.privacyMask && !state.revealedIdentityIds.has(i.id);
+      const iconChar = i.kind === "phone" ? "☎" : (i.kind === "email" ? "@" : "•");
+      return `<div class="ident-card ${isSel ? "sel" : ""} ${i.ownership === "other" ? "other" : ""} ${isMasked ? "is-masked" : ""}" data-iid="${i.id}">
+        <div class="ident-head">
+          <div class="ident-icon ${i.kind}">${iconChar}</div>
+          <div style="min-width:0;flex:1">
+            <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span data-priv="identities">${escapeHtml(i.label || (i.kind === "phone" ? "手机号" : i.kind === "email" ? "邮箱" : "其他身份"))}</span>
+              ${hostAcc ? `<span class="badge primary" data-priv="platform" style="cursor:pointer" data-jump-acc="${hostAcc.id}">主账号：${escapeHtml(hostAcc.platform)}</span>` : ""}
+              ${i.ownership === "other" ? `<span class="badge danger" data-priv="identities">他人 · ${escapeHtml(i.owner_note || "未填归属")}</span>` : ""}
+              <span class="badge neutral" style="margin-left:auto">${accts.length} 绑定</span>
+            </div>
+            <div class="mono" data-priv="identities" style="font-size:12.5px;color:var(--text-2);margin-top:3px;word-break:break-all">${escapeHtml(i.value)}</div>
+          </div>
+        </div>
+        <div class="ident-bound-list" data-priv="platform">
+          ${accts.slice(0, 6).map(a => `<span class="ident-plat-pill" data-jump-acc="${a.id}">${escapeHtml(a.platform)}</span>`).join("")}
+          ${accts.length > 6 ? `<span class="badge neutral">+${accts.length - 6}</span>` : ""}
+          ${!accts.length ? `<span class="muted small">暂未绑定任何平台</span>` : ""}
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:4px;border-top:1px dashed var(--border);padding-top:6px">
+          ${state.privacyMask ? `<button type="button" class="sm ghost priv-peek-btn" data-peek-iid="${i.id}" title="${isMasked ? "临时查看此条" : "恢复遮蔽"}">${isMasked ? ICONS.eye : ICONS.eyeOff}</button>` : ""}
+          <button type="button" class="sm ghost" data-copy-ident="${escapeAttr(i.value)}">复制</button>
+          <button type="button" class="sm ghost" data-locate-ident="${i.id}">图谱查看</button>
+          <button type="button" class="sm ghost" data-edit-ident="${i.id}">编辑</button>
+        </div>
+      </div>`;
+    }).join("")}</div>`;
+  }
+
+  bindPrivacyToggle(wrap);
+  wrap.querySelectorAll("[data-peek-iid]").forEach(b => {
+    b.onclick = e => {
+      e.stopPropagation();
+      const iid = Number(b.dataset.peekIid);
+      if (state.revealedIdentityIds.has(iid)) state.revealedIdentityIds.delete(iid);
+      else state.revealedIdentityIds.add(iid);
+      renderIdentitiesView();
+    };
+  });
+
+  wrap.querySelectorAll("#ident-filter-seg button").forEach(b => {
+    b.onclick = () => { state.identFilter = b.dataset.if; renderIdentitiesView(); };
+  });
+  wrap.querySelectorAll("[data-iid]").forEach(el => {
+    el.onclick = e => {
+      if (e.target.closest("button") || e.target.closest("[data-jump-acc]")) return;
+      state.sel = { type: "identity", id: Number(el.dataset.iid) };
+      render();
+    };
+  });
+  wrap.querySelectorAll("[data-jump-acc]").forEach(pill => {
+    pill.onclick = e => {
+      e.stopPropagation();
+      state.sel = { type: "account", id: Number(pill.dataset.jumpAcc) };
+      renderDetail();
+    };
+  });
+  wrap.querySelectorAll("[data-copy-ident]").forEach(b => {
+    b.onclick = e => { e.stopPropagation(); copyText(b.dataset.copyIdent, "身份信息"); };
+  });
+  wrap.querySelectorAll("[data-locate-ident]").forEach(b => {
+    b.onclick = e => { e.stopPropagation(); locateInGraph("identity", Number(b.dataset.locateIdent)); };
+  });
+  wrap.querySelectorAll("[data-edit-ident]").forEach(b => {
+    b.onclick = e => { e.stopPropagation(); openIdentityModal(Number(b.dataset.editIdent)); };
+  });
+}
+
+/* ---------------- 安全体检视图 ---------------- */
+function renderAuditView() {
+  const wrap = $("#audit-wrap");
+  const sum = state.audit.summary || {};
+  const score = sum.health_score ?? 100;
+  const ringColor = score >= 85 ? "var(--success)" : (score >= 60 ? "var(--warning)" : "var(--danger)");
+  const r = 46;
+  const circ = 2 * Math.PI * r;
+  const offset = circ * (1 - score / 100);
+
+  const reusedGroups = state.audit.reused_groups || [];
+  const healthMap = state.audit.account_health || {};
+  const weakList = state.accounts.filter(a => {
+    const h = healthMap[String(a.id)];
+    return h && (h.issues.includes("weak") || h.issues.includes("missing_pw"));
+  });
+  const unlinkedList = state.accounts.filter(a => {
+    const h = healthMap[String(a.id)];
+    return h && h.issues.includes("no_identity");
+  });
+  const otherList = state.accounts.filter(a => {
+    const h = healthMap[String(a.id)];
+    return h && h.issues.includes("other_identity");
+  });
+
+  wrap.innerHTML = `
+    <div class="toolbar">
+      <div class="toolbar-left"><h2 class="view-heading">安全体检（Watchtower）</h2></div>
+      <div class="toolbar-right">${privacyToggleButtonHtml()}</div>
+    </div>
+    <div class="audit-hero">
+      <div class="score-ring">
+        <svg viewBox="0 0 110 110">
+          <circle cx="55" cy="55" r="${r}" fill="none" stroke="var(--bg-subtle)" stroke-width="10"/>
+          <circle cx="55" cy="55" r="${r}" fill="none" stroke="${ringColor}" stroke-width="10"
+            stroke-linecap="round" stroke-dasharray="${circ}" stroke-dashoffset="${offset}"/>
+        </svg>
+        <div class="score-val">
+          <div class="score-num" style="color:${ringColor}">${score}</div>
+          <div class="score-lbl">健康评分</div>
+        </div>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-num" style="color:${sum.reused_accounts ? "var(--danger)" : "var(--success)"}">${sum.reused_accounts || 0}</div>
+          <div class="kpi-lbl">共用密码账号（${sum.reused_groups_count || 0} 组）</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-num" style="color:${(sum.weak_accounts || 0) + (sum.missing_pw_accounts || 0) ? "var(--warning)" : "var(--success)"}">${(sum.weak_accounts || 0) + (sum.missing_pw_accounts || 0)}</div>
+          <div class="kpi-lbl">弱密码 / 未设密码</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-num" style="color:var(--primary)">${sum.totp_accounts || 0}</div>
+          <div class="kpi-lbl">已配置 2FA 动态口令</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-num">${sum.other_identity_accounts || 0}</div>
+          <div class="kpi-lbl">绑定他人身份账号</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="audit-section">
+      <h3>🔴 共用密码风险组 <span class="badge ${reusedGroups.length ? "danger" : "success"}">${reusedGroups.length}</span></h3>
+      ${reusedGroups.length ? reusedGroups.map(g => {
+        const accs = g.account_ids.map(id => state.accounts.find(x => x.id === id)).filter(Boolean);
+        return `<div class="reuse-group-card">
+          <div class="reuse-group-head">
+            <span><strong>第 ${g.group_id} 组</strong> · 以下 ${accs.length} 个平台使用了完全相同的密码（一处泄露全部连坐）</span>
+            <button type="button" class="sm" data-graph-reuse>在图谱中查看连线</button>
+          </div>
+          <div class="audit-items-row">
+            ${accs.map(a => `<button type="button" class="audit-chip-btn ${state.privacyMask ? "is-masked" : ""}" data-audit-acc="${a.id}"><span data-priv="platform">${escapeHtml(a.platform)}</span> · <span class="mono" data-priv="username">${escapeHtml(a.username || "无账号")}</span></button>`).join("")}
+          </div>
+        </div>`;
+      }).join("") : `<div class="note-box">未发现重复密码，所有已设密码彼此独立。</div>`}
+    </div>
+
+    <div class="audit-section">
+      <h3>🟠 弱密码与未设密码 <span class="badge ${weakList.length ? "warning" : "success"}">${weakList.length}</span></h3>
+      ${weakList.length ? `<div class="audit-items-row">
+        ${weakList.map(a => {
+          const h = healthMap[String(a.id)];
+          const reason = h.issues.includes("missing_pw") ? "未设密码" : (h.strength_issues || []).join("、");
+          return `<button type="button" class="audit-chip-btn ${state.privacyMask ? "is-masked" : ""}" data-audit-acc="${a.id}"><strong data-priv="platform">${escapeHtml(a.platform)}</strong>（${escapeHtml(reason || "强度偏弱")}）</button>`;
+        }).join("")}
+      </div>` : `<div class="note-box">当前全部账号密码强度达标。</div>`}
+    </div>
+
+    <div class="audit-section">
+      <h3>⚪ 孤岛账号（未绑定任何邮箱 / 手机）<span class="badge neutral">${unlinkedList.length}</span></h3>
+      ${unlinkedList.length ? `<div class="audit-items-row">
+        ${unlinkedList.map(a => `<button type="button" class="audit-chip-btn ${state.privacyMask ? "is-masked" : ""}" data-audit-acc="${a.id}"><span data-priv="platform">${escapeHtml(a.platform)}</span>${a.username ? ` · <span data-priv="username">${escapeHtml(a.username)}</span>` : ""}</button>`).join("")}
+      </div>` : `<div class="note-box">所有账号都已建立身份绑定。</div>`}
+    </div>
+
+    ${otherList.length ? `<div class="audit-section">
+      <h3>🟣 绑定他人身份的账号 <span class="badge purple">${otherList.length}</span></h3>
+      <div class="audit-items-row">
+        ${otherList.map(a => `<button type="button" class="audit-chip-btn ${state.privacyMask ? "is-masked" : ""}" data-audit-acc="${a.id}"><span data-priv="platform">${escapeHtml(a.platform)}</span>${a.username ? ` · <span data-priv="username">${escapeHtml(a.username)}</span>` : ""}</button>`).join("")}
+      </div>
+    </div>` : ""}
+  `;
+
+  bindPrivacyToggle(wrap);
+
+  wrap.querySelectorAll("[data-audit-acc]").forEach(b => {
+    b.onclick = () => {
+      state.sel = { type: "account", id: Number(b.dataset.auditAcc) };
+      renderDetail();
+    };
+  });
+  wrap.querySelectorAll("[data-graph-reuse]").forEach(b => {
+    b.onclick = () => {
+      state.nav = "graph";
+      state.graphFilter = "reuse";
+      render();
+    };
+  });
+}
+
+const NATIVE_EMAIL_HOSTS = [
+  { domains: ["@gmail.com", "@googlemail.com"], keywords: ["谷歌", "google", "gmail"] },
+  { domains: ["@163.com", "@126.com", "@yeah.net"], keywords: ["网易", "163", "126", "yeah"] },
+  { domains: ["@qq.com", "@foxmail.com"], keywords: ["qq", "腾讯", "foxmail"] },
+  { domains: ["@outlook.com", "@hotmail.com", "@live.com"], keywords: ["outlook", "hotmail", "微软", "microsoft"] },
+  { domains: ["@icloud.com"], keywords: ["icloud", "apple", "苹果"] },
+];
+
+function isNativeEmailAccount(platform, username) {
+  const u = (username || "").trim().toLowerCase();
+  const p = (platform || "").trim().toLowerCase();
+  if (!u.includes("@") || !p) return false;
+  return NATIVE_EMAIL_HOSTS.some(rule =>
+    rule.domains.some(d => u.endsWith(d)) && rule.keywords.some(k => p.includes(k)),
+  );
+}
+
+function computeMergedEmailMap() {
+  const identToAcc = {};
+  const accToIdent = {};
+  for (const ident of state.identities) {
+    if (ident.kind !== "email") continue;
+    const valLower = (ident.value || "").trim().toLowerCase();
+    if (!valLower) continue;
+    const host = state.accounts.find(a =>
+      (a.username || "").trim().toLowerCase() === valLower && isNativeEmailAccount(a.platform, a.username),
+    );
+    if (host && !accToIdent[host.id]) {
+      identToAcc[ident.id] = host.id;
+      accToIdent[host.id] = ident;
+    }
+  }
+  return { identToAcc, accToIdent };
+}
+
+/* ---------------- 关系图谱 ---------------- */
+function buildGraph() {
+  const isDark = state.theme === "dark";
+  const fontColor = isDark ? "#eef1f7" : "#16181f";
+  const edgeNormal = isDark ? "#354159" : "#cfd6e4";
+  const nodes = [];
+  const edges = [];
+  const { identToAcc, accToIdent } = computeMergedEmailMap();
+
+  const resolvedLinks = [];
+  const edgeSeen = new Set();
+  for (const l of state.links) {
+    const mergedHostId = identToAcc[l.identity_id];
+    const fromNode = "a" + l.account_id;
+    const toNode = mergedHostId ? ("a" + mergedHostId) : ("i" + l.identity_id);
+    if (fromNode === toNode) continue;
+    const pairKey = fromNode < toNode ? `${fromNode}|${toNode}` : `${toNode}|${fromNode}`;
+    if (edgeSeen.has(pairKey)) continue;
+    edgeSeen.add(pairKey);
+    resolvedLinks.push({ id: `e_${fromNode}_${toNode}`, from: fromNode, to: toNode });
+  }
+
+  const deg = {};
+  resolvedLinks.forEach(e => {
+    deg[e.from] = (deg[e.from] || 0) + 1;
+    deg[e.to] = (deg[e.to] || 0) + 1;
+  });
+
+  const healthMap = state.audit.account_health || {};
+  const masked = !!state.privacyMask;
+  const maskPlat = masked && !!state.maskFields.platform;
+  const maskUser = masked && !!state.maskFields.username;
+  const maskIdent = masked && !!state.maskFields.identities;
+
+  for (const a of state.accounts) {
+    const stroke = catStroke(a.category);
+    const bg = isDark ? "#1e2738" : "#eff5ff";
+    const d = deg["a" + a.id] || 0;
+    const h = healthMap[String(a.id)] || {};
+    const isReused = (h.issues || []).includes("reused");
+    const isEmailHost = !!accToIdent[a.id];
+    const pTxt = maskPlat ? `账号 #${a.id}` : a.platform;
+    const uTxt = a.username ? (maskUser ? "••••••" : a.username) : "";
+    const lbl = uTxt ? `${pTxt}\n${uTxt}` : pTxt;
+    const ttl = (maskPlat || maskUser)
+      ? `${pTxt}${uTxt ? "\n" + uTxt : ""}\n（连接 ${d} 个）${isReused ? "\n⚠ 存在密码复用" : ""}`
+      : `${a.platform}${a.username ? "\n" + a.username : ""}${a.note ? "\n" + a.note : ""}${isEmailHost ? "\n（原生邮箱主账号已合一）" : ""}\n（连接 ${d} 个）${isReused ? "\n⚠ 存在密码复用" : ""}`;
+    nodes.push({
+      id: "a" + a.id,
+      label: lbl,
+      title: ttl,
+      shape: "dot",
+      size: 13 + Math.min(d, 8) * 2.1,
+      color: {
+        background: bg,
+        border: isReused && state.graphFilter === "reuse" ? "#dc2626" : stroke,
+        highlight: { background: bg, border: isDark ? "#fff" : "#111" },
+      },
+      font: { color: fontColor, size: 12.5, multi: "br" },
+      borderWidth: isReused && state.graphFilter === "reuse" ? 3.5 : (isEmailHost ? 2.8 : 2.2),
+      _kind: "account",
+      _id: a.id,
+      _reused: isReused,
+      _identKind: isEmailHost ? "email" : "",
+    });
+  }
+
+  for (const i of state.identities) {
+    if (identToAcc[i.id]) continue; // 已合并到同名原生邮箱宿主账号
+    const isOther = i.ownership === "other";
+    const d = deg["i" + i.id] || 0;
+    let shape = "box";
+    let bg = isDark ? "#142c22" : "#e6f7ee";
+    let border = "#16a34a";
+    if (i.kind === "phone") {
+      shape = "ellipse";
+      bg = isDark ? "#2d2112" : "#fff3dc";
+      border = "#d97706";
+    }
+    if (isOther) {
+      bg = isDark ? "#33171b" : "#fef2f2";
+      border = "#dc2626";
+    }
+    const kindLbl = i.kind === "phone" ? "手机" : (i.kind === "email" ? "邮箱" : "身份");
+    const iLbl = maskIdent ? `${kindLbl} #${i.id}` : (i.label && i.label.length <= 6 ? `${i.label}\n${i.value}` : i.value);
+    const iTtl = maskIdent
+      ? `${kindLbl}（隐私遮蔽中 · 连接 ${d} 个）`
+      : `${i.kind === "phone" ? "手机" : "邮箱"}：${i.value}${isOther ? "\n（别人的：" + (i.owner_note || "") + "）" : ""}\n（连接 ${d} 个）`;
+    nodes.push({
+      id: "i" + i.id,
+      label: iLbl,
+      title: iTtl,
+      shape,
+      margin: { top: 8, right: 12, bottom: 8, left: 12 },
+      color: { background: bg, border, highlight: { background: bg, border: isDark ? "#fff" : "#111" } },
+      font: { color: fontColor, size: 12, multi: "br" },
+      borderWidth: isOther ? 3 : 2,
+      shapeProperties: { borderDashes: isOther ? [6, 4] : false, borderRadius: 8 },
+      _kind: "identity",
+      _id: i.id,
+      _identKind: i.kind,
+      _other: isOther,
+    });
+  }
+
+  for (const e of resolvedLinks) {
+    edges.push({
+      id: e.id,
+      from: e.from,
+      to: e.to,
+      color: { color: edgeNormal, highlight: "#3b82f6", hover: "#3b82f6" },
+      width: 1.5,
+      _isReuseEdge: false,
+    });
+  }
+
+  // 共用密码虚线警告边（仅在开启 reuse 图层时显示）
+  if (state.graphFilter === "reuse") {
+    for (const grp of state.audit.reused_groups || []) {
+      const ids = grp.account_ids || [];
+      for (let i = 0; i < ids.length - 1; i++) {
+        edges.push({
+          id: `reuse_${grp.group_id}_${ids[i]}_${ids[i + 1]}`,
+          from: "a" + ids[i],
+          to: "a" + ids[i + 1],
+          color: { color: "#dc2626", highlight: "#ef4444" },
+          dashes: [6, 5],
+          width: 2.3,
+          title: `共用密码风险组 #${grp.group_id}`,
+          _isReuseEdge: true,
+        });
+      }
+    }
+  }
+  return { nodes, edges };
+}
+
+function renderGraphControlsState() {
+  document.querySelectorAll("[data-hops]").forEach(b => {
+    b.classList.toggle("on", Number(b.dataset.hops) === state.graphHops);
+  });
+  document.querySelectorAll("[data-gfilter]").forEach(b => {
+    const f = b.dataset.gfilter;
+    b.classList.toggle("on", f === state.graphFilter && f !== "reuse");
+    b.classList.toggle("warn-on", f === state.graphFilter && f === "reuse");
+  });
+  const controls = $("#view-graph .graph-controls");
+  if (controls) {
+    let slot = $("#graph-privacy-pill", controls);
+    if (!slot) {
+      slot = document.createElement("div");
+      slot.id = "graph-privacy-pill";
+      slot.className = "graph-pill";
+      slot.style.padding = "3px";
+      controls.appendChild(slot);
+    }
+    slot.innerHTML = privacyToggleButtonHtml();
+    bindPrivacyToggle(slot, () => { _graphSig = ""; renderGraph(); });
+  }
+  const banner = $("#graph-focus-banner");
+  if (focusNode && nodesDS && nodesDS.get(focusNode)) {
+    const n = nodesDS.get(focusNode);
+    banner.hidden = false;
+    banner.innerHTML = `<span>正在聚焦：<strong>${escapeHtml((n.label || "").replace(/\n/g, " · "))}</strong></span><button type="button" class="sm" id="btn-exit-focus">退出聚焦</button>`;
+    $("#btn-exit-focus").onclick = () => toggleFocus(focusNode);
+  } else {
+    banner.hidden = true;
+  }
+}
+
+function renderGraph() {
+  renderGraphControlsState();
+  const el = $("#graph");
+  const data = buildGraph();
+  const sig = state.theme + "|" + (state.privacyMask ? "1" : "0") + "|" + JSON.stringify(state.maskFields) + "|" + state.graphFilter + "|" + data.nodes.map(n => n.id).join(",") + "|" + data.edges.map(e => e.id).join(",");
+
+  if (network && sig === _graphSig) {
+    applyGraphFilterOrHighlight();
+    return;
+  }
+
+  _graphSig = sig;
+  if (network) { network.destroy(); network = null; }
+  focusNode = null;
+
+  nodesDS = new vis.DataSet(data.nodes);
+  edgesDS = new vis.DataSet(data.edges);
+  network = new vis.Network(el, { nodes: nodesDS, edges: edgesDS }, {
+    physics: {
+      solver: "forceAtlas2Based",
+      forceAtlas2Based: {
+        gravitationalConstant: -115,
+        centralGravity: 0.012,
+        springLength: 195,
+        springConstant: 0.06,
+        damping: 0.52,
+        avoidOverlap: 1.0,
+      },
+      stabilization: { enabled: true, iterations: 360, updateInterval: 25 },
+    },
+    interaction: { hover: true, tooltipDelay: 180 },
+    nodes: { borderWidthSelected: 3 },
+    edges: { smooth: { type: "continuous", roundness: 0.15 } },
+  });
+
+  network.on("click", params => {
+    if (params.nodes.length) {
+      const n = nodesDS.get(params.nodes[0]);
+      state.sel = { type: n._kind, id: n._id };
+      highlightFrom(n);
+      renderDetail();
+    } else {
+      state.sel = null;
+      applyGraphFilterOrHighlight();
+      renderDetail();
+    }
+  });
+
+  network.on("doubleClick", params => {
+    if (params.nodes.length) toggleFocus(params.nodes[0]);
+  });
+
+  network.once("stabilizationIterationsDone", () => {
+    network.setOptions({ physics: { enabled: false } });
+    network.fit({ animation: false });
+    if (network.getScale() < 0.55) {
+      network.moveTo({ position: network.getViewPosition(), scale: 0.55, animation: false });
+    }
+    applyGraphFilterOrHighlight();
+  });
+}
+
+function applyGraphFilterOrHighlight() {
+  if (!nodesDS) return;
+  if (state.query) { highlightByQuery(); return; }
+
+  if (state.graphFilter !== "all") {
+    const keep = new Set();
+    nodesDS.forEach(n => {
+      let match = false;
+      if (state.graphFilter === "email" && n._identKind === "email") match = true;
+      if (state.graphFilter === "phone" && n._kind === "identity" && n._identKind === "phone") match = true;
+      if (state.graphFilter === "other" && n._kind === "identity" && n._other) match = true;
+      if (state.graphFilter === "reuse" && n._kind === "account" && n._reused) match = true;
+      if (match) {
+        keep.add(n.id);
+        edgesDS.forEach(e => {
+          if (e.from === n.id) keep.add(e.to);
+          if (e.to === n.id) keep.add(e.from);
+        });
+      }
+    });
+    if (keep.size) {
+      applyDim(keep);
+      return;
+    }
+  }
+
+  if (state.sel) {
+    const key = (state.sel.type === "account" ? "a" : "i") + state.sel.id;
+    const n = nodesDS.get(key);
+    if (n) { highlightFrom(n); return; }
+  }
+  resetHighlight();
+}
+
+function neighborsOf(nodeId, hops = state.graphHops) {
+  const node = nodesDS.get(nodeId);
+  if (!node) return new Set();
+  const visited = new Set([nodeId]);
+  let frontier = [nodeId];
+  for (let step = 0; step < hops; step++) {
+    const next = [];
+    for (const cur of frontier) {
+      edgesDS.forEach(e => {
+        if (e._isReuseEdge) return;
+        if (e.from === cur && !visited.has(e.to)) { visited.add(e.to); next.push(e.to); }
+        else if (e.to === cur && !visited.has(e.from)) { visited.add(e.from); next.push(e.from); }
+      });
+    }
+    frontier = next;
+  }
+  return visited;
+}
+
+function highlightFrom(node) {
+  applyDim(neighborsOf(node.id, state.graphHops));
+}
+
+function toggleFocus(nodeId) {
+  if (!nodesDS) return;
+  if (focusNode === nodeId) {
+    focusNode = null;
+    nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: false })));
+    edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
+  } else {
+    focusNode = nodeId;
+    const keep = neighborsOf(nodeId, state.graphHops);
+    nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: !keep.has(id) })));
+    edgesDS.update(edgesDS.getIds().map(id => {
+      const e = edgesDS.get(id);
+      return { id, hidden: !(keep.has(e.from) && keep.has(e.to)) };
+    }));
+  }
+  renderGraphControlsState();
+  network.fit({ animation: { duration: 350 } });
+}
+
+function applyDim(keep) {
+  if (!nodesDS) return;
+  const isDark = state.theme === "dark";
+  const activeFont = isDark ? "#eef1f7" : "#16181f";
+  const dimFont = isDark ? "#64748b" : "#c6cbd6";
+  const dimEdge = isDark ? "#232c3d" : "#eef0f5";
+
+  nodesDS.update(nodesDS.getIds().map(id => {
+    const n = nodesDS.get(id);
+    return keep.has(id)
+      ? { id, opacity: 1, font: { ...(n.font || {}), color: activeFont } }
+      : { id, opacity: isDark ? 0.28 : 0.16, font: { ...(n.font || {}), color: dimFont } };
+  }));
+  edgesDS.update(edgesDS.getIds().map(eid => {
+    const e = edgesDS.get(eid);
+    const on = keep.has(e.from) && keep.has(e.to);
+    if (e._isReuseEdge) {
+      return { id: eid, color: on ? { color: "#dc2626" } : { color: dimEdge }, width: on ? 2.4 : 1 };
+    }
+    return {
+      id: eid,
+      color: on ? { color: "#3b82f6", highlight: "#3b82f6" } : { color: dimEdge, highlight: dimEdge },
+      width: on ? 2.1 : 1,
+    };
+  }));
+}
+
+function highlightByQuery() {
+  if (!nodesDS) return;
+  const q = (state.query || "").trim().toLowerCase();
+  if (!q) {
+    nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: false, opacity: 1 })));
+    edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
+    applyGraphFilterOrHighlight();
+    return;
+  }
+  const keep = new Set();
+  const matched = new Set();
+  nodesDS.getIds().forEach(id => {
+    const n = nodesDS.get(id);
+    const hay = [n.label, n.title].filter(Boolean).join(" ").toLowerCase();
+    if (hay.includes(q)) matched.add(id);
+  });
+  matched.forEach(id => {
+    keep.add(id);
+    edgesDS.forEach(e => {
+      if (e.from === id) keep.add(e.to);
+      else if (e.to === id) keep.add(e.from);
+    });
+  });
+  if (!matched.size) {
+    nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: false, opacity: 1 })));
+    edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
+    return;
+  }
+  nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: !keep.has(id), opacity: 1 })));
+  edgesDS.update(edgesDS.getIds().map(id => {
+    const e = edgesDS.get(id);
+    return { id, hidden: !(keep.has(e.from) && keep.has(e.to)) };
+  }));
+  network.fit({ animation: { duration: 350 } });
+}
+
+function resetHighlight() {
+  if (!nodesDS) return;
+  const isDark = state.theme === "dark";
+  const fontColor = isDark ? "#eef1f7" : "#16181f";
+  const edgeNormal = isDark ? "#354159" : "#cfd6e4";
+  nodesDS.update(nodesDS.getIds().map(id => {
+    const n = nodesDS.get(id);
+    return { id, opacity: 1, font: { ...(n.font || {}), color: fontColor } };
+  }));
+  edgesDS.update(edgesDS.getIds().map(id => {
+    const e = edgesDS.get(id);
+    return e._isReuseEdge
+      ? { id, color: { color: "#dc2626" }, width: 2.3 }
+      : { id, color: { color: edgeNormal, highlight: "#3b82f6" }, width: 1.5 };
+  }));
+}
+
+function locateInGraph(type, id) {
+  state.sel = { type, id };
+  state.nav = "graph";
+  state.graphFilter = "all";
+  render();
+  setTimeout(() => {
+    if (!network || !nodesDS) return;
+    const { identToAcc } = computeMergedEmailMap();
+    const mappedId = type === "identity" && identToAcc[id] ? ("a" + identToAcc[id]) : ((type === "account" ? "a" : "i") + id);
+    const n = nodesDS.get(mappedId);
+    if (n) {
+      network.selectNodes([mappedId]);
+      network.focus(mappedId, { scale: 1.15, animation: { duration: 350 } });
+      highlightFrom(n);
+    }
+  }, 150);
+}
+
+/* ---------------- 2FA 验证器 ---------------- */
+let verifierTimer = null;
+let vfPreviewData = null;
+let vfLastRaw = "";
+let vfStored = [];
+let vfReveal = false;
+
+function stopVerifierTimer() {
+  if (verifierTimer) { clearInterval(verifierTimer); verifierTimer = null; }
+}
+
+function splitCode(code) {
+  if (!code) return "——— ———";
+  const mid = Math.ceil(code.length / 2);
+  return code.slice(0, mid) + " " + code.slice(mid);
+}
+
+function maskCode(text) {
+  return String(text || "").replace(/[0-9]/g, "•");
+}
+
+function vfPaintEye() {
+  const btn = $("#vf-eye");
+  if (!btn) return;
+  btn.innerHTML = `${vfReveal ? ICONS.eyeOff : ICONS.eye}<span>${vfReveal ? "遮住验证码" : "显示验证码"}</span>`;
+  btn.classList.toggle("on", vfReveal);
+  btn.title = vfReveal ? "点一下把所有验证码遮住" : "点一下才显示，默认不露给录屏";
+}
+
+function vfPaintClock() {
+  const el = $("#vf-clock");
+  if (el) el.textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function renderVerifierView() {
+  stopVerifierTimer();
+  vfReveal = false;
+  vfStored.forEach(it => { it.revealed = false; });
+  const wrap = $("#verifier-wrap");
+  const withTotp = state.accounts.filter(a => a.has_totp).length;
+
+  wrap.innerHTML = `
+    <div class="vf-head">
+      <div>
+        <h2>2FA 验证器</h2>
+        <p class="muted small">粘贴密钥立刻出码，全程在本机计算；验证码默认遮住，点「显示验证码」才露。</p>
+      </div>
+      <div class="vf-head-side">
+        <button type="button" class="vf-eye" id="vf-eye"></button>
+        <div class="vf-clock-box">
+          <div class="mono vf-clock" id="vf-clock">--:--:--</div>
+          <div class="muted small">本机时钟</div>
+        </div>
+      </div>
+    </div>
+
+    <section class="vf-panel">
+      <div class="vf-panel-head">
+        <h3>临时验码</h3>
+        <span class="muted small">不写进库，关了页面就没</span>
+      </div>
+      <div class="vf-input-row">
+        <input id="vf-secret" class="mono" placeholder="粘 32 位密钥，或 otpauth://totp/... 链接" autocomplete="off" spellcheck="false" value="${escapeAttr(vfLastRaw)}">
+        <button type="button" class="primary" id="vf-run">出码</button>
+      </div>
+      <div class="vf-preview" id="vf-preview" hidden>
+        <div class="vf-code-big mono" id="vf-code">——— ———</div>
+        <div class="vf-preview-side">
+          <div class="vf-preview-name" id="vf-name"></div>
+          <div class="vf-bar"><span id="vf-bar"></span></div>
+          <div class="vf-preview-foot">
+            <span class="muted small" id="vf-remain"></span>
+            <span class="vf-ops">
+              <button type="button" class="sm" id="vf-copy">复制</button>
+              <button type="button" class="sm" id="vf-save">存入密码本</button>
+            </span>
+          </div>
+        </div>
+      </div>
+      <p class="vf-err err" id="vf-err"></p>
+    </section>
+
+    <section class="vf-panel">
+      <div class="vf-panel-head">
+        <h3>我的 2FA</h3>
+        <span class="muted small" id="vf-stored-tip">${withTotp ? `共 ${withTotp} 个账号` : ""}</span>
+      </div>
+      <div class="vf-grid" id="vf-grid"><div class="vf-empty muted small">正在读取…</div></div>
+    </section>`;
+
+  const input = $("#vf-secret");
+  let debounce = null;
+  input.addEventListener("input", () => {
+    vfLastRaw = input.value;
+    clearTimeout(debounce);
+    if (input.value.trim().length < 16) { vfPreviewData = null; vfPaintPreview(true); $("#vf-err").textContent = ""; return; }
+    debounce = setTimeout(() => vfRunPreview(false), 650);
+  });
+  input.addEventListener("keydown", ev => {
+    if (ev.key === "Enter") { clearTimeout(debounce); vfRunPreview(true); }
+  });
+  input.addEventListener("paste", () => {
+    clearTimeout(debounce);
+    setTimeout(() => vfRunPreview(false), 60);
+  });
+  $("#vf-run").onclick = () => vfRunPreview(true);
+  $("#vf-eye").onclick = () => {
+    vfReveal = !vfReveal;
+    vfPaintEye();
+    vfPaintPreview(true);
+    vfPaintStored(true);
+  };
+  $("#vf-copy").onclick = () => {
+    if (vfPreviewData && vfPreviewData.code) copyText(vfPreviewData.code, "验证码", true);
+  };
+  $("#vf-save").onclick = () => {
+    if (!vfPreviewData || !vfPreviewData.secret) return;
+    const raw = vfLastRaw.trim();
+    const totp = raw.toLowerCase().startsWith("otpauth://") ? raw : vfPreviewData.secret;
+    openAccountModal(null, { totp, platform: vfPreviewData.issuer || "" });
+  };
+
+  vfPaintClock();
+  vfPaintEye();
+  if (vfLastRaw.trim().length >= 16) vfRunPreview(false);
+  vfRefreshStored();
+  verifierTimer = setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    vfTick();
+  }, 1000);
+}
+
+async function vfRunPreview(showErr, auto) {
+  const input = $("#vf-secret");
+  const errEl = $("#vf-err");
+  if (!input|| !errEl) return;
+  const raw = input.value.trim();
+  if (!raw) { if (showErr) errEl.textContent = "先粘一串密钥"; return; }
+  try {
+    const r = await api("/api/totp_preview", { secret: raw }, auto);
+    if (r.error) {
+      vfPreviewData = null;
+      vfPaintPreview(true);
+      errEl.textContent = showErr ? r.error : "";
+      return;
+    }
+    vfPreviewData = r;
+    errEl.textContent = "";
+    vfPaintPreview(true);
+  } catch (e) {
+    if (showErr) errEl.textContent = "验码失败，可能已锁定";
+  }
+}
+
+function vfPaintPreview(force) {
+  const box = $("#vf-preview");
+  if (!box) return;
+  const d = vfPreviewData;
+  if (!d) { box.hidden = true; return; }
+  box.hidden = false;
+
+  const codeEl = $("#vf-code");
+  const next = vfReveal ? splitCode(d.code || "") : maskCode(splitCode(d.code || ""));
+  if (codeEl && (force || codeEl.dataset.code !== next)) {
+    codeEl.dataset.code = next;
+    codeEl.textContent = next;
+    codeEl.classList.remove("pulse");
+    void codeEl.offsetWidth;
+    codeEl.classList.add("pulse");
+  }
+
+  const rem = $("#vf-remain");
+  if (rem) rem.textContent = `${d.remaining} 秒后刷新 · ${d.algorithm} · ${d.period} 秒周期`;
+
+  const bar = $("#vf-bar");
+  if (bar) {
+    bar.style.width = Math.max(0, Math.min(100, (d.remaining / (d.period || 30)) * 100)) + "%";
+    bar.className = d.remaining <= 5 ? "urgent" : (d.remaining <= 10 ? "warn" : "");
+  }
+
+  const name = $("#vf-name");
+  if (name) name.textContent = [d.issuer, d.label].filter(Boolean).join(" · ") || "已解析密钥";
+}
+
+async function vfRefreshStored(auto) {
+  try {
+    const r = await api("/api/totp_all", undefined, auto);
+    const prev = new Set(vfStored.filter(x => x.revealed).map(x => String(x.id)));
+    vfStored = (r.items || []).map(it => ({
+      ...it,
+      revealed: prev.has(String(it.id)),
+      period: it.period || 30,
+      remaining: it.remaining || it.period || 30,
+    }));
+    vfPaintStored(true);
+  } catch (e) { /* 锁定态由 api() 接管 */ }
+}
+
+function vfPaintStored(rebuild) {
+  const grid = $("#vf-grid");
+  if (!grid) return;
+  const usable = vfStored.filter(x => !x.error);
+  const tip = $("#vf-stored-tip");
+  if (tip) tip.textContent = vfStored.length ? `共 ${usable.length} 个账号在出码` : "";
+
+  if (rebuild) {
+    if (!vfStored.length) {
+      grid.innerHTML = `<div class="vf-empty muted small">库里还没有带 2FA 密钥的账号。上面粘一串密钥就能先出码，想长期留用就点「存入密码本」。</div>`;
+      return;
+    }
+    grid.innerHTML = vfStored.map(it => {
+      if (it.error) {
+        return `<div class="vf-card bad">
+          <div class="vf-card-top">
+            <span class="vf-dot" style="background:var(--danger)"></span>
+            <span class="vf-platform">${escapeHtml(it.platform || "未命名")}</span>
+          </div>
+          <div class="vf-card-code err mono">密钥无法解析</div>
+          <div class="vf-user muted small">${escapeHtml(it.username || "")}</div>
+        </div>`;
+      }
+      const shown = vfReveal || !!it.revealed;
+      return `<div class="vf-card" data-vf-id="${it.id}" title="点一下${shown ? "遮住" : "显示"}这个验证码">
+        <div class="vf-card-top">
+          <span class="vf-dot" style="background:${catStroke(it.category || it.platform || "")}"></span>
+          <span class="vf-platform">${escapeHtml(it.platform || "未命名")}</span>
+          <span class="vf-rem" data-vf-rem="${it.id}">${it.remaining}</span>
+        </div>
+        <div class="vf-card-code mono" data-vf-code="${it.id}">${shown ? splitCode(it.code) : maskCode(splitCode(it.code))}</div>
+        <div class="vf-bar small"><span data-vf-bar="${it.id}"></span></div>
+        <div class="vf-card-foot">
+          <span class="vf-user muted small">${escapeHtml(it.username || it.issuer || "")}</span>
+          <button type="button" class="vf-card-eye" data-vf-eye="${it.id}" title="${shown ? "遮住这个验证码" : "显示这个验证码"}">${shown ? ICONS.eyeOff : ICONS.eye}</button>
+        </div>
+      </div>`;
+    }).join("");
+    grid.querySelectorAll("[data-vf-id]").forEach(card => {
+      card.onclick = () => {
+        const it = vfStored.find(x => String(x.id) === card.dataset.vfId);
+        if (!it || it.error) return;
+        if (vfReveal) {
+          // 总开关开着时点单张：关掉总开关，只留这一张显示
+          vfReveal = false;
+          vfStored.forEach(x => { x.revealed = false; });
+          it.revealed = true;
+          vfPaintEye();
+        } else {
+          it.revealed = !it.revealed;
+        }
+        vfPaintStored(true);
+      };
+    });
+  }
+
+  vfStored.forEach(it => {
+    if (it.error) return;
+    const codeEl = $(`[data-vf-code="${it.id}"]`, grid);
+    if (codeEl) {
+      const t = (vfReveal || it.revealed) ? splitCode(it.code) : maskCode(splitCode(it.code));
+      if (codeEl.textContent !== t) codeEl.textContent = t;
+    }
+    const remEl = $(`[data-vf-rem="${it.id}"]`, grid);
+    if (remEl) remEl.textContent = it.remaining;
+    const bar = $(`[data-vf-bar="${it.id}"]`, grid);
+    if (bar) {
+      bar.style.width = Math.max(0, Math.min(100, (it.remaining / it.period) * 100)) + "%";
+      bar.className = it.remaining <= 5 ? "urgent" : (it.remaining <= 10 ? "warn" : "");
+    }
+  });
+}
+
+function vfTick() {
+  const root = $("#view-verifier");
+  if (!root || root.hidden) { stopVerifierTimer(); return; }
+  vfPaintClock();
+
+  let pNeed = false;
+  let sNeed = false;
+
+  if (vfPreviewData) {
+    vfPreviewData.remaining = (vfPreviewData.remaining || 0) - 1;
+    if (vfPreviewData.remaining <= 0) pNeed = true;
+    else vfPaintPreview(false);
+  }
+
+  vfStored.forEach(it => {
+    if (it.error) return;
+    it.remaining -= 1;
+    if (it.remaining <= 0) sNeed = true;
+  });
+
+  if (sNeed) vfRefreshStored(true);
+  else vfPaintStored(false);
+  if (pNeed) vfRunPreview(false, true);
+}
+
+/* ---------------- 右侧滑出式详情抽屉 ---------------- */
+function stopTotpTimer() {
+  totpGen += 1;
+  if (totpTimer) { clearInterval(totpTimer); totpTimer = null; }
+  detailRefreshHook = null;
+}
+
+function renderDetail() {
+  stopTotpTimer();
+  const el = $("#detail");
+  if (!state.sel) { el.hidden = true; el.innerHTML = ""; return; }
+  el.hidden = false;
+
+  if (state.sel.type === "account") {
+    const a = state.accounts.find(x => x.id === state.sel.id);
+    if (!a) { el.hidden = true; return; }
+    const { accToIdent } = computeMergedEmailMap();
+    const mirroredIdent = accToIdent[a.id];
+    const ids = identitiesOf(a.id).filter(i => !mirroredIdent || i.id !== mirroredIdent.id);
+    const downstreamAccounts = mirroredIdent ? accountsOf(mirroredIdent.id).filter(x => x.id !== a.id) : [];
+    const h = (state.audit.account_health || {})[String(a.id)] || {};
+
+    el.innerHTML = `
+      <div class="detail-head">
+        <div class="plat-avatar lg" style="background:${avatarBg(a.platform)}">${escapeHtml(avatarText(a.platform))}</div>
+        <div style="min-width:0;flex:1">
+          <div class="detail-title">${escapeHtml(a.platform)}</div>
+          <div class="detail-sub">
+            <span>${escapeHtml(a.category || "未分类")}</span>
+            ${(h.issues || []).includes("reused") ? `<span class="badge danger">密码共用 ${h.reused_count} 次</span>` : ""}
+            ${(h.issues || []).includes("weak") ? `<span class="badge warning">强度偏弱</span>` : ""}
+          </div>
+        </div>
+        <div class="detail-head-actions">
+          <button type="button" class="icon-btn ${a.pinned ? "active" : ""}" id="d-pin" title="${a.pinned ? "取消置顶" : "收藏置顶"}">${a.pinned ? ICONS.starFill : ICONS.star}</button>
+          <button type="button" class="icon-btn" id="d-locate" title="在图谱中定位">${ICONS.graph}</button>
+          <button type="button" class="icon-btn" data-close title="关闭">✕</button>
+        </div>
+      </div>
+
+      <div class="cred-box">
+        <div class="cred-row">
+          <div class="cred-label"><span>用户名</span></div>
+          <div class="cred-val">
+            <span class="mono">${escapeHtml(a.username || "—")}</span>
+            ${a.username ? `<div class="cred-ops"><button type="button" class="icon-btn" data-copy-text="${escapeAttr(a.username)}" title="复制用户名">${ICONS.copy}</button></div>` : ""}
+          </div>
+        </div>
+
+        <div class="cred-row">
+          <div class="cred-label">
+            <span>密码</span>
+            ${a.has_password ? strengthBadgeHtml(h.score) : ""}
+          </div>
+          <div class="cred-val" id="d-pw-val">
+            ${a.has_password
+              ? `<span class="mono muted" style="letter-spacing:2px">••••••••••••</span>
+                 <div class="cred-ops">
+                   <button type="button" class="icon-btn" id="d-reveal" title="查看明文">${ICONS.eye}</button>
+                   <button type="button" class="icon-btn" id="d-copy-pw" title="复制密码（30s清除）">${ICONS.copy}</button>
+                 </div>`
+              : `<span class="muted">未设置密码</span>`}
+          </div>
+        </div>
+
+        ${a.has_totp ? `
+        <div class="cred-row">
+          <div class="cred-label"><span>动态验证码 (2FA)</span><span id="d-totp-period">30s</span></div>
+          <div class="totp-box" id="d-totp-box">
+            <span class="totp-code masked" id="d-totp-code" title="点眼睛显示">••• •••</span>
+            <span class="totp-timer">
+              <span id="d-totp-rem">--s</span>
+              <button type="button" class="icon-btn" id="d-totp-eye" title="显示验证码">${ICONS.eye}</button>
+              <button type="button" class="icon-btn" id="d-totp-copy" title="复制验证码">${ICONS.copy}</button>
+            </span>
+          </div>
+        </div>` : ""}
+
+        ${a.url ? `
+        <div class="cred-row">
+          <div class="cred-label"><span>网址</span></div>
+          <div class="cred-val">
+            <a href="${escapeAttr(safeHref(a.url))}" target="_blank" rel="noreferrer">${escapeHtml(a.url)}</a>
+            <div class="cred-ops">
+              <button type="button" class="icon-btn" data-copy-text="${escapeAttr(a.url)}" title="复制网址">${ICONS.copy}</button>
+            </div>
+          </div>
+        </div>` : ""}
+      </div>
+
+      ${a.has_custom_fields ? `
+      <div>
+        <div class="sec-title">自定义字段</div>
+        <div class="cred-box" id="d-custom-fields"><div class="cred-row"><span class="muted small">加载中…</span></div></div>
+      </div>` : ""}
+
+      <div>
+        <div class="sec-title">绑定邮箱 / 手机号 (${ids.length})</div>
+        <div class="rel-list">
+          ${ids.map(i => `<div class="rel-item" data-idtype="identity" data-id="${i.id}">
+            <span class="grow">${escapeHtml(i.label ? `${i.label} · ${i.value}` : i.value)}</span>
+            <span class="tag">${i.kind === "phone" ? "手机" : "邮箱"}${i.ownership === "other" ? " · 他人" : ""}</span>
+          </div>`).join("") || '<div class="muted small">暂未绑定身份</div>'}
+        </div>
+      </div>
+
+      ${downstreamAccounts.length ? `
+      <div>
+        <div class="sec-title">使用此邮箱绑定的平台 (${downstreamAccounts.length})</div>
+        <div class="rel-list">
+          ${downstreamAccounts.map(da => `<div class="rel-item" data-idtype="account" data-id="${da.id}">
+            <span class="plat-avatar sm" style="background:${avatarBg(da.platform)}">${escapeHtml(avatarText(da.platform))}</span>
+            <span class="grow">${escapeHtml(da.platform)}</span>
+            <span class="tag mono">${escapeHtml(da.username || "")}</span>
+          </div>`).join("")}
+        </div>
+      </div>` : ""}
+
+      ${a.note ? `<div><div class="sec-title">备注</div><div class="note-box">${escapeHtml(a.note)}</div></div>` : ""}
+
+      ${a.history_count > 0 ? `
+      <div>
+        <div class="sec-title">历史密码 (${a.history_count}) <button type="button" class="sm ghost" id="d-load-hist" style="margin-left:auto">展开查看</button></div>
+        <div id="d-hist-wrap"></div>
+      </div>` : ""}
+
+      <div class="muted small">
+        创建于 ${escapeHtml(a.created_at || "—")}${a.updated_at ? ` · 更新于 ${escapeHtml(a.updated_at.replace("T", " "))}` : ""}
+      </div>
+
+      <div class="detail-foot">
+        <button type="button" class="danger" id="d-del-acc">删除账号</button>
+        <button type="button" class="primary" id="d-edit-acc">${ICONS.edit} 编辑</button>
+      </div>
+    `;
+
+    bindAccountDetailEvents(el, a);
+  } else {
+    const i = state.identities.find(x => x.id === state.sel.id);
+    if (!i) { el.hidden = true; return; }
+    const accts = accountsOf(i.id);
+    const kindText = i.kind === "phone" ? "手机号" : (i.kind === "email" ? "邮箱" : "其他身份");
+
+    el.innerHTML = `
+      <div class="detail-head">
+        <div class="ident-icon ${i.kind}" style="width:44px;height:44px;font-size:18px">${i.kind === "phone" ? "☎" : (i.kind === "email" ? "@" : "•")}</div>
+        <div style="min-width:0;flex:1">
+          <div class="detail-title">${escapeHtml(i.label || i.value)}</div>
+          <div class="detail-sub">${kindText}${i.ownership === "other" ? ` · <span class="badge danger">他人：${escapeHtml(i.owner_note || "未注明")}</span>` : ""}</div>
+        </div>
+        <div class="detail-head-actions">
+          <button type="button" class="icon-btn" id="d-locate-ident" title="在图谱中定位">${ICONS.graph}</button>
+          <button type="button" class="icon-btn" data-close title="关闭">✕</button>
+        </div>
+      </div>
+
+      <div class="cred-box">
+        <div class="cred-row">
+          <div class="cred-label"><span>${i.kind === "phone" ? "手机号码" : "地址 / 标识"}</span></div>
+          <div class="cred-val">
+            <span class="mono">${escapeHtml(i.value)}</span>
+            <button type="button" class="icon-btn" data-copy-text="${escapeAttr(i.value)}" title="复制">${ICONS.copy}</button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="sec-title">绑定此身份的平台 (${accts.length})</div>
+        <div class="rel-list">
+          ${accts.map(a => `<div class="rel-item" data-idtype="account" data-id="${a.id}">
+            <span class="plat-avatar sm" style="background:${avatarBg(a.platform)}">${escapeHtml(avatarText(a.platform))}</span>
+            <span class="grow">${escapeHtml(a.platform)}</span>
+            <span class="tag mono">${escapeHtml(a.username || "")}</span>
+          </div>`).join("") || '<div class="muted small">暂未绑定任何账号</div>'}
+        </div>
+      </div>
+
+      ${i.note ? `<div><div class="sec-title">备注</div><div class="note-box">${escapeHtml(i.note)}</div></div>` : ""}
+
+      <div class="detail-foot">
+        <button type="button" class="danger" id="d-del-ident">删除身份</button>
+        <button type="button" class="primary" id="d-edit-ident">${ICONS.edit} 编辑</button>
+      </div>
+    `;
+
+    $("#d-locate-ident", el).onclick = () => locateInGraph("identity", i.id);
+    $("#d-edit-ident", el).onclick = () => openIdentityModal(i.id);
+    $("#d-del-ident", el).onclick = async () => {
+      if (!(await confirmDialog("删除身份", `确定删除「${i.value}」？所有关联绑定将一并解除。`, "确认删除"))) return;
+      await api("/api/identity_delete", { id: i.id });
+      state.sel = null;
+      toast("身份已删除", "success");
+      await loadData();
+      broadcastSync("reload");
+    };
+  }
+
+  el.querySelectorAll("[data-close]").forEach(b => b.onclick = () => {
+    state.sel = null;
+    if (state.nav === "graph") applyGraphFilterOrHighlight();
+    render();
+  });
+  el.querySelectorAll(".rel-item").forEach(item => {
+    item.onclick = () => {
+      state.sel = { type: item.dataset.idtype, id: Number(item.dataset.id) };
+      render();
+      if (state.nav === "graph" && network) {
+        const key = (item.dataset.idtype === "account" ? "a" : "i") + item.dataset.id;
+        const n = nodesDS.get(key);
+        if (n) { network.selectNodes([key]); network.focus(key, { scale: 1.15, animation: true }); highlightFrom(n); }
+      }
+    };
+  });
+  el.querySelectorAll("[data-copy-text]").forEach(btn => {
+    btn.onclick = e => { e.stopPropagation(); copyText(btn.dataset.copyText, "内容"); };
+  });
+}
+
+function bindAccountDetailEvents(el, a) {
+  $("#d-pin", el).onclick = async () => {
+    await api("/api/account_pin", { id: a.id, pinned: !a.pinned });
+    await loadData();
+    broadcastSync("reload");
+  };
+  $("#d-locate", el).onclick = () => locateInGraph("account", a.id);
+  $("#d-edit-acc", el).onclick = () => openAccountModal(a.id);
+  $("#d-del-acc", el).onclick = async () => {
+    if (!(await confirmDialog("删除账号", `确定删除「${a.platform}」？关联的密码历史与绑定关系也会删除。`, "确认删除"))) return;
+    await api("/api/account_delete", { id: a.id });
+    state.sel = null;
+    toast("账号已删除", "success");
+    await loadData();
+    broadcastSync("reload");
+  };
+
+  let revealedPw = null;
+  const revBtn = $("#d-reveal", el);
+  if (revBtn) {
+    revBtn.onclick = async () => {
+      const box = $("#d-pw-val", el);
+      if (revealedPw !== null) {
+        revealedPw = null;
+        renderDetail();
+        return;
+      }
+      const r = await api("/api/reveal?id=" + a.id);
+      if (r.password != null) {
+        revealedPw = r.password;
+        box.innerHTML = `${renderColoredPassword(r.password)}
+          <div class="cred-ops">
+            <button type="button" class="icon-btn" id="d-hide-pw" title="隐藏">${ICONS.eyeOff}</button>
+            <button type="button" class="icon-btn" id="d-copy-pw2" title="复制密码">${ICONS.copy}</button>
+          </div>`;
+        $("#d-hide-pw", box).onclick = () => renderDetail();
+        $("#d-copy-pw2", box).onclick = () => copyText(r.password, "密码", true);
+      }
+    };
+  }
+  const copyPwBtn = $("#d-copy-pw", el);
+  if (copyPwBtn) {
+    copyPwBtn.onclick = async () => {
+      const r = await api("/api/reveal?id=" + a.id);
+      if (r.password != null) copyText(r.password, "密码", true);
+    };
+  }
+
+  if (a.has_totp) startDetailTotp(el, a.id);
+  if (a.has_custom_fields) loadDetailCustomFields(el, a.id);
+
+  const histBtn = $("#d-load-hist", el);
+  if (histBtn) {
+    histBtn.onclick = async () => {
+      const wrap = $("#d-hist-wrap", el);
+      if (wrap.dataset.loaded === "1") {
+        wrap.innerHTML = "";
+        wrap.dataset.loaded = "0";
+        histBtn.textContent = "展开查看";
+        return;
+      }
+      const r = await api("/api/history?id=" + a.id);
+      const list = r.history || [];
+      wrap.dataset.loaded = "1";
+      histBtn.textContent = "收起";
+      wrap.innerHTML = `<div class="history-list">${list.map(it => `
+        <div class="history-item">
+          <div>
+            <div>${renderColoredPassword(it.password)}</div>
+            <div class="muted small">${escapeHtml((it.changed_at || "").replace("T", " "))}</div>
+          </div>
+          <button type="button" class="icon-btn" data-copy-hist="${escapeAttr(it.password)}" title="复制旧密码">${ICONS.copy}</button>
+        </div>`).join("")}</div>`;
+      wrap.querySelectorAll("[data-copy-hist]").forEach(b => {
+        b.onclick = () => copyText(b.dataset.copyHist, "历史密码", true);
+      });
+    };
+  }
+}
+
+async function startDetailTotp(el, aid) {
+  const myGen = totpGen;
+  let currentCode = "";
+  let remaining = 30;
+  let period = 30;
+  let revealed = false;
+
+  const refreshCode = async (auto) => {
+    try {
+      const r = await api("/api/totp?id=" + aid, undefined, auto);
+      if (myGen !== totpGen || !r || !r.has_totp) return;
+      currentCode = r.code || "";
+      remaining = r.remaining || 30;
+      period = r.period || 30;
+      draw();
+    } catch (e) { /* locked */ }
+  };
+
+  const draw = () => {
+    if (myGen !== totpGen) return;
+    const codeEl = $("#d-totp-code", el);
+    const remEl = $("#d-totp-rem", el);
+    const perEl = $("#d-totp-period", el);
+    if (!codeEl || !remEl) return;
+    const pretty = currentCode ? splitCode(currentCode) : "••• •••";
+    codeEl.textContent = revealed ? pretty : (currentCode ? maskCode(pretty) : "••• •••");
+    codeEl.classList.toggle("masked", !revealed);
+    codeEl.classList.toggle("urgent", remaining <= 5);
+    remEl.textContent = `${remaining}s`;
+    if (perEl) perEl.textContent = `${period}s 周期`;
+  };
+
+  await refreshCode();
+  if (myGen !== totpGen) return;
+  const codeEl = $("#d-totp-code", el);
+  const copyBtn = $("#d-totp-copy", el);
+  const eyeBtn = $("#d-totp-eye", el);
+  if (codeEl) codeEl.onclick = () => { if (currentCode) copyText(currentCode, "动态验证码", true); };
+  if (copyBtn) copyBtn.onclick = () => { if (currentCode) copyText(currentCode, "动态验证码", true); };
+  if (eyeBtn) {
+    eyeBtn.onclick = () => {
+      revealed = !revealed;
+      eyeBtn.innerHTML = revealed ? ICONS.eyeOff : ICONS.eye;
+      eyeBtn.title = revealed ? "遮住验证码" : "显示验证码";
+      draw();
+    };
+  }
+
+  totpTimer = setInterval(async () => {
+    if (myGen !== totpGen) return;
+    if (document.visibilityState !== "visible") return;
+    remaining -= 1;
+    if (remaining <= 0) await refreshCode(true);
+    else draw();
+  }, 1000);
+  // 切回前台时立即拉一次新码（后台期间没跑定时器）
+  detailRefreshHook = () => { if (myGen === totpGen && totpTimer) refreshCode(false); };
+}
+
+async function loadDetailCustomFields(el, aid) {
+  const box = $("#d-custom-fields", el);
+  if (!box) return;
+  try {
+    const r = await api("/api/custom_fields?id=" + aid);
+    const fields = r.fields || [];
+    if (!fields.length) { box.innerHTML = ""; return; }
+    box.innerHTML = fields.map((f, idx) => `
+      <div class="cred-row">
+        <div class="cred-label"><span>${escapeHtml(f.label)}</span></div>
+        <div class="cred-val">
+          <span class="mono" data-cf-val="${idx}">${f.secret ? "••••••••" : escapeHtml(f.value)}</span>
+          <div class="cred-ops">
+            ${f.secret ? `<button type="button" class="icon-btn" data-cf-eye="${idx}" title="显示/隐藏">${ICONS.eye}</button>` : ""}
+            <button type="button" class="icon-btn" data-cf-copy="${idx}" title="复制">${ICONS.copy}</button>
+          </div>
+        </div>
+      </div>`).join("");
+    box.querySelectorAll("[data-cf-eye]").forEach(btn => {
+      let shown = false;
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.cfEye);
+        shown = !shown;
+        $(`[data-cf-val="${idx}"]`, box).textContent = shown ? fields[idx].value : "••••••••";
+        btn.innerHTML = shown ? ICONS.eyeOff : ICONS.eye;
+      };
+    });
+    box.querySelectorAll("[data-cf-copy]").forEach(btn => {
+      btn.onclick = () => {
+        const f = fields[Number(btn.dataset.cfCopy)];
+        copyText(f.value, f.label, !!f.secret);
+      };
+    });
+  } catch (e) { /* ignore */ }
+}
+
+function strengthBadgeHtml(score) {
+  const map = {
+    0: ["neutral", "未设"],
+    1: ["danger", "弱"],
+    2: ["warning", "一般"],
+    3: ["primary", "良好"],
+    4: ["success", "极强"],
+  };
+  const [cls, text] = map[score || 0] || map[0];
+  return `<span class="badge ${cls}">${text}</span>`;
+}
+
+function renderColoredPassword(pw) {
+  let html = "";
+  for (const ch of String(pw || "")) {
+    if (ch >= "0" && ch <= "9") html += `<span class="pw-c-num">${escapeHtml(ch)}</span>`;
+    else if (/[a-zA-Z]/.test(ch)) html += `<span class="pw-c-let">${escapeHtml(ch)}</span>`;
+    else html += `<span class="pw-c-sym">${escapeHtml(ch)}</span>`;
+  }
+  return `<span class="pw-colored">${html}</span>`;
+}
+
+/* ---------------- 模态框与账号/身份/生成器/设置编辑器 ---------------- */
+let _modalCancelCb = null;
+function openModal(title, bodyHtml, onSave, opts = {}) {
+  $("#modal-title").textContent = title;
+  $("#modal-body").innerHTML = bodyHtml;
+  enhancePasswordFields($("#modal-body"));
+  $("#modal").hidden = false;
+  $("#modal-box").classList.toggle("wide", !!opts.wide);
+  const saveBtn = $("#modal-save");
+  saveBtn.hidden = !!opts.hideSave;
+  saveBtn.textContent = opts.saveText || "保存";
+  saveBtn.className = opts.dangerSave ? "danger-solid" : "primary";
+  saveBtn.onclick = onSave || closeModal;
+  _modalCancelCb = opts.onCancel || null;
+  const cancelBtn = $("#modal-cancel");
+  cancelBtn.textContent = opts.cancelText || "取消";
+  cancelBtn.onclick = closeModal;
+  $("#modal-x").onclick = closeModal;
+}
+
+function closeModal() {
+  $("#modal").hidden = true;
+  $("#modal-body").innerHTML = "";
+  if (_modalCancelCb) {
+    const cb = _modalCancelCb;
+    _modalCancelCb = null;
+    cb();
+  }
+}
+
+function localEvaluateScore(pw) {
+  if (!pw) return 0;
+  let kinds = 0;
+  if (/[a-z]/.test(pw)) kinds++;
+  if (/[A-Z]/.test(pw)) kinds++;
+  if (/[0-9]/.test(pw)) kinds++;
+  if (/[^a-zA-Z0-9]/.test(pw)) kinds++;
+  if (pw.length < 6 || (pw.length < 8 && kinds <= 2)) return 1;
+  if (pw.length < 9 || kinds < 2) return 2;
+  if (pw.length < 12 || kinds < 3) return 3;
+  return 4;
+}
+
+async function openAccountModal(id, prefill = {}) {
+  const a = id
+    ? state.accounts.find(x => x.id === id)
+    : { platform: prefill.platform || "", username: prefill.username || "", url: "", category: prefill.category || "", note: "", pinned: false };
+  const bound = id ? identitiesOf(id).map(i => i.id) : [];
+  let initTotp = prefill.totp || "";
+  let initCustomFields = [];
+  let totpLoaded = !(id && a.has_totp);
+  let cfLoaded = !(id && a.has_custom_fields);
+  if (id && a.has_totp) {
+    try { const r = await api(`/api/totp?id=${id}&secret=1`); initTotp = r.secret || ""; totpLoaded = true; } catch (e) {}
+  }
+  if (id && a.has_custom_fields) {
+    try { const r = await api(`/api/custom_fields?id=${id}`); initCustomFields = r.fields || []; cfLoaded = true; } catch (e) {}
+  }
+  // 编辑时载入当前密码，避免密码框空白导致误以为密码丢失
+  let initPw = "";
+  if (id && a.has_password) {
+    try { const r = await api(`/api/reveal?id=${id}`); if (r.password != null) initPw = r.password; } catch (e) {}
+  }
+
+  const existingCats = [...new Set([
+    ...(state.categories || []),
+    ...state.accounts.map(x => x.category),
+  ].filter(c => c && c !== "未分类"))];
+  const sortedIdents = state.identities.slice().sort((x, y) => {
+    const bx = bound.includes(x.id) ? 1 : 0, by = bound.includes(y.id) ? 1 : 0;
+    if (bx !== by) return by - bx;
+    return accountsOf(y.id).length - accountsOf(x.id).length;
+  });
+
+  openModal(id ? `编辑账号 · ${a.platform}` : "新增账号", `
+    <div class="form-grid-2">
+      <div class="field"><label>平台 *</label><input id="f-platform" value="${escapeAttr(a.platform)}" placeholder="GitHub / 网易邮箱"></div>
+      <div class="field"><label>分类</label><input id="f-category" list="cat-suggestions" value="${escapeAttr(a.category || "")}" placeholder="开发 / 邮箱 / 交易">
+        <datalist id="cat-suggestions">${existingCats.map(c => `<option value="${escapeAttr(c)}">`).join("")}</datalist>
+      </div>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="field"><label>用户名</label><input id="f-username" value="${escapeAttr(a.username || "")}" placeholder="登录名或邮箱"></div>
+      <div class="field"><label>网址</label><input id="f-url" value="${escapeAttr(a.url || "")}" placeholder="https://"></div>
+    </div>
+
+    <div class="field">
+      <label>
+        <span>密码${initPw ? "（已载入当前密码，改完保存即更新）" : (id && a.has_password ? "（留空表示保留原密码）" : "")}</span>
+        <button type="button" class="sm" id="f-toggle-gen">🎲 生成强密码</button>
+      </label>
+      <input id="f-password" type="password" value="${escapeAttr(initPw)}" placeholder="${initPw ? "已载入当前密码，点右侧眼睛可查看" : (id && a.has_password ? "留空不改；输入新密码将自动保存旧密码到历史" : "输入密码")}" autocomplete="off" spellcheck="false">
+      <div class="strength-bar" id="f-pw-bar"><span></span><span></span><span></span><span></span></div>
+      <div class="gen-inline" id="f-gen-box" hidden>
+        <div class="row">
+          <span class="muted small" style="white-space:nowrap">长度：<strong id="fg-len-v">16</strong></span>
+          <input type="range" id="fg-len" min="8" max="40" value="16" style="padding:0">
+          <button type="button" class="sm primary" id="fg-roll">换一个并填入</button>
+        </div>
+        <div class="check-row">
+          <label><input type="checkbox" id="fg-sym" checked> 含特殊符号</label>
+          <label><input type="checkbox" id="fg-seg"> 易读分段口令</label>
+          <label><input type="checkbox" id="fg-amb" checked> 排除易混淆 0O1lI</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>2FA 动态口令密钥（可选，支持 otpauth:// 或 Base32）</label>
+      <input id="f-totp" type="password" class="mono" value="${escapeAttr(initTotp)}" placeholder="例如 JBSWY3DPEHPK3PXP 或 otpauth://totp/..." autocomplete="off" spellcheck="false">
+    </div>
+
+    <div class="field">
+      <label><span>已有邮箱 / 手机号（勾选绑定）</span></label>
+      <input id="f-ident-filter" placeholder="快速过滤已有邮箱或号码…" style="padding:5px 9px;font-size:12.5px">
+      <div class="identity-picker" id="f-identities">
+        ${sortedIdents.map(i => `
+          <label data-search="${escapeAttr((i.label || "") + " " + i.value)}">
+            <input type="checkbox" value="${i.id}" ${bound.includes(i.id) ? "checked" : ""}>
+            <span>${escapeHtml(i.label ? `${i.label} · ${i.value}` : i.value)}</span>
+            ${i.ownership === "other" ? `<span class="badge danger">他人</span>` : ""}
+          </label>`).join("") || '<div class="muted small" style="padding:6px">还没有身份，可在下方直接填或点「+ 邮箱/号码」</div>'}
+      </div>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="field"><label>快速新增并绑定：手机号</label><input id="f-phone" placeholder="13800138000" autocomplete="off"></div>
+      <div class="field"><label>快速新增并绑定：邮箱</label><input id="f-email" placeholder="xxx@163.com" autocomplete="off"></div>
+    </div>
+
+    <div class="field">
+      <label><span>自定义字段（如安全问题、PIN、恢复码）</span><button type="button" class="sm" id="f-add-cf">+ 添加字段</button></label>
+      <div id="f-cf-list" style="display:grid;gap:6px"></div>
+    </div>
+
+    <div class="field"><label>备注</label><textarea id="f-note" placeholder="可选备注说明">${escapeHtml(a.note || "")}</textarea></div>
+  `, async () => {
+    const platform = $("#f-platform").value.trim();
+    if (!platform) return toast("平台名不能为空", "warn");
+
+    const identity_ids = [...$("#f-identities").querySelectorAll("input:checked")].map(x => Number(x.value));
+    const new_identities = [];
+    const ph = $("#f-phone").value.trim();
+    const em = $("#f-email").value.trim();
+    if (ph) new_identities.push({ kind: "phone", value: ph, ownership: "self" });
+    if (em) new_identities.push({ kind: "email", value: em, ownership: "self" });
+
+    const custom_fields = [...$("#f-cf-list").querySelectorAll(".cf-editor-row")].map(row => ({
+      label: row.querySelector(".cf-lbl").value.trim(),
+      value: row.querySelector(".cf-val").value.trim(),
+      secret: row.querySelector(".cf-sec").checked,
+    }));
+
+    const payload = {
+      id: id || undefined,
+      platform,
+      username: $("#f-username").value.trim(),
+      url: $("#f-url").value.trim(),
+      category: $("#f-category").value.trim(),
+      note: $("#f-note").value.trim(),
+      identity_ids,
+      new_identities,
+    };
+    const totpVal = $("#f-totp").value.trim();
+    if (totpLoaded || totpVal) payload.totp_secret = totpVal;
+    if (cfLoaded || custom_fields.length) payload.custom_fields = custom_fields;
+    const pw = $("#f-password").value;
+    if (pw) payload.password = pw;
+
+    const r = await api("/api/account", payload);
+    if (r.error) return toast(r.error, "error");
+    closeModal();
+    state.sel = { type: "account", id: r.id };
+    toast(id ? "账号已更新" : "账号已添加", "success");
+    await loadData();
+    broadcastSync("reload");
+  }, { wide: true });
+
+  const body = $("#modal-body");
+  const pwInput = $("#f-password", body);
+  const pwBar = $("#f-pw-bar", body);
+  pwInput.oninput = () => {
+    const s = localEvaluateScore(pwInput.value);
+    pwBar.className = "strength-bar" + (s ? " s" + s : "");
+  };
+  if (pwInput.value) pwInput.dispatchEvent(new Event("input"));
+
+  $("#f-toggle-gen", body).onclick = async () => {
+    const box = $("#f-gen-box", body);
+    box.hidden = !box.hidden;
+    if (!box.hidden && !pwInput.value) $("#fg-roll", body).click();
+  };
+  $("#fg-len", body).oninput = e => { $("#fg-len-v", body).textContent = e.target.value; };
+  $("#fg-roll", body).onclick = async () => {
+    const r = await api("/api/generate_password", {
+      length: Number($("#fg-len", body).value),
+      symbols: $("#fg-sym", body).checked,
+      mode: $("#fg-seg", body).checked ? "segments" : "random",
+      exclude_ambiguous: $("#fg-amb", body).checked,
+    });
+    if (r.password) {
+      pwInput.value = r.password;
+      pwInput.dispatchEvent(new Event("input"));
+    }
+  };
+
+  $("#f-ident-filter", body).oninput = e => {
+    const q = e.target.value.trim().toLowerCase();
+    $("#f-identities", body).querySelectorAll("label").forEach(lbl => {
+      lbl.hidden = q && !lbl.dataset.search.toLowerCase().includes(q);
+    });
+  };
+
+  const cfWrap = $("#f-cf-list", body);
+  const appendCfRow = (cf = { label: "", value: "", secret: false }) => {
+    const row = document.createElement("div");
+    row.className = "cf-editor-row";
+    row.innerHTML = `
+      <input class="cf-lbl" placeholder="字段名" value="${escapeAttr(cf.label)}">
+      <input class="cf-val" placeholder="字段内容" value="${escapeAttr(cf.value)}">
+      <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap"><input type="checkbox" class="cf-sec" ${cf.secret ? "checked" : ""} style="width:auto">掩码</label>
+      <button type="button" class="icon-btn cf-del" title="移除">✕</button>`;
+    row.querySelector(".cf-del").onclick = () => row.remove();
+    cfWrap.appendChild(row);
+  };
+  initCustomFields.forEach(appendCfRow);
+  $("#f-add-cf", body).onclick = () => appendCfRow();
+}
+
+function openIdentityModal(id) {
+  const i = id ? state.identities.find(x => x.id === id) : { kind: "email", value: "", label: "", ownership: "self", owner_note: "", note: "" };
+  openModal(id ? "编辑邮箱 / 手机号" : "新增邮箱 / 手机号", `
+    <div class="form-grid-2">
+      <div class="field"><label>类型</label>
+        <select id="f-kind">
+          <option value="email" ${i.kind === "email" ? "selected" : ""}>邮箱</option>
+          <option value="phone" ${i.kind === "phone" ? "selected" : ""}>手机号</option>
+          <option value="other" ${i.kind === "other" ? "selected" : ""}>其他</option>
+        </select>
+      </div>
+      <div class="field"><label>归属</label>
+        <select id="f-ownership">
+          <option value="self" ${i.ownership === "self" ? "selected" : ""}>我自己的</option>
+          <option value="other" ${i.ownership === "other" ? "selected" : ""}>别人的</option>
+        </select>
+      </div>
+    </div>
+    <div class="field"><label>邮箱地址 / 手机号 *</label><input id="f-value" class="mono" value="${escapeAttr(i.value)}" placeholder="xxx@163.com 或 13800138000"></div>
+    <div class="form-grid-2">
+      <div class="field"><label>显示名（≤6 字可在图谱简写）</label><input id="f-label" value="${escapeAttr(i.label || "")}" placeholder="网易主邮箱 / 手机1"></div>
+      <div class="field"><label>是谁的（别人的号才填）</label><input id="f-owner-note" value="${escapeAttr(i.owner_note || "")}" placeholder="家人 / 同事"></div>
+    </div>
+    <div class="field"><label>备注</label><textarea id="f-note" placeholder="可选">${escapeHtml(i.note || "")}</textarea></div>
+  `, async () => {
+    const value = $("#f-value").value.trim();
+    if (!value) return toast("邮箱或号码不能为空", "warn");
+    const r = await api("/api/identity", {
+      id: id || undefined,
+      kind: $("#f-kind").value,
+      value,
+      label: $("#f-label").value.trim(),
+      ownership: $("#f-ownership").value,
+      owner_note: $("#f-owner-note").value.trim(),
+      note: $("#f-note").value.trim(),
+    });
+    if (r.error) return toast(r.error, "error");
+    closeModal();
+    state.sel = { type: "identity", id: r.id };
+    toast(id ? "身份已更新" : "身份已添加", "success");
+    await loadData();
+    broadcastSync("reload");
+  });
+}
+
+function openGeneratorModal() {
+  openModal("高强度密码生成器", `
+    <div class="gen-preview">
+      <div id="gen-out" class="pw-colored" style="font-size:16px">生成中…</div>
+      <div style="display:flex;gap:4px">
+        <button type="button" class="sm" id="gen-reroll">换一个</button>
+        <button type="button" class="sm primary" id="gen-copy">复制</button>
+      </div>
+    </div>
+    <div class="field">
+      <label><span>长度 / 复杂度</span><span id="gen-meta" class="muted small"></span></label>
+      <div class="row">
+        <span class="mono" id="gen-len-num" style="min-width:28px">16</span>
+        <input type="range" id="gen-len" min="8" max="64" value="16" style="padding:0">
+      </div>
+    </div>
+    <div class="check-row">
+      <label><input type="radio" name="gen-mode" value="random" checked> 随机高熵字符</label>
+      <label><input type="radio" name="gen-mode" value="segments"> 易读分段口令</label>
+    </div>
+    <div class="check-row">
+      <label><input type="checkbox" id="gen-upper" checked> 大写 A-Z</label>
+      <label><input type="checkbox" id="gen-lower" checked> 小写 a-z</label>
+      <label><input type="checkbox" id="gen-digits" checked> 数字 0-9</label>
+      <label><input type="checkbox" id="gen-sym" checked> 符号 !@#$</label>
+      <label><input type="checkbox" id="gen-amb" checked> 排除易混淆 0O1lI</label>
+    </div>
+  `, null, { hideSave: true });
+
+  const body = $("#modal-body");
+  let latestPw = "";
+  const roll = async () => {
+    const mode = body.querySelector('input[name="gen-mode"]:checked').value;
+    const len = Number($("#gen-len", body).value);
+    $("#gen-len-num", body).textContent = len;
+    const r = await api("/api/generate_password", {
+      length: len,
+      upper: $("#gen-upper", body).checked,
+      lower: $("#gen-lower", body).checked,
+      digits: $("#gen-digits", body).checked,
+      symbols: $("#gen-sym", body).checked,
+      exclude_ambiguous: $("#gen-amb", body).checked,
+      mode,
+    });
+    latestPw = r.password || "";
+    $("#gen-out", body).innerHTML = renderColoredPassword(latestPw);
+    const ev = r.eval || {};
+    $("#gen-meta", body).textContent = `约 ${ev.entropy || 0} bits 熵`;
+  };
+
+  body.querySelectorAll("input").forEach(inp => inp.addEventListener("input", roll));
+  $("#gen-reroll", body).onclick = roll;
+  $("#gen-copy", body).onclick = () => { if (latestPw) copyText(latestPw, "生成的密码", true); };
+  roll();
+}
+
+function paintEnvState(st) {
+  const el = $("#s-env-state");
+  if (!el) return;
+  if (st.env_changed) {
+    el.innerHTML = `<span class="badge danger">环境已变化</span> 简易密码已失效，请用主密码解锁后重设`;
+  } else if (st.quick_env_bound) {
+    el.innerHTML = `<span class="badge success">已绑定本机</span> 采集到 ${st.env_factors || 0} 项硬件因子，换硬件或重装系统后简易密码自动作废`;
+  } else {
+    el.innerHTML = `<span class="badge">未绑定</span> 旧库格式，简易密码可单独解开；重设一次即自动绑定`;
+  }
+}
+
+function quickStrengthInfo(pw) {
+  if (!pw) return { text: "", level: "" };
+  const len = pw.length;
+  let space;
+  if (/^\d+$/.test(pw)) space = Math.pow(10, len);
+  else if (/^[a-z]+$/.test(pw)) space = Math.pow(26, len);
+  else if (/^[a-zA-Z]+$/.test(pw)) space = Math.pow(52, len);
+  else if (/^[a-zA-Z0-9]+$/.test(pw)) space = Math.pow(62, len);
+  else space = Math.pow(85, len);
+  const perSec = 11; // 实测本机单核每秒约 11 次 scrypt
+  const secs = space / perSec;
+  let human;
+  if (secs < 60) human = `${Math.max(1, Math.round(secs))} 秒`;
+  else if (secs < 3600) human = `${Math.round(secs / 60)} 分钟`;
+  else if (secs < 86400) human = `${(secs / 3600).toFixed(1)} 小时`;
+  else if (secs < 86400 * 365) human = `${Math.round(secs / 86400)} 天`;
+  else if (secs < 86400 * 365 * 1000) human = `${Math.round(secs / 86400 / 365)} 年`;
+  else human = "几百年以上";
+  const level = secs < 86400 ? "danger" : (secs < 86400 * 365 ? "warning" : "ok");
+  const warn = secs < 86400 ? "，上显卡更快" : "";
+  return { text: `单核算穿约 ${human}（8 核快 8 倍${warn}）`, level };
+}
+
+function formatSyncTime(iso) {
+  if (!iso) return "未记录";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function formatSyncSide(info, label) {
+  if (!info) return `${label}：暂无备份`;
+  if (info.rev === undefined) return `${label}：存在文件（${Math.round((info.file_size || 0) / 1024)} KB）`;
+  return `${label}：v${info.rev} · ${formatSyncTime(info.updated_at)} · ${info.accounts} 账号 / ${info.identities} 身份`;
+}
+
+function openCloudPasswordPrompt(onSubmit) {
+  openModal("输入云端备份主密码", `
+    <p class="muted small" style="margin:0 0 10px">云端这份备份使用了与当前库不同的主密码，请输入云端备份当时的主密码以验证并恢复。</p>
+    <div class="field"><label>云端备份主密码</label><input id="sync-cloud-pw" type="password" placeholder="输入主密码" autocomplete="new-password"></div>
+  `, () => {
+    const pw = ($("#sync-cloud-pw") || {}).value || "";
+    if (!pw) return toast("请输入主密码", "warn");
+    closeModal();
+    onSubmit(pw);
+  }, { saveText: "验证并恢复" });
+  setTimeout(() => { const el = $("#sync-cloud-pw"); if (el) el.focus(); }, 40);
+}
+
+function openSettingsModal(initialTab = "sec") {
+  if (typeof initialTab !== "string") initialTab = "sec";
+  const st = state.status || {};
+  const posVal = (st.hint_positions && st.hint_positions.length) ? st.hint_positions.join(",") : "2,7,12";
+  const autoLock = st.auto_lock_minutes ?? 15;
+
+  openModal("设置与数据中心", `
+    <div class="tabs" id="set-tabs">
+      <button type="button" data-tab="sec" class="${initialTab === "sec" ? "on" : ""}">安全与锁屏</button>
+      <button type="button" data-tab="key" class="${initialTab === "key" ? "on" : ""}">U 盘救援密钥</button>
+      <button type="button" data-tab="data" class="${initialTab === "data" ? "on" : ""}">备份与同步</button>
+    </div>
+
+    <div id="tab-sec" class="gate-section" ${initialTab === "sec" ? "" : "hidden"}>
+      <div class="form-grid-2">
+        <div class="field"><label>密码本名称</label><input id="s-name" value="${escapeAttr(st.name || "密码本")}"></div>
+        <div class="field"><label>空闲自动锁屏</label>
+          <select id="s-autolock">
+            <option value="5" ${autoLock === 5 ? "selected" : ""}>5 分钟无操作</option>
+            <option value="15" ${autoLock === 15 ? "selected" : ""}>15 分钟无操作</option>
+            <option value="30" ${autoLock === 30 ? "selected" : ""}>30 分钟无操作</option>
+            <option value="60" ${autoLock === 60 ? "selected" : ""}>60 分钟无操作</option>
+            <option value="0" ${autoLock === 0 ? "selected" : ""}>不自动锁定</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>简易密码与本机绑定</label>
+        <div class="env-row">
+          <span id="s-env-state" class="muted small">检查中…</span>
+          <button type="button" class="sm" id="s-env-help">这是什么</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>每次开机需主密码</label>
+        <label class="check-row" style="gap:8px">
+          <input type="checkbox" id="s-bootlock" ${st.boot_lock ? "checked" : ""}>
+          <span class="muted small">开机后先用主密码解锁一次，之后本次开机内可用简易密码</span>
+        </label>
+      </div>
+      <div class="field">
+        <label>全局隐私防护设置</label>
+        <div class="priv-pref-box">
+          <label class="check-row" style="gap:8px">
+            <input type="checkbox" id="s-blurguard" ${isBlurGuardEnabled() ? "checked" : ""}>
+            <span class="muted small">切到其他软件、截屏或投屏失焦时自动模糊遮挡整个窗口</span>
+          </label>
+          <label class="check-row" style="gap:8px">
+            <input type="checkbox" id="s-mask-default" ${state.privacyDefaultOn ? "checked" : ""}>
+            <span class="muted small">每次解锁打开软件时默认开启主视图毛玻璃遮罩</span>
+          </label>
+          <div class="priv-pref-title">毛玻璃遮蔽范围（平台名与分类默认不遮蔽，按需勾选）</div>
+          <div class="priv-field-checks">
+            ${MASK_FIELD_DEFS.map(d => `
+              <label title="${escapeAttr(d.tip)}">
+                <input type="checkbox" data-s-mask-field="${d.key}" ${state.maskFields[d.key] ? "checked" : ""}>
+                <span>${escapeHtml(d.label)}</span>
+              </label>
+            `).join("")}
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end">
+        <button type="button" class="sm primary" id="s-save-pref">保存偏好设置</button>
+      </div>
+      <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
+      <div class="field"><label>当前主密码（修改密码或提示位需验证）</label><input id="s-old" type="password" placeholder="原主密码" autocomplete="new-password"></div>
+      <div class="form-grid-2">
+        <div class="field"><label>新主密码（留空表示不改）</label><input id="s-new" type="password" placeholder="至少 8 位" autocomplete="new-password"></div>
+        <div class="field"><label>确认新主密码</label><input id="s-new2" type="password" placeholder="再输一遍" autocomplete="new-password"></div>
+      </div>
+      <div class="field"><label>简易密码（改它会重新绑定到当前环境）</label><input id="s-quick" type="password" placeholder="当前或新的简易密码" autocomplete="new-password"><div id="s-quick-hint" class="quick-hint"></div></div>
+      <div class="field"><label>提示词（登录页公开显示）</label><input id="s-hint-text" maxlength="200" value="${escapeAttr(st.hint_text || "")}" placeholder="线索，不是密码本身，支持符号和表情"></div>
+      <div class="field">
+        <label>主密码输入方式</label>
+        <div class="mode-switch" id="s-pw-mode">
+          <button type="button" data-mode="single" class="${(st.pw_mode || "single") === "single" ? "on" : ""}">一个完整密码</button>
+          <button type="button" data-mode="words" class="${st.pw_mode === "words" ? "on" : ""}">几组助记词</button>
+        </div>
+        <div class="row" id="s-pw-groups-row" style="align-items:center;gap:8px" ${st.pw_mode === "words" ? "" : "hidden"}>
+          <span class="muted small">组数</span>
+          <input id="s-pw-groups" type="number" min="2" max="8" value="${escapeAttr(String(st.pw_groups || 4))}" style="width:76px;padding:5px 8px">
+        </div>
+        <p class="muted small">只改变登录时的输入方式，密码本身不变；切换后下次登录按新方式输入。</p>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span class="muted small">改主密码会原子重加密全部账号、2FA 与历史密码</span>
+        <button type="button" class="primary" id="s-save-master">更新主密码 / 提示</button>
+      </div>
+    </div>
+
+    <div id="tab-key" class="gate-section" ${initialTab === "key" ? "" : "hidden"}>
+      <p class="muted small" id="kf-state">检查状态中…</p>
+      <div style="display:flex;gap:8px">
+        <button type="button" class="primary" id="s-gen-key">生成并保存 pwgraph.key</button>
+        <button type="button" class="danger" id="s-del-key">停用密钥文件</button>
+      </div>
+      <p class="muted small">点击后会先验证 PIN 码（简易密码）或主密码，再弹出系统保存窗口让你选文件夹（U 盘也行）；点取消或输错密码都不会生成新密钥，旧密钥照旧有效。每次修改主密码后旧密钥会自动作废。</p>
+    </div>
+
+    <div id="tab-data" class="gate-section" ${initialTab === "data" ? "" : "hidden"}>
+      <div class="cred-box" style="margin-bottom:10px">
+        <div class="cred-row">
+          <div class="cred-label">
+            <span>手动同步到云盘目录（Google Drive / OneDrive 等）</span>
+            <span class="muted small">全库整块加密后只写入单一文件 pwgraph-sync.db（回滚快照留在本机 data/.sync_history），仅手动点击才同步</span>
+          </div>
+          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
+            <div style="display:flex;gap:6px">
+              <input id="s-sync-dir" placeholder="如 G:\\我的云端硬盘\\密码本备份" style="flex:1;min-width:0;padding:6px 9px;font-size:12.5px">
+              <button type="button" class="sm" id="s-sync-pick">选择目录</button>
+              <button type="button" class="sm primary" id="s-sync-save">保存</button>
+            </div>
+            <div id="s-sync-candidates" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+            <div id="s-sync-box" class="note-box" style="font-size:12px;line-height:1.65">正在检查本机与云端目录状态…</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="sm" id="s-sync-refresh">检查新鲜度</button>
+              <button type="button" class="sm primary" id="s-sync-push">上传本机到云端</button>
+              <button type="button" class="sm" id="s-sync-pull">从云端恢复到本机</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <p class="muted small">下面三个导出都会先弹保存窗口让你选文件夹，浏览器会记住上次选的位置。</p>
+      <div class="cred-box">
+        <div class="cred-row">
+          <div class="cred-label"><span>加密原库快照（可直接同步网盘备份）</span></div>
+          <div class="cred-val">
+            <span class="muted small">导出全库单密文容器（PWV1），云端无法窥探任何平台与身份信息</span>
+            <button type="button" class="sm primary" id="s-backup-db">下载加密库备份</button>
+          </div>
+        </div>
+        <div class="cred-row">
+          <div class="cred-label"><span>导出明文 JSON（仅用于迁移，妥善保管）</span></div>
+          <div class="cred-val">
+            <span class="muted small">包含全部密码与 2FA 密钥，需再次验证 PIN 码或主密码</span>
+            <button type="button" class="sm" id="s-export">验证并导出 JSON</button>
+          </div>
+        </div>
+        <div class="cred-row">
+          <div class="cred-label"><span>导入 JSON 备份（自动查重合并）</span></div>
+          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
+            <input type="file" id="s-import-file" accept=".json" style="padding:6px">
+            <button type="button" class="sm" id="s-import-btn">读取并合并导入</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `, null, { hideSave: true, wide: true });
+
+  const body = $("#modal-body");
+  enhancePasswordFields(body);
+  body.querySelectorAll("#set-tabs button").forEach(btn => {
+    btn.onclick = () => {
+      body.querySelectorAll("#set-tabs button").forEach(x => x.classList.remove("on"));
+      btn.classList.add("on");
+      const tab = btn.dataset.tab;
+      $("#tab-sec", body).hidden = tab !== "sec";
+      $("#tab-key", body).hidden = tab !== "key";
+      $("#tab-data", body).hidden = tab !== "data";
+    };
+  });
+
+  // 本机绑定状态与开机校验
+  paintEnvState(st);
+  (async () => {
+    try {
+      const latest = await api("/api/status");
+      state.status = latest;
+      paintEnvState(latest);
+    } catch (e) { /* 忽略 */ }
+  })();
+
+  const pwModeSwitch = $("#s-pw-mode", body);
+  if (pwModeSwitch) {
+    pwModeSwitch.onclick = (e) => {
+      const btn = e.target.closest("button[data-mode]");
+      if (!btn) return;
+      pwModeSwitch.querySelectorAll("button").forEach(b => b.classList.toggle("on", b === btn));
+      const row = $("#s-pw-groups-row", body);
+      if (row) row.hidden = btn.dataset.mode !== "words";
+    };
+  }
+
+  const bootChk = $("#s-bootlock", body);
+  if (bootChk) {
+    bootChk.onchange = async () => {
+      const r = await api("/api/preferences", { boot_lock: bootChk.checked });
+      if (r.error) {
+        bootChk.checked = !bootChk.checked;
+        return toast(r.error, "error");
+      }
+      toast(bootChk.checked ? "已开启：每次开机先用主密码解锁一次" : "已关闭开机校验", "success");
+    };
+  }
+
+  const blurChk = $("#s-blurguard", body);
+  if (blurChk) {
+    blurChk.onchange = () => {
+      setBlurGuardEnabled(blurChk.checked);
+      if (!blurChk.checked) setPrivacyShield(false);
+      toast(blurChk.checked ? "已开启：窗口失焦时自动模糊防窥" : "已关闭窗口失焦防窥遮罩", "info");
+    };
+  }
+
+  const collectMaskFieldsFromModal = () => {
+    const out = {};
+    body.querySelectorAll("[data-s-mask-field]").forEach(cb => {
+      out[cb.dataset.sMaskField] = !!cb.checked;
+    });
+    return out;
+  };
+  const maskDefaultChk = $("#s-mask-default", body);
+  if (maskDefaultChk) {
+    maskDefaultChk.onchange = async () => {
+      const ok = await savePrivacyMaskConfig(maskDefaultChk.checked, collectMaskFieldsFromModal());
+      if (!ok) maskDefaultChk.checked = state.privacyDefaultOn;
+      else toast(maskDefaultChk.checked ? "已设为解锁默认开启主视图遮罩" : "已设为解锁默认明文展示（仍可随时点小眼睛遮蔽）", "success");
+    };
+  }
+  body.querySelectorAll("[data-s-mask-field]").forEach(cb => {
+    cb.onchange = async () => {
+      const next = collectMaskFieldsFromModal();
+      const ok = await savePrivacyMaskConfig(maskDefaultChk ? maskDefaultChk.checked : state.privacyDefaultOn, next);
+      if (!ok) cb.checked = true;
+    };
+  });
+
+  const envHelp = $("#s-env-help", body);
+  if (envHelp) {
+    envHelp.onclick = () => {
+      toast("简易密码会与本机硬件指纹混在一起算钥匙；换硬件或重装系统后简易密码自动失效，用主密码解锁一次再重设即可。", "info", 8000);
+    };
+  }
+
+  const qIn = $("#s-quick", body);
+  const qHint = $("#s-quick-hint", body);
+  if (qIn && qHint) {
+    const upd = () => {
+      const info = quickStrengthInfo(qIn.value.trim());
+      qHint.textContent = info.text;
+      qHint.className = "quick-hint " + info.level;
+    };
+    qIn.addEventListener("input", upd);
+    upd();
+  }
+
+  $("#s-save-pref", body).onclick = async () => {
+    const maskFields = collectMaskFieldsFromModal();
+    if (!Object.values(maskFields).some(Boolean)) {
+      return toast("请至少保留一项需要遮蔽的内容", "warn");
+    }
+    const r = await api("/api/preferences", {
+      name: $("#s-name", body).value.trim() || "密码本",
+      auto_lock_minutes: Number($("#s-autolock", body).value),
+      privacy_mask_config: {
+        default_on: maskDefaultChk ? maskDefaultChk.checked : state.privacyDefaultOn,
+        fields: maskFields,
+      },
+    });
+    if (r.error) return toast(r.error, "error");
+    if (r.privacy_mask_config) {
+      state.privacyDefaultOn = !!r.privacy_mask_config.default_on;
+      state.maskFields = normalizeMaskFields(r.privacy_mask_config.fields);
+      syncMaskAttrsOnApp();
+    }
+    state.status = await api("/api/status");
+    $("#sb-brand").textContent = state.status.name || "密码本";
+    render();
+    refreshSyncBadge();
+    broadcastSync("reload");
+    toast("偏好设置已保存", "success");
+  };
+
+  $("#s-save-master", body).onclick = async () => {
+    const old = $("#s-old", body).value;
+    const nw = $("#s-new", body).value;
+    const nw2 = $("#s-new2", body).value;
+    const quick = $("#s-quick", body).value;
+    if (!old) return toast("请输入当前主密码", "warn");
+    if (nw && nw !== nw2) return toast("两次新主密码不一致", "warn");
+    if (nw && nw.length < 8) return toast("新主密码至少 8 位", "warn");
+    if (!quick && nw) return toast("改主密码时请同时输入当前或新的简易密码", "warn");
+    const modeSwitch = $("#s-pw-mode", body);
+    const modeBtn = modeSwitch ? modeSwitch.querySelector("button.on") : null;
+    const pwMode = modeBtn ? modeBtn.dataset.mode : "single";
+    const payload = {
+      old,
+      new: nw,
+      hint_text: $("#s-hint-text", body).value.trim(),
+      pw_mode: pwMode,
+    };
+    if (quick) payload.quick = quick;
+    if (pwMode === "words") {
+      const g = Number(($("#s-pw-groups", body) || {}).value || 4);
+      payload.pw_groups = Math.max(2, Math.min(8, g || 4));
+    }
+    const r = await api("/api/change_master", payload);
+    if (r.error) return toast(r.error, "error");
+    state.status = await api("/api/status");
+    closeModal();
+    let msg = nw ? `主密码已更新（重新加密 ${r.reencrypted || 0} 条密码）` : "设置已更新";
+    if (r.keyfile_reset) msg += "，旧密钥已作废请重新生成";
+    if (pwMode === "words") msg += "，下次登录可按助记词组输入";
+    toast(msg, "success", 4200);
+  };
+
+  (async () => {
+    const latest = await api("/api/status");
+    state.status = latest;
+    const el = $("#kf-state", body);
+    if (el) el.textContent = latest.has_keyfile
+      ? "✅ 已启用 U 盘密钥。忘记主密码时可用它重加密重置。"
+      : "⚪ 尚未启用密钥文件。";
+  })();
+
+  function openStepupModal({ title, warningText, confirmText, returnTab, onConfirm }) {
+    openModal(title, `
+      <p class="muted small" style="margin:0 0 10px;line-height:1.6">${escapeHtml(warningText)}</p>
+      <div class="field">
+        <label>输入 PIN 码（简易密码）或主密码确认</label>
+        <input id="stepup-pw" type="password" placeholder="PIN 码或主密码" autocomplete="off">
+      </div>
+      <div id="stepup-err" class="err" style="min-height:18px"></div>
+    `, () => {
+      const pw = ($("#stepup-pw") || {}).value || "";
+      const errEl = $("#stepup-err");
+      if (!pw.trim()) {
+        if (errEl) errEl.textContent = "请先输入 PIN 码或主密码";
+        return;
+      }
+      if (errEl) errEl.textContent = "";
+      onConfirm(pw, msg => {
+        if (errEl) errEl.textContent = msg || "验证失败";
+      });
+    }, {
+      saveText: confirmText || "验证并继续",
+      cancelText: "返回",
+      onCancel: returnTab ? () => openSettingsModal(returnTab) : null,
+    });
+    const inp = $("#stepup-pw");
+    if (inp) {
+      inp.onkeydown = e => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const btn = $("#modal-save");
+          if (btn) btn.click();
+        }
+      };
+      setTimeout(() => inp.focus(), 40);
+    }
+  }
+
+  $("#s-gen-key", body).onclick = () => {
+    openStepupModal({
+      title: "验证身份 · 生成 U 盘救援密钥",
+      warningText: "救援密钥可直接解开或重设整个密码库，等价于主密码。请先验证 PIN 码或主密码，再选保存位置。",
+      confirmText: "验证并选择保存位置",
+      returnTab: "key",
+      onConfirm: async (password, setErr) => {
+        // 必须在用户手势同步栈内先弹保存窗，避免浏览器拦截 showSaveFilePicker
+        const pick = await pickSaveTarget("pwgraph.key", "key");
+        if (pick.canceled) return;
+        const r = await api("/api/keyfile_create", { password });
+        if (r.error) return setErr(r.error);
+        _modalCancelCb = null;
+        if (pick.handle) {
+          try {
+            const name = await writeToHandle(pick.handle, r.content, "text/plain");
+            openSettingsModal("key");
+            toast(`密钥已保存：${name}，请存入 U 盘并删掉本机副本`, "success", 3800);
+            return;
+          } catch (e) {
+            fallbackSave("pwgraph.key", r.content, "text/plain");
+            openSettingsModal("key");
+            toast("写入失败，已改为普通下载", "warn", 3600);
+            return;
+          }
+        }
+        downloadText("pwgraph.key", r.content);
+        openSettingsModal("key");
+        toast("密钥文件已生成，请存入 U 盘并删除本地副本", "success", 3800);
+      },
+    });
+  };
+  $("#s-del-key", body).onclick = async () => {
+    if (!(await confirmDialog("停用密钥文件", "停用后 U 盘里的旧密钥将立刻失效，确定吗？", "停用"))) return;
+    const r = await api("/api/keyfile_disable", {});
+    if (r.error) return toast(r.error, "error");
+    $("#kf-state", body).textContent = "⚪ 已停用密钥文件。";
+    toast("已停用密钥文件", "info");
+  };
+
+  $("#s-backup-db", body).onclick = async () => {
+    const name = `pwgraph-vault-${localDateStamp()}.db`;
+    const pick = await pickSaveTarget(name, "db");
+    if (pick.canceled) return;
+    const res = await fetch("/api/backup_db", { headers: { "X-PWGraph-Token": state.csrfToken } });
+    if (!res.ok) return toast("备份下载失败", "error");
+    const blob = await res.blob();
+    if (pick.handle) {
+      try {
+        const savedName = await writeToHandle(pick.handle, blob, "application/vnd.sqlite3");
+        toast(`备份已保存：${savedName}`, "success", 3200);
+        return;
+      } catch (e) {
+        toast("写入失败，已改为普通下载", "warn", 3600);
+      }
+    }
+    fallbackSave(name, blob, "application/vnd.sqlite3");
+    toast("加密原库备份已下载", "success");
+  };
+  $("#s-export", body).onclick = () => {
+    openStepupModal({
+      title: "二次验证 · 导出明文 JSON",
+      warningText: "导出文件包含全部账号密码与 2FA 密钥明文，任何人拿到即可直接读取，仅建议迁移时临时使用并尽快删除。",
+      confirmText: "验证并导出",
+      returnTab: "data",
+      onConfirm: async (password, setErr) => {
+        const name = `pwgraph-export-${localDateStamp()}.json`;
+        const pick = await pickSaveTarget(name, "json");
+        if (pick.canceled) return;
+        const r = await api("/api/export", { password });
+        if (r.error) return setErr(r.error);
+        _modalCancelCb = null;
+        closeModal();
+        const text = JSON.stringify(r, null, 2);
+        if (pick.handle) {
+          try {
+            const savedName = await writeToHandle(pick.handle, text, "application/json");
+            toast(`明文 JSON 已保存：${savedName}，用完请及时删除`, "warn", 4400);
+            return;
+          } catch (e) {
+            toast("写入失败，已改为普通下载", "warn", 3600);
+          }
+        }
+        downloadText(name, text);
+        toast("明文 JSON 已导出，用完请及时删除", "warn", 4400);
+      },
+    });
+  };
+  $("#s-import-btn", body).onclick = async () => {
+    const file = $("#s-import-file", body).files[0];
+    if (!file) return toast("请先选择 JSON 备份文件", "warn");
+    try {
+      const parsed = JSON.parse(await file.text());
+      const r = await api("/api/import", { data: parsed, mode: "merge" });
+      if (r.error) return toast(r.error, "error");
+      closeModal();
+      await loadData();
+      broadcastSync("reload");
+      toast(`导入成功：新增账号 ${r.added_accounts}，跳过重复 ${r.skipped_accounts}，新增身份 ${r.added_identities}`, "success", 4200);
+    } catch (e) {
+      toast("JSON 文件解析失败", "error");
+    }
+  };
+
+  // 手动云盘目录同步（Google Drive 桌面版 / OneDrive / 本地文件夹）
+  const syncInput = $("#s-sync-dir", body);
+  const syncBox = $("#s-sync-box", body);
+  const candWrap = $("#s-sync-candidates", body);
+  const paintSync = (syncSt) => {
+    if (!syncSt || !syncBox) return;
+    if (syncInput && !syncInput.matches(":focus")) syncInput.value = syncSt.sync_dir || "";
+    state.syncDir = syncSt.sync_dir || "";
+    state.syncDirty = !!syncSt.needs_backup;
+    const dot = $("#sb-sync-dot");
+    if (dot) dot.hidden = !state.syncDirty;
+
+    if (candWrap) {
+      const cands = syncSt.candidates || [];
+      candWrap.innerHTML = cands.length
+        ? `<span class="muted small" style="align-self:center">检测到云盘：</span>` + cands.map(c =>
+            `<button type="button" class="sm ghost" data-sync-cand="${escapeAttr(c)}">${escapeHtml(c)}</button>`
+          ).join("")
+        : "";
+      candWrap.querySelectorAll("[data-sync-cand]").forEach(b => {
+        b.onclick = () => { if (syncInput) syncInput.value = b.dataset.syncCand; };
+      });
+    }
+
+    const badgeMap = {
+      unconfigured: ["neutral", "未配置同步目录"],
+      dir_missing: ["warning", "同步目录不存在"],
+      cloud_missing: ["warning", "云端尚无备份，等待首次上传"],
+      in_sync: ["success", "已同步（本机与云端一致）"],
+      local_newer: ["warning", "本机有新改动（建议上传）"],
+      cloud_newer: ["primary", "云端较新（建议恢复）"],
+      diverged: ["danger", "版本分叉（两边均有独立修改）"],
+      cloud_different_key: ["danger", "云端备份使用了不同主密码"],
+      cloud_corrupted: ["danger", "云端备份文件损坏或未同步完成"],
+    };
+    const [cls, txt] = badgeMap[syncSt.relation] || ["neutral", syncSt.relation || "未知"];
+    const histLine = syncSt.sync_dir ? ` · 本机回滚快照 ${syncSt.history_count || 0} 份` : "";
+    syncBox.innerHTML = `
+      <div style="margin-bottom:4px"><span class="badge ${cls}">${escapeHtml(txt)}</span>${escapeHtml(histLine)}</div>
+      <div>${escapeHtml(formatSyncSide(syncSt.local, "本机"))}</div>
+      <div>${escapeHtml(formatSyncSide(syncSt.cloud, "云端"))}</div>`;
+  };
+
+  const loadSyncStatus = async () => {
+    try {
+      const syncSt = await api("/api/sync/status");
+      paintSync(syncSt);
+    } catch (e) {
+      if (syncBox) syncBox.textContent = "读取同步状态失败";
+    }
+  };
+  loadSyncStatus();
+
+  $("#s-sync-pick", body).onclick = async () => {
+    _suppressBlurShield = true;
+    try {
+      const r = await api("/api/sync/pick_dir", {});
+      if (r && r.path && syncInput) syncInput.value = r.path;
+    } finally {
+      _suppressBlurShield = false;
+      setPrivacyShield(false);
+    }
+  };
+  $("#s-sync-save", body).onclick = async () => {
+    const dir = (syncInput ? syncInput.value : "").trim();
+    const r = await api("/api/sync/config", { sync_dir: dir });
+    if (r.error) return toast(r.error, "error");
+    paintSync(r.status);
+    toast(dir ? "云盘同步目录已保存" : "已清除同步目录配置", "success");
+  };
+  $("#s-sync-refresh", body).onclick = () => loadSyncStatus().then(() => toast("新鲜度检查完成", "info", 1600));
+
+  const runPush = async (force = false) => {
+    const r = await api("/api/sync/push", { force });
+    if (r.code === "freshness_conflict") {
+      const st2 = r.status || {};
+      const detail = `${r.error}\n\n${formatSyncSide(st2.local, "本机")}\n${formatSyncSide(st2.cloud, "云端")}\n\n覆盖前会自动保留一份云端历史快照到本机 data/.sync_history 目录。确定仍要用本机覆盖云端吗？`;
+      if (await confirmDialog("确认覆盖云端备份", detail, "仍要覆盖云端")) {
+        await runPush(true);
+        openSettingsModal("data");
+      }
+      return;
+    }
+    if (r.error) return toast(r.error, "error");
+    paintSync(r.status);
+    toast(r.skipped ? (r.message || "已是同一版本") : "已加密上传到云盘同步目录", "success", 3200);
+  };
+  $("#s-sync-push", body).onclick = () => runPush(false);
+
+  const runPull = async (force = false, cloudPassword = "") => {
+    const payload = { force };
+    if (cloudPassword) payload.cloud_password = cloudPassword;
+    const r = await api("/api/sync/pull", payload);
+    if (r.code === "cloud_different_key") {
+      openCloudPasswordPrompt(pw => runPull(force, pw));
+      return;
+    }
+    if (r.code === "freshness_conflict") {
+      const st2 = r.status || {};
+      const detail = `${r.error}\n\n${formatSyncSide(st2.local, "本机")}\n${formatSyncSide(st2.cloud, "云端")}\n\n恢复前会自动将当前本机库先备份到本机 data/.sync_history 目录。确定仍要用云端覆盖本机吗？`;
+      if (await confirmDialog("确认覆盖本机密码库", detail, "仍要恢复覆盖")) {
+        await runPull(true, cloudPassword);
+      }
+      return;
+    }
+    if (r.error) return toast(r.error, "error");
+    if (r.skipped) {
+      paintSync(r.status);
+      return toast(r.message || "本机已是最新", "info");
+    }
+    closeModal();
+    await loadData();
+    broadcastSync("reload");
+    toast("已从云端备份恢复本地密码库", "success", 3600);
+  };
+  $("#s-sync-pull", body).onclick = () => runPull(false, "");
+}
+
+/* ---------------- 工具函数 ---------------- */
+function enhancePasswordFields(root) {
+  root.querySelectorAll('input[type="password"]').forEach(inp => {
+    if (inp.dataset.enhanced) return;
+    inp.dataset.enhanced = "1";
+    const wrap = document.createElement("div");
+    wrap.className = "pw-wrap";
+    inp.parentNode.insertBefore(wrap, inp);
+    wrap.appendChild(inp);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pw-eye";
+    btn.innerHTML = ICONS.eye;
+    btn.title = "显示 / 隐藏";
+    btn.onclick = () => {
+      const showing = inp.type === "text";
+      inp.type = showing ? "password" : "text";
+      btn.innerHTML = showing ? ICONS.eye : ICONS.eyeOff;
+    };
+    wrap.appendChild(btn);
+  });
+}
+
+function escapeHtml(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function escapeAttr(s) { return escapeHtml(s).replace(/"/g, "&quot;"); }
+function shortHost(u) {
+  try { return new URL(u.startsWith("http") ? u : "https://" + u).hostname; } catch (e) { return u; }
+}
+function safeHref(u) {
+  const s = (u || "").trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  return "https://" + s;
+}
+function downloadText(name, text) {
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1200);
+}
+
+function localDateStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/* ---------------- 导出文件：先选文件夹再写盘 ---------------- */
+const SAVE_KINDS = {
+  key: { desc: "pwgraph 密钥文件", mime: "text/plain", ext: [".key", ".txt"] },
+  db: { desc: "SQLite 数据库", mime: "application/vnd.sqlite3", ext: [".db"] },
+  json: { desc: "JSON 备份", mime: "application/json", ext: [".json"] },
+};
+
+// 必须在用户点击的同一个手势里调用（前面不能有 await），否则浏览器会拒绝弹窗
+async function pickSaveTarget(suggestedName, kind) {
+  if (typeof window.showSaveFilePicker !== "function") {
+    return { supported: false, handle: null };
+  }
+  const meta = SAVE_KINDS[kind] || SAVE_KINDS.json;
+  _suppressBlurShield = true;
+  try {
+    const handle = await window.showSaveFilePicker({
+      suggestedName,
+      types: [{ description: meta.desc, accept: { [meta.mime]: meta.ext } }],
+    });
+    return { supported: true, handle };
+  } catch (e) {
+    if (e && e.name === "AbortError") return { supported: true, handle: null, canceled: true };
+    return { supported: false, handle: null, error: e };
+  } finally {
+    _suppressBlurShield = false;
+    setPrivacyShield(false);
+  }
+}
+
+async function writeToHandle(handle, data, mime) {
+  const w = await handle.createWritable();
+  await w.write(data instanceof Blob ? data : new Blob([data], { type: mime || "application/octet-stream" }));
+  await w.close();
+  return handle.name || "已选文件";
+}
+
+function fallbackSave(name, data, mime) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type: mime || "application/octet-stream" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1200);
+}
+
+function renderClipPill() {
+  const pill = $("#clip-pill");
+  const batchBar = $("#batch-bar");
+  if (batchBar) batchBar.classList.toggle("above-clip", clipboardCountdown > 0);
+  if (clipboardCountdown <= 0) {
+    pill.hidden = true;
+    pill.innerHTML = "";
+    return;
+  }
+  pill.hidden = false;
+  const tag = clipboardNative ? "敏感内容已安全复制（不入系统历史）" : "敏感内容已复制";
+  pill.innerHTML = `<span>📋 ${tag} · <strong>${clipboardCountdown}s</strong> 后自动清空</span><button type="button" class="sm" id="clip-clear-now">立即清空</button>`;
+  $("#clip-clear-now").onclick = () => clearClipboardNow();
+}
+
+function clearClipboardNow() {
+  if (clipboardTimer) { clearInterval(clipboardTimer); clipboardTimer = null; }
+  clipboardCountdown = 0;
+  clipboardNative = false;
+  renderClipPill();
+  if (state.csrfToken) {
+    api("/api/clipboard_clear", {}).catch(() => {});
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText("").catch(() => {});
+  }
+}
+
+async function copyText(text, label = "内容", sensitive = false) {
+  let ok = false;
+  let usedNative = false;
+  if (sensitive && state.csrfToken && $("#app") && !$("#app").hidden) {
+    try {
+      const r = await api("/api/clipboard_copy", { text, sensitive: true, ttl: 30 });
+      if (r && r.ok && r.native) {
+        ok = true;
+        usedNative = true;
+      }
+    } catch (e) { /* 平滑降级到浏览器剪贴板 */ }
+  }
+  if (!ok) {
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch (e) {
+      toast("浏览器拒绝写入剪贴板", "warn");
+      return;
+    }
+  }
+  clipboardNative = usedNative;
+  toast(usedNative ? `已安全复制${label}（不入历史）` : `已复制${label}`, "success", 1800);
+  if (sensitive) {
+    if (clipboardTimer) clearInterval(clipboardTimer);
+    clipboardCountdown = 30;
+    renderClipPill();
+    clipboardTimer = setInterval(() => {
+      clipboardCountdown -= 1;
+      if (clipboardCountdown <= 0) clearClipboardNow();
+      else renderClipPill();
+    }, 1000);
+  }
+}
+
+/* ---------------- 全局事件绑定 ---------------- */
+$("#gate-btn").onclick = submitLogin;
+$("#gate-pw").onkeydown = e => { if (e.key === "Enter") submitLogin(); };
+
+$("#init-mode-switch").onclick = (e) => {
+  const btn = e.target.closest("button[data-mode]");
+  if (btn) setInitMode(btn.dataset.mode);
+};
+$("#init-add-word").onclick = () => renderInitWords(initWordCount + 1);
+
+$("#gate-word-toggle").onclick = () => {
+  gateWordMode = !gateWordMode;
+  const gatePwWrap = $("#gate-pw").closest(".pw-wrap") || $("#gate-pw");
+  if (gateWordMode) {
+    renderGateWords((state.status && state.status.pw_groups) || 4);
+    $("#gate-words").hidden = false;
+    gatePwWrap.hidden = true;
+    $("#gate-word-toggle").textContent = "改回输完整密码 / 简易密码";
+    setTimeout(() => { const el = $("#gate-words input"); if (el) el.focus(); }, 40);
+  } else {
+    $("#gate-words").hidden = true;
+    gatePwWrap.hidden = false;
+    $("#gate-word-toggle").textContent = "改成按助记词组输入主密码";
+    setTimeout(() => $("#gate-pw").focus(), 40);
+  }
+};
+$("#init-btn").onclick = submitInit;
+["init-master", "init-master2", "init-quick"].forEach(id => {
+  $("#" + id).onkeydown = e => { if (e.key === "Enter") submitInit(); };
+});
+$("#reset-btn").onclick = submitReset;
+["reset-master", "reset-quick"].forEach(id => {
+  $("#" + id).onkeydown = e => { if (e.key === "Enter") submitReset(); };
+});
+
+$("#gate-forgot").onclick = async () => {
+  state.status = await api("/api/status");
+  showGate("reset");
+};
+$("#reset-back").onclick = () => showGate("login");
+$("#gate-quick").onclick = () => {
+  $("#gate-quick-box").hidden = !$("#gate-quick-box").hidden;
+  if (!$("#gate-quick-box").hidden) setTimeout(() => $("#q-platform").focus(), 40);
+};
+$("#gate-unlock-kf").onclick = () => {
+  $("#gate-unlock-kf-box").hidden = !$("#gate-unlock-kf-box").hidden;
+};
+$("#unlock-kf-input").onchange = async e => {
+  const f = e.target.files[0];
+  unlockKeyfileData = f ? (await f.text()).trim() : null;
+};
+$("#unlock-kf-btn").onclick = async () => {
+  const err = $("#gate-err");
+  err.textContent = "";
+  if (!unlockKeyfileData) { err.textContent = "请先选择密钥文件"; return; }
+  const r = await api("/api/unlock_file", { data: unlockKeyfileData });
+  if (r.error) { err.textContent = r.error; return; }
+  enter();
+};
+
+$("#q-btn").onclick = async () => {
+  const platform = $("#q-platform").value.trim();
+  if (!platform) return toast("平台名不能为空", "warn");
+  const r = await api("/api/quick_add", {
+    platform,
+    username: $("#q-username").value.trim(),
+    password: $("#q-password").value,
+    url: $("#q-url").value.trim(),
+    phone: $("#q-phone").value.trim(),
+    email: $("#q-email").value.trim(),
+    note: $("#q-note").value.trim(),
+  });
+  if (r.error) return toast(r.error, "error");
+  ["q-platform", "q-username", "q-password", "q-url", "q-phone", "q-email", "q-note"].forEach(id => { $("#" + id).value = ""; });
+  state.pending = r.pending || 0;
+  const banner = $("#gate-pending-banner");
+  banner.hidden = false;
+  banner.textContent = `⏳ 内存中有 ${state.pending} 条待确认账号，解锁后需要你逐条确认才会入库。`;
+  toast(`已暂存「${platform}」，解锁后确认才入库`, "success");
+};
+
+$("#gate-keyfile").onclick = () => { $("#gate-keyfile-box").hidden = false; };
+$("#keyfile-input").onchange = async e => {
+  const f = e.target.files[0];
+  keyfileData = f ? (await f.text()).trim() : null;
+};
+$("#kf-btn").onclick = async () => {
+  const err = $("#gate-err");
+  err.textContent = "";
+  if (!keyfileData) { err.textContent = "先选择密钥文件"; return; }
+  const m1 = $("#kf-master").value, m2 = $("#kf-check").value, q = $("#kf-quick").value;
+  if (m1 !== m2) { err.textContent = "两次新主密码不一致"; return; }
+  if (m1.length < 8) { err.textContent = "新主密码至少 8 位"; return; }
+  if (q.length < 4) { err.textContent = "简易密码至少 4 位"; return; }
+  const r = await api("/api/reset_by_keyfile", { data: keyfileData, new_master: m1, new_quick: q, positions: $("#kf-pos").value.trim() });
+  if (r.error) { err.textContent = r.error; return; }
+  toast(`已用密钥重加密 ${r.reencrypted || 0} 条密码，旧密钥已作废`, "success", 4500);
+  enter();
+};
+
+$("#search").oninput = e => {
+  state.query = e.target.value.trim();
+  $("#search-clear").hidden = !state.query;
+  $("#search-kbd").hidden = !!state.query;
+  if (state.nav === "all" || state.nav === "pinned") renderAccountsView();
+  else if (state.nav === "graph") highlightByQuery();
+  else if (state.nav === "identities") renderIdentitiesView();
+};
+$("#search-clear").onclick = () => {
+  state.query = "";
+  $("#search").value = "";
+  $("#search").dispatchEvent(new Event("input"));
+};
+
+document.querySelectorAll("#layout-switch button").forEach(b => {
+  b.onclick = () => {
+    state.layout = normalizeLayoutPref(b.dataset.layout);
+    localStorage.setItem("pwgraph_layout", state.layout);
+    render();
+  };
+});
+
+document.querySelectorAll("[data-hops]").forEach(b => {
+  b.onclick = () => {
+    state.graphHops = Number(b.dataset.hops);
+    renderGraphControlsState();
+    applyGraphFilterOrHighlight();
+  };
+});
+document.querySelectorAll("[data-gfilter]").forEach(b => {
+  b.onclick = () => {
+    const prev = state.graphFilter;
+    state.graphFilter = b.dataset.gfilter;
+    if (prev === "reuse" || state.graphFilter === "reuse") renderGraph();
+    else { renderGraphControlsState(); applyGraphFilterOrHighlight(); }
+  };
+});
+$("#btn-graph-fit").onclick = () => { if (network) network.fit({ animation: { duration: 350 } }); };
+$("#btn-graph-relayout").onclick = () => { _graphSig = ""; renderGraph(); };
+
+$("#btn-add-account").onclick = () => openAccountModal(null);
+$("#btn-add-identity").onclick = () => openIdentityModal(null);
+$("#btn-gen-tool").onclick = openGeneratorModal;
+$("#btn-verifier").onclick = () => { state.nav = "verifier"; render(); };
+$("#btn-settings").onclick = () => openSettingsModal("sec");
+$("#btn-theme").onclick = () => applyTheme(state.theme === "dark" ? "light" : "dark");
+$("#gate-theme-btn").onclick = () => applyTheme(state.theme === "dark" ? "light" : "dark");
+
+$("#btn-lock").onclick = async () => {
+  await api("/api/lock", {});
+  lockUI();
+  toast("已锁定并清除内存密钥", "info");
+};
+
+async function performShutdown() {
+  try {
+    const r = await api("/api/shutdown", {});
+    if (r && r.error) return toast(r.error, "error");
+  } catch (e) {}
+  state.syncDirty = false;
+  document.body.innerHTML = '<div style="padding:80px;text-align:center;color:var(--muted);font:14px system-ui">密码本服务已安全关闭，可以关闭此窗口。</div>';
+}
+
+$("#btn-quit").onclick = async () => {
+  const syncSt = await refreshSyncBadge();
+  if (syncSt && syncSt.needs_backup) {
+    openModal("有未备份的新改动", `
+      <p class="muted" style="line-height:1.6;margin:0 0 8px">本地密码库有尚未备份到云盘同步目录（<span class="mono">${escapeHtml(syncSt.sync_dir || "")}</span>）的新修改。</p>
+      <p class="muted small" style="margin:0">${escapeHtml(formatSyncSide(syncSt.local, "本机"))}<br>${escapeHtml(formatSyncSide(syncSt.cloud, "云端"))}</p>
+    `, async () => {
+      const r = await api("/api/sync/push", { force: false });
+      if (r.code === "freshness_conflict") {
+        closeModal();
+        toast(r.error || "存在版本冲突，请在备份页核对", "warn", 4000);
+        openSettingsModal("data");
+        return;
+      }
+      if (r.error) return toast(r.error, "error");
+      closeModal();
+      await performShutdown();
+    }, {
+      saveText: "先备份到云端再退出",
+      cancelText: "不备份，直接退出",
+    });
+    const cancelBtn = $("#modal-cancel");
+    if (cancelBtn) {
+      cancelBtn.onclick = async () => {
+        closeModal();
+        await performShutdown();
+      };
+    }
+    return;
+  }
+  if (!(await confirmDialog("关闭后台服务", "数据已加密保存在 data/vault.db。确定要退出后台服务吗？", "退出服务"))) return;
+  await performShutdown();
+};
+
+$("#modal").onclick = e => { if (e.target.id === "modal") closeModal(); };
+document.addEventListener("click", e => {
+  const menu = $("#ctx-menu");
+  if (menu && !menu.hidden && !e.target.closest("#ctx-menu") && !e.target.closest("#batch-move-btn") && !e.target.closest("[data-cat-more]") && !e.target.closest("[data-open-privacy-menu]")) {
+    closeContextMenu();
+  }
+  if (state.selectedIds.size > 0 && !e.target.closest("[data-aid]") && !e.target.closest("#batch-bar") && !e.target.closest("#ctx-menu") && !e.target.closest("#modal") && !e.target.closest("button") && !e.target.closest("a") && !e.target.closest("input") && !e.target.closest("select")) {
+    state.selectedIds.clear();
+    syncMultiSelectionDom();
+  }
+});
+document.addEventListener("scroll", () => {
+  const menu = $("#ctx-menu");
+  if (menu && !menu.hidden) closeContextMenu();
+}, true);
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    const menu = $("#ctx-menu");
+    if (menu && !menu.hidden) { closeContextMenu(); return; }
+    if (!$("#modal").hidden) { closeModal(); return; }
+    if (state.selectedIds.size > 0) {
+      state.selectedIds.clear();
+      syncMultiSelectionDom();
+      return;
+    }
+    if (state.nav === "graph" && focusNode) { toggleFocus(focusNode); return; }
+    if (state.sel) { state.sel = null; render(); return; }
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !$("#app").hidden) {
+    e.preventDefault();
+    $("#search").focus();
+    $("#search").select();
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l" && !$("#app").hidden) {
+    e.preventDefault();
+    $("#btn-lock").click();
+  }
+});
+
+window.addEventListener("beforeunload", e => {
+  if (state.pending > 0 || state.syncDirty) {
+    e.preventDefault();
+    e.returnValue = state.pending > 0 ? "还有暂存账号没写入库，离开会丢" : "还有新改动未备份到云端目录";
+  }
+});
+
+// 客户端存活心跳 + 多窗口安全退服机制
+function sendHeartbeat() {
+  if (!state.csrfToken) return;
+  fetch("/api/client_heartbeat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-PWGraph-Token": state.csrfToken },
+    body: JSON.stringify({ cid: CLIENT_ID }),
+  }).catch(() => {});
+}
+setInterval(sendHeartbeat, 25000);
+window.addEventListener("pagehide", () => {
+  try {
+    const q = `cid=${encodeURIComponent(CLIENT_ID)}&token=${encodeURIComponent(state.csrfToken)}`;
+    navigator.sendBeacon(`/api/client_leave?${q}`);
+  } catch (e) {}
+});
+
+const _shieldEl = $("#privacy-shield");
+if (_shieldEl) {
+  _shieldEl.addEventListener("pointerdown", () => setPrivacyShield(false));
+  _shieldEl.addEventListener("click", () => setPrivacyShield(false));
+}
+
+if (syncChan) {
+  syncChan.onmessage = (ev) => {
+    const msg = ev.data || {};
+    if (!msg.type || msg.sender === CLIENT_ID) return;
+    if (msg.type === "locked" && $("#app") && !$("#app").hidden) {
+      lockUI(true);
+    } else if (msg.type === "unlocked" && $("#gate") && !$("#gate").hidden) {
+      boot();
+    } else if (msg.type === "reload" && $("#app") && !$("#app").hidden) {
+      loadData().catch(() => {});
+    }
+  };
+}
+
+boot().then(() => sendHeartbeat());

@@ -1,0 +1,30 @@
+# 数据目录不进版本控制：vault.db 里是加密后的密码库，但属于个人数据
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 打包中间产物
+build/
+dist/
+*.spec
+
+# Android 构建本地配置与缓存
+android/local.properties
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+
+# 发布产物不进版本控制：统一走 GitHub Releases 下载（本地 releases/ 目录照常保留构建结果）
+releases/*.zip
+releases/*.apk
+releases/*.exe
+
+# 签名证书与救援密钥严禁入库（签名库只放 CI Secrets / 本机离线保管）
+*.jks
+*.keystore
+*.key
+
+# CI 在仓库根建的 Gradle 缓存目录
+.gradle-home/
