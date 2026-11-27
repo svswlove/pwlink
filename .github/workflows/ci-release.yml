@@ -191,8 +191,10 @@ jobs:
 
           $dn = $null
           $sha = $null
-          if ($raw -match '(?im)^\s*Signer #1 certificate DN:\s*(.+?)\s*$') { $dn = $Matches[1] }
-          if ($raw -match '(?im)^\s*Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)') { $sha = $Matches[1] }
+          # apksigner 的措辞随 build-tools 版本变（旧版本 “Signer #1 certificate DN:”，37.x 起 “V2 Signer: certificate DN:”），
+          # 这里只认冒号后面的内容，不绑定行首格式
+          if ($raw -match '(?im)certificate DN:\s*(.+?)\s*$') { $dn = $Matches[1] }
+          if ($raw -match '(?im)certificate SHA-256 digest:\s*([0-9a-fA-F]+)') { $sha = $Matches[1] }
 
           if ($dn) {
             Write-Host "签名 DN: $dn"
