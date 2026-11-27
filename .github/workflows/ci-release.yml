@@ -262,42 +262,52 @@ jobs:
 
           foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")) { Copy-Item -LiteralPath $doc -Destination $outDir }
           Get-ChildItem $outDir -File | Select-Object Name, Length | Format-Table -AutoSize
-
       - name: 创建或更新 Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          # 强制 UTF-8 控制台与输出编码，避免 gh 在 Windows 上传时把中文文件名传成乱码/丢字
           $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $repo = "${{ github.repository }}"
           $isTag = "${{ github.ref_type }}" -eq "tag"
           $tag = if ($isTag) { "${{ github.ref_name }}" } else { "manual-${{ github.run_number }}" }
-          $assets = @(Get-ChildItem release-assets -File | ForEach-Object { $_.FullName })
-          $wantZip = "密码本-$tag-win64.zip"
 
-          # gh 非零退出不抛异常，这里显式取退出码判断，避免 EA=Stop 下被误中断
+          # 1) 先确保 Release 存在（不在这里传文件，文件在下一步单独按名字上传）
           $ErrorActionPreference = "Continue"
           gh release view $tag *> $null
           $exists = $LASTEXITCODE -eq 0
           $ErrorActionPreference = "Stop"
-
-          if ($exists) {
-            Write-Host "Release $tag 已存在，追加/覆盖发行物"
-            gh release upload $tag @assets --clobber
-          } else {
+          if (-not $exists) {
             $createArgs = @("release", "create", $tag, "--title", $tag, "--generate-notes", "--target", "${{ github.sha }}")
             if (-not $isTag) { $createArgs += "--prerelease" }
-            gh @createArgs @assets
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "创建 Release 失败（gh exit $LASTEXITCODE）" }
           }
-          if ($LASTEXITCODE -ne 0) { throw "发布失败（gh exit $LASTEXITCODE）" }
 
-          # 上传后回查：中文件名丢了就亮红灯，而不是默默发个怪名字
-          $ErrorActionPreference = "Continue"
-          $json = gh release view $tag --json assets --jq ".assets[].name"
-          $ErrorActionPreference = "Stop"
-          Write-Host "Release 资产：`n$json"
-          if ($json -notmatch [regex]::Escape($wantZip)) {
+          $rid = (gh api "repos/$repo/releases/tags/$tag" --jq ".id")
+          if (-not $rid) { throw "取不到 Release id" }
+          Write-Host "Release id: $rid"
+
+          # 2) 逐个上传：资产名用 UTF-8 显式指定，绕开 gh 在 Windows 上丢中文文件名的问题
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          foreach ($f in Get-ChildItem release-assets -File) {
+            $name = $f.Name
+            $existingAssets = gh api "repos/$repo/releases/$rid/assets" | ConvertFrom-Json
+            foreach ($a in @($existingAssets)) {
+              if ($a -and $a.name -eq $name) { gh api -X DELETE "repos/$repo/releases/assets/$($a.id)" | Out-Null }
+            }
+            $uri = "https://uploads.github.com/repos/$repo/releases/$rid/assets?name=" + [Uri]::EscapeDataString($name)
+            Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType "application/octet-stream" -InFile $f.FullName -TimeoutSec 600 | Out-Null
+            Write-Host "已上传：$name"
+          }
+
+          # 3) 回查资产名，中文丢了就亮红灯而不是默默发个怪名字
+          $json = @(gh api "repos/$repo/releases/tags/$tag" --jq ".assets[].name")
+          Write-Host "Release 资产："
+          $json | ForEach-Object { Write-Host "  - $_" }
+          $wantZip = "密码本-$tag-win64.zip"
+          if (-not ($json | Where-Object { $_ -eq $wantZip })) {
             throw "Release 资产里找不到预期文件名 $wantZip（实际：$($json -join ', ')）"
           }
