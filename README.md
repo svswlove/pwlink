@@ -1,4 +1,4 @@
-# 密码本（pwgraph）
+# 密码本（pwlink）
 
 本机零知识密码库 + **账号 × 手机 × 邮箱全景关系图谱**。不联网、不上传，数据全部在一个文件夹里。
 
@@ -304,7 +304,7 @@ curl -X POST http://127.0.0.1:8931/api/quick_add_batch \
 pwsh -File packaging\build.ps1
 ```
 
-产物：`releases\密码本-v1.0-win64.zip`（约 12.5 MB），内含 `密码本.exe`、`使用说明.txt` 与 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`。
+产物：`releases\密码本-<版本>-win64.zip`（约 12.5 MB），内含 `密码本.exe`、`使用说明.txt` 与 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`。发布到 GitHub Releases 时资产会改名为 `pwlink-<tag>-win64.zip`（纯 ASCII，避开中文文件名在上传链路上丢字）；两者内容一致，只是外壳名不同。
 
 前提：一个装了 `pyinstaller` + `cryptography` 的 Python（3.10–3.13；3.14 目前还没有 PyInstaller 轮子）。解析顺序：`-Python` 参数 → 本仓库上两级目录的 `envs\pwgraph-build`（作者本地开发用的虚拟环境，可不存在）→ 系统 PATH 上的 `python`（GitHub Actions 用的就是最后这条）；加 `-Version v1.2.0` 可指定产物文件名里的版本号。
 
@@ -323,7 +323,7 @@ Android 原生版源码位于 `android\`，采用 **Kotlin + Jetpack Compose (Ma
 
 ### 1. 安装包与从源码构建
 
-- 现成安装包：GitHub Releases 页面的 `pwgraph-android-*.apk`（本地自行构建时也会落在 `releases\`；传到手机直接点击安装；**不申请 `INTERNET` 或 `ACCESS_NETWORK_STATE` 网络权限**，100% 物理离线）。
+- 现成安装包：GitHub Releases 页面的 `pwlink-android-<tag>.apk`（本地自己构建时产物落在 `releases\pwgraph-android-<版本>.apk`，内容相同；传到手机直接点击安装；**不申请 `INTERNET` 或 `ACCESS_NETWORK_STATE` 网络权限**，100% 物理离线）。
 - 如需自行重打 APK（并运行 JVM 单元测试）：
 
 ```powershell
@@ -383,7 +383,7 @@ Android 只认「签名相同」的新包才能覆盖安装且不丢数据。默
 **第 1 步：在本机生成一份自己的签名库（只做一次，生成的文件别丢、别改名）**
 
 ```powershell
-keytool -genkeypair -v -keystore pwgraph-release.jks -alias pwgraph -keyalg RSA -keysize 2048 -validity 36500 -storepass 你的库口令 -keypass 你的密钥口令 -dname "CN=pwgraph, O=pwgraph, C=CN"
+keytool -genkeypair -v -keystore pwlink-release.jks -alias pwlink -keyalg RSA -keysize 2048 -validity 36500 -storepass 你的库口令 -keypass 你的密钥口令 -dname "CN=pwgraph, O=pwlink, C=CN"
 ```
 
 > 提示：执行前把命令里的「你的库口令」「你的密钥口令」换成你自己设的强口令；JDK 17 默认用 PKCS12 格式，实际会把 `-keypass` 统一成库口令（命令行里会出现一行 warning，属正常）。PKCS12 还会把 alias 自动转成小写，所以第 3 步的 `ANDROID_KEY_ALIAS` 请填小写 `pwlink`。
@@ -391,7 +391,7 @@ keytool -genkeypair -v -keystore pwgraph-release.jks -alias pwgraph -keyalg RSA 
 **第 2 步：把签名库转成 Base64 文本**
 
 ```powershell
-[Convert]::ToBase64String([IO.File]::ReadAllBytes("pwgraph-release.jks")) | Set-Clipboard
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("pwlink-release.jks")) | Set-Clipboard
 ```
 
 上面这条命令会把整段 Base64 直接复制到剪贴板。
@@ -402,7 +402,7 @@ keytool -genkeypair -v -keystore pwgraph-release.jks -alias pwgraph -keyalg RSA 
 |---|---|
 | `ANDROID_KEYSTORE_BASE64` | 第 2 步复制出来的 Base64 全文 |
 | `ANDROID_KEYSTORE_PASSWORD` | 第 1 步的 `-storepass` 库口令 |
-| `ANDROID_KEY_ALIAS` | 第 1 步的 `-alias`（上面示例是 `pwgraph`） |
+| `ANDROID_KEY_ALIAS` | 第 1 步的 `-alias`（上面示例是 `pwlink`） |
 | `ANDROID_KEY_PASSWORD` | 第 1 步的 `-keypass`；和库口令一样就填同一个 |
 
 配好之后，每次自动发版都会用这份证书签名：签名一致，**手机上直接点新 APK 安装即可覆盖升级，密码库数据不丢**。若这 4 条 Secret 没配，流水线会自动回退 debug 签名（能装能用，但 debug 证书不稳定，跨构建机升级可能要求先卸载）。
