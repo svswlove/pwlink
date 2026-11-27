@@ -12,7 +12,7 @@
 
 param(
     [string]$Python = "",
-    [string]$Name = "密码本",
+    [string]$Name = "PWlink",
     [string]$Version = "v1.0"
 )
 
@@ -58,6 +58,7 @@ try {
         --onefile `
         --noconsole `
         --name $Name `
+        --icon "$(Join-Path $PSScriptRoot 'pwlink.ico')" `
         --add-data "$(Join-Path $ProjectRoot 'static');static" `
         --specpath (Join-Path $env:TEMP "pwgraph_spec") `
         --clean `

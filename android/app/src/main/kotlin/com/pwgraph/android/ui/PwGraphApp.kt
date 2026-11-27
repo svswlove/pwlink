@@ -114,7 +114,7 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                             title = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = vm.publicStatus.name.ifBlank { "密码本 pwgraph" },
+                                        text = vm.publicStatus.name.ifBlank { "PWlink" },
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                     )

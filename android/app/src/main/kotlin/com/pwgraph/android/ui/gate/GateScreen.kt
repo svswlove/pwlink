@@ -139,7 +139,7 @@ fun GateScreen(vm: PwGraphViewModel) {
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            text = status.name.ifBlank { "密码本 pwgraph" },
+            text = status.name.ifBlank { "PWlink" },
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
         )
