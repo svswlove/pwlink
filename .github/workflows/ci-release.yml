@@ -252,12 +252,12 @@ jobs:
 
           # 发行物统一用 ASCII 文件名（实测中文名经 download-artifact / gh 链路会丢字）
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "manual-${{ github.run_number }}" }
-          $wantZip = "pwlink-$tag-win64.zip"
+          $wantZip = "PWlink-$tag-win64.zip"
           $wantApk = "pwlink-android-$tag.apk"
           $curZip = Get-ChildItem $outDir -File | Where-Object { $_.Extension -eq ".zip" } | Select-Object -First 1
           $curApk = Get-ChildItem $outDir -File | Where-Object { $_.Extension -eq ".apk" } | Select-Object -First 1
-          if ($curZip -and $curZip.Name -ne $wantZip) { Rename-Item -LiteralPath $curZip.FullName -NewName $wantZip; Write-Host "zip 重命名: $($curZip.Name) -> $wantZip" }
-          if ($curApk -and $curApk.Name -ne $wantApk) { Rename-Item -LiteralPath $curApk.FullName -NewName $wantApk; Write-Host "apk 重命名: $($curApk.Name) -> $wantApk" }
+          if ($curZip -and $curZip.Name -cne $wantZip) { Rename-Item -LiteralPath $curZip.FullName -NewName $wantZip; Write-Host "zip 重命名: $($curZip.Name) -> $wantZip" }
+          if ($curApk -and $curApk.Name -cne $wantApk) { Rename-Item -LiteralPath $curApk.FullName -NewName $wantApk; Write-Host "apk 重命名: $($curApk.Name) -> $wantApk" }
 
           foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")) { Copy-Item -LiteralPath $doc -Destination $outDir }
           Get-ChildItem $outDir -File | Select-Object Name, Length | Format-Table -AutoSize
@@ -306,7 +306,7 @@ jobs:
           $json = @(gh api "repos/$repo/releases/tags/$tag" --jq ".assets[].name")
           Write-Host "Release 资产："
           $json | ForEach-Object { Write-Host "  - $_" }
-          $wantZip = "pwlink-$tag-win64.zip"
-          if (-not ($json | Where-Object { $_ -eq $wantZip })) {
+          $wantZip = "PWlink-$tag-win64.zip"
+          if (-not ($json | Where-Object { $_ -ceq $wantZip })) {
             throw "Release 资产里找不到预期文件名 $wantZip（实际：$($json -join ', ')）"
           }

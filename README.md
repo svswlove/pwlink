@@ -398,7 +398,7 @@ pwsh -File packaging\build_android.ps1
 
 - **日常门禁**：`push`（main 分支）与 `pull_request` 自动跑三项——桌面端 `pytest tests/test_pwgraph.py`、Android `testDebugUnitTest`、跨端双向互通 `tests/test_android_interop.py`。
 - **自动发版**：推送 `v*` 标签（例如 `git tag v1.2.0 && git push origin v1.2.0`），或在仓库 Actions 页面手动 `Run workflow`，会产出两个安装包并自动创建 GitHub Release：
-  - `pwlink-{tag}-win64.zip`（内含 `PWlink.exe`、`使用说明.txt` 与 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`）
+  - `PWlink-{tag}-win64.zip`（内含 `PWlink.exe`、`使用说明.txt` 与 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`）
   - `pwlink-android-{tag}.apk`
 - **版本号规则**：APK 的 `versionCode` = 1000 + 工作流运行序号（只增不减，保证手机端能覆盖安装；即使以后重建工作流让序号归零，也不会低于 1000）；`versionName` 取去掉开头 `v` 的标签名。
 
