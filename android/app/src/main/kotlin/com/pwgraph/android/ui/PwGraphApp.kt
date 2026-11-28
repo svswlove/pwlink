@@ -107,7 +107,11 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                 },
         ) {
             if (!vm.isUnlocked) {
-                GateScreen(vm)
+                // Surface 会给子树提供 LocalContentColor；否则纯 Box 里的文字默认黑色，
+                // 深色主题下黑字配深底就看不清（PWlink 标题就是这种情况）。
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    GateScreen(vm)
+                }
             } else {
                 Scaffold(
                     topBar = {
