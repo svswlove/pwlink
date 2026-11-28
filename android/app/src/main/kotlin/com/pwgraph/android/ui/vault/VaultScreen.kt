@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
@@ -60,6 +61,8 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -985,6 +988,7 @@ private fun AccountDetailBottomSheet(
     var totpResult by remember(account.id) { mutableStateOf<TotpCodeResult?>(null) }
     var showHistory by remember(account.id) { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(account.id) {
         detail = vm.loadAccountDetails(account.id)
@@ -1053,6 +1057,21 @@ private fun AccountDetailBottomSheet(
                 }
                 IconButton(onClick = onEdit) {
                     Icon(Icons.Default.Edit, contentDescription = "编辑")
+                }
+                // 删除放迁到右上角菜单：要三步才能触达（菜单 → 删除 → 确认），不会因惯性误点
+                Box {
+                    IconButton(onClick = { moreMenuOpen = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "更多操作")
+                    }
+                    DropdownMenu(expanded = moreMenuOpen, onDismissRequest = { moreMenuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("删除这个账号…", color = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                moreMenuOpen = false
+                                confirmDelete = true
+                            },
+                        )
+                    }
                 }
             }
 
@@ -1268,22 +1287,6 @@ private fun AccountDetailBottomSheet(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = { confirmDelete = true },
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Default.Delete, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("彻底删除")
-                }
-                Button(onClick = onEdit, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Default.Edit, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("编辑账号")
-                }
-            }
             Spacer(Modifier.height(20.dp))
         }
     }
