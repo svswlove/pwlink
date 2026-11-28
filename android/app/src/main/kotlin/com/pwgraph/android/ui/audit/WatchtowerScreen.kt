@@ -181,7 +181,7 @@ fun WatchtowerScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         grp.accountIds.mapNotNull { accMap[it] }.forEach { acc ->
-                            AccountRiskRow(acc = acc, badge = "立即改密", onClick = { onOpenAccountEdit(acc.id) })
+                            AccountRiskRow(acc = acc, badge = "查看", onClick = { onOpenAccountEdit(acc.id) })
                         }
                     }
                 }

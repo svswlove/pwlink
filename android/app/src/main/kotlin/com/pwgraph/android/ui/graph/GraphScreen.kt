@@ -517,7 +517,7 @@ private fun GraphNodeInspectorSheet(
                     }
                 }
                 Text(
-                    "全量换绑清单（共绑定 ${linkedAccs.size} 个平台）",
+                    "已绑定的平台（${linkedAccs.size} 个）",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )

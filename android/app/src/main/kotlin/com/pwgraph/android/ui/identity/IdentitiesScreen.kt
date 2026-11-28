@@ -139,7 +139,7 @@ fun IdentitiesScreen(
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
-                        placeholder = { Text("搜手机号 / 邮箱 / 归属人（拉取换绑清单）") },
+                        placeholder = { Text("搜手机号 / 邮箱 / 归属人") },
                         leadingIcon = { Icon(Icons.Default.Search, null, Modifier.size(18.dp)) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
@@ -335,16 +335,12 @@ fun IdentitiesScreen(
                 }
 
                 Text(
-                    "换号 / 销户全量换绑清单（${boundAccs.size} 个平台）",
+                    "已绑定的平台（${boundAccs.size} 个）",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
                 )
-                Text(
-                    "换绑请点开账号，把绑定的号码/邮箱改成新的（直接覆盖，旧值不会丢）。这里不提供单独解绑：删掉旧绑定后，想再绑新号時往往要先验旧号，容易把自己锁死。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+
                 if (boundAccs.isEmpty()) {
                     Text("该身份暂未绑定任何平台，可安全销户或闲置保留。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
