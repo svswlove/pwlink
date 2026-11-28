@@ -101,7 +101,14 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     private val clipboard = SecureClipboardController(application)
     private val rateLimiter = AuthRateLimiter()
 
-    var darkTheme by mutableStateOf(prefs.getBoolean("dark_theme", false))
+    // 主题默认跟随系统；用户手动改过一次才记住自己的选择。
+    var darkTheme by mutableStateOf(
+        prefs.getBoolean(
+            "dark_theme",
+            (application.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES,
+        )
+    )
         private set
     var flagSecureEnabled by mutableStateOf(prefs.getBoolean("flag_secure", true))
         private set

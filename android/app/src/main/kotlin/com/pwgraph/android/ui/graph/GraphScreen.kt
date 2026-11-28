@@ -430,21 +430,6 @@ fun GraphScreen(
                 }
             }
 
-            // 底部图例浮条
-            Surface(
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(10.dp),
-            ) {
-                Text(
-                    text = "单指平移 · 双指缩放 · 单击看换绑清单 · 双击聚焦子图（红虚框=他人号）",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                )
-            }
         }
     }
 

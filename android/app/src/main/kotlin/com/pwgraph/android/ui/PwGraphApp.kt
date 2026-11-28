@@ -8,6 +8,9 @@ package com.pwgraph.android.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -115,49 +118,31 @@ fun PwGraphApp(vm: PwGraphViewModel) {
             } else {
                 Scaffold(
                     topBar = {
-                        // 窄屏手机上 Material3 默认 TopAppBar（64dp）太占地方，改用 48dp 紧凑标题栏
-                        Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp) {
+                        // 手机屏幕寸土寸金：不再占一整条标题栏（应用名/主题/手动锁全部下放到设置页），
+                        // 仅在需要备份时露出一枚悬浮小红标，其余时候只给状态栏留出安全区。
+                        if (vm.syncStatus?.needsBackup == true) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .statusBarsPadding()
-                                    .height(48.dp)
-                                    .padding(horizontal = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.End,
                             ) {
-                                Text(
-                                    text = vm.publicStatus.name.ifBlank { "PWlink" },
-                                    fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (vm.syncStatus?.needsBackup == true) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f),
-                                        shape = RoundedCornerShape(6.dp),
-                                        modifier = Modifier.clickable { vm.activeTab = AppTab.TOOLS },
-                                    ) {
-                                        Text(
-                                            "待同步",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.tertiary,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                        )
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                }
-                                IconButton(onClick = { vm.toggleDarkTheme() }, modifier = Modifier.size(36.dp)) {
-                                    Icon(
-                                        if (vm.darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                                        contentDescription = "切换主题",
-                                        modifier = Modifier.size(20.dp),
+                                Surface(
+                                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.clickable { vm.activeTab = AppTab.TOOLS },
+                                ) {
+                                    Text(
+                                        "待同步",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                     )
                                 }
-                                IconButton(onClick = { vm.lockVault("已锁定") }, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Default.Lock, contentDescription = "立即锁库", modifier = Modifier.size(20.dp))
-                                }
                             }
+                        } else {
+                            Spacer(Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
                         }
                     },
                     bottomBar = {
