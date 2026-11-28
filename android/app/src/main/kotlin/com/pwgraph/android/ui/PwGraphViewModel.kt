@@ -696,7 +696,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun copySensitiveText(label: String, text: String, ttlSeconds: Int = 30) {
+    fun copySensitiveText(label: String, text: String, ttlSeconds: Int = 60) {
         touchActivity()
         if (text.isEmpty()) {
             showToast("内容为空", isError = true)

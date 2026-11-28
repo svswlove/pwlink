@@ -19,7 +19,7 @@ class SecureClipboardController(context: Context) {
     private var expectedSha256: String = ""
     private var clearAtMs: Long = 0L
 
-    fun copySensitive(label: String, text: String, ttlSeconds: Int = 30): Int {
+    fun copySensitive(label: String, text: String, ttlSeconds: Int = 60): Int {
         val clip = ClipData.newPlainText(label, text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val extras = PersistableBundle().apply {
