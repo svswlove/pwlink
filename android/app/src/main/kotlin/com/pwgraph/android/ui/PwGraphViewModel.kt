@@ -293,8 +293,30 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun showToast(msg: String, isError: Boolean = false) {
-        toastMessage = msg
-        toastIsError = isError
+        showBubble(msg, isError)
+    }
+
+    /** 系统级浮层提示：深色半透明小气泡，浮在应用之上，不占版面、不拦操作，1 秒后收起。 */
+    private fun showBubble(message: String, isError: Boolean = false) {
+        val ctx = getApplication<android.app.Application>()
+        val dp = ctx.resources.displayMetrics.density
+        val bg = if (isError) android.graphics.Color.argb(120, 140, 30, 30)
+        else android.graphics.Color.argb(110, 18, 20, 26)
+        val tv = android.widget.TextView(ctx).apply {
+            setText(message)
+            setTextColor(android.graphics.Color.argb(220, 255, 255, 255))
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding((14 * dp).toInt(), (9 * dp).toInt(), (14 * dp).toInt(), (9 * dp).toInt())
+            setBackground(android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 20 * dp
+                setColor(bg)
+            })
+        }
+        val toast = android.widget.Toast(ctx)
+        toast.view = tv
+        toast.duration = android.widget.Toast.LENGTH_SHORT
+        toast.show()
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ toast.cancel() }, 1000L)
     }
 
     fun toggleDarkTheme() {
@@ -704,7 +726,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
         val ttl = clipboard.copySensitive(label, text, ttlSeconds)
         clipboardRemainingSec = ttl
-        showToast("已安全复制$label（${ttl} 秒后自动擦除）")
+        showBubble("已复制$label，$ttl 秒后自动清除")
     }
 
     fun clearClipboardNow() {

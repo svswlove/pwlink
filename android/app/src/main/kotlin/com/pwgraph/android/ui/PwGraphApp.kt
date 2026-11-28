@@ -275,18 +275,7 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                 }
             }
 
-            // 全局 Toast 浮条
-            vm.toastMessage?.let { msg ->
-                Snackbar(
-                    containerColor = if (vm.toastIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.inverseSurface,
-                    contentColor = if (vm.toastIsError) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.inverseOnSurface,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 16.dp, vertical = 72.dp),
-                ) {
-                    Text(msg)
-                }
-            }
+            // 提示统一走系统级气泡（PwGraphViewModel.showBubble），应用内不再占一条提示条
         }
     }
 }
