@@ -291,13 +291,6 @@ fun VaultScreen(
                     }
                     item {
                         FilterChip(
-                            selected = vm.onlyIssuesFilter,
-                            onClick = { vm.onlyIssuesFilter = !vm.onlyIssuesFilter },
-                            label = { Text("风险") },
-                        )
-                    }
-                    item {
-                        FilterChip(
                             selected = vm.categoryFilter == "",
                             onClick = { vm.categoryFilter = "" },
                             label = { Text("全部 (${snap.accounts.size})") },
