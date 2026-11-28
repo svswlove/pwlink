@@ -407,24 +407,17 @@ fun GraphScreen(
                             )
                         }
 
+                        // 小屏只画平台名一行：副标题（账号/号码）会密密麻麻占满画面，
+                        // 需要看具体信息时点节点看详情即可。
                         if (zoomScale >= 0.48f) {
                             labelPaint.alpha = (alpha * 255).toInt()
-                            subLabelPaint.alpha = (alpha * 220).toInt()
-                            val yText = sc.y + r + 28f
+                            val yText = sc.y + r + 26f
                             drawContext.canvas.nativeCanvas.drawText(
-                                node.title.take(14),
+                                if (node.title.length > 8) node.title.take(8) + "…" else node.title,
                                 sc.x,
                                 yText,
                                 labelPaint,
                             )
-                            if (node.subtitle.isNotEmpty() && zoomScale >= 0.65f) {
-                                drawContext.canvas.nativeCanvas.drawText(
-                                    node.subtitle.take(18),
-                                    sc.x,
-                                    yText + 26f,
-                                    subLabelPaint,
-                                )
-                            }
                         }
                     }
                 }
