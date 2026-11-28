@@ -146,7 +146,8 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                         }
                     },
                     bottomBar = {
-                        NavigationBar {
+                        // 只留图标、不带文字：底部栏高度从 ~80dp 降到 56dp，手机竖屏多点可视面积
+                        NavigationBar(modifier = Modifier.height(56.dp)) {
                             val reusedWarnCount = vm.snapshot?.audit?.summary?.reusedAccounts ?: 0
                             AppTab.entries.forEach { tab ->
                                 val icon = when (tab) {
@@ -171,7 +172,8 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                             Icon(icon, contentDescription = tab.label)
                                         }
                                     },
-                                    label = { Text(tab.label, maxLines = 1, style = MaterialTheme.typography.labelSmall) },
+                                    label = null,
+                                    alwaysShowLabel = false,
                                 )
                             }
                         }
