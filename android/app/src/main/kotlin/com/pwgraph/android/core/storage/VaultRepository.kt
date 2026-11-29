@@ -363,6 +363,9 @@ class VaultRepository(
         block(requireSession())
     }
 
+    /** 同步落盘时要拿它解析下发的容器，自己造一个 session 核对摘要。 */
+    internal fun sqlEngineRef(): SqlEngine = sqlEngine
+
     fun currentKeyCopy(): ByteArray? = synchronized(ioLock) { keyBytes?.copyOf() }
 
     fun readPublicStatus(): VaultPublicStatus = synchronized(ioLock) {

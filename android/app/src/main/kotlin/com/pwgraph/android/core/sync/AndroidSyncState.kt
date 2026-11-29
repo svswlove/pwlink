@@ -90,6 +90,16 @@ class AndroidSyncState(private val rootDir: File) {
         readJson(deviceFile)["peer"]?.jsonObject?.get("cert_pem")?.jsonPrimitive
             ?.contentOrNullSafe() ?: ""
 
+    fun peerCertSha256(): String? {
+        val pem = peerCertPem()
+        if (pem.isEmpty() || !pem.contains("BEGIN CERTIFICATE")) return null
+        return try {
+            SyncProtocol.sha256Hex(AndroidSyncState.derFromPem(pem))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun setPeer(peerDeviceId: String, peerCertPem: String) {
         val data = readJson(deviceFile)
         writeJson(deviceFile, buildJsonObject {

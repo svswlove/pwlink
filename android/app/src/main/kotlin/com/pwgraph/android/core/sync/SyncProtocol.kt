@@ -166,6 +166,9 @@ object SyncProtocol {
     /** 新的跨端稳定标识：16 位小写 hex，来自 SecureRandom。 */
     fun newUid(): String = VaultCrypto.randomHex(8)
 
+    /** 会话随机数：32 位 hex，每次连接都换。 */
+    fun newNonce(): String = VaultCrypto.randomHex(16)
+
     // ------------------------------------------------------------------
     // 规范化 JSON 与逻辑摘要
     // ------------------------------------------------------------------

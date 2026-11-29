@@ -423,7 +423,7 @@ class SyncServer:
         self._mode = mode
         self._reset_failures()
 
-        httpd = _SyncHTTPServer((self._bind, port), _Handler, self, ctx)
+        httpd = _SyncHTTPServer((self._bind, port or self._port or 0), _Handler, self, ctx)
         self._httpd = httpd
         self._port = httpd.server_address[1]
         self._last_activity = time.time()
@@ -1068,6 +1068,9 @@ class SyncServer:
             sync_apply.discard_staged(old["path"])   # 上一份没送出去的暂存包作废，不留赃
         target_sync_id = self._store.next_sync_id()
         plan["target_sync_id"] = target_sync_id
+        # 把基线号写进新库的 meta：手机落盘后若在写 sync_state 前崩了，
+        # 下次开库能靠它把自己对齐回来（库外状态文件那时还停在旧值）。
+        plan["meta_ops"] = {**(plan.get("meta_ops") or {}), "last_sync_id": target_sync_id}
 
         result = sync_apply.stage_apply(plan, self._db_path, key)
         staged_path = result["staged_path"]
@@ -1210,6 +1213,8 @@ class SyncServer:
                 "conflicts": ((sess.get("plan") or {}).get("conflicts") or []),
                 "choices": dict(self._ui_choices),
                 "require_peer_rekey": bool(sess.get("require_peer_rekey")),
+                # 手机靠它补交回执 / 重发暂存包，不能缺
+                "staged": self._staged_summary(),
             }
 
     def _sync_discard(self, body: dict, sock):
