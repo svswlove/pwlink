@@ -448,7 +448,6 @@ fun IdentitiesScreen(
             vm = vm,
             onDismiss = { detailAccountId = null },
             onEdit = {
-                detailAccountId = null
                 editingAcc = detailAcc
                 showEditor = true
             },

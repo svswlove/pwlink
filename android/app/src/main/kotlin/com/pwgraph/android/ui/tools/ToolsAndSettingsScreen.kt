@@ -141,7 +141,6 @@ fun ToolsAndSettingsScreen(
             vm = vm,
             onDismiss = { detailAccountId = null },
             onEdit = {
-                detailAccountId = null
                 editingAcc = detailAcc
                 showEditor2 = true
             },

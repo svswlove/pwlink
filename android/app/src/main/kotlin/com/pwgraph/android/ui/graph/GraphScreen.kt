@@ -511,7 +511,6 @@ fun GraphScreen(
             vm = vm,
             onDismiss = { detailAccountId = null },
             onEdit = {
-                detailAccountId = null
                 editingAcc = detailAcc
                 showEditor = true
             },

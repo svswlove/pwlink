@@ -576,7 +576,6 @@ import kotlinx.coroutines.launch
             onDismiss = { detailAccountId = null },
             onEdit = {
                 editingAccount = curDetailAcc
-                detailAccountId = null
                 showEditor = true
             },
             onLocateInGraph = {
@@ -1178,7 +1177,7 @@ internal fun AccountDetailBottomSheet(
     var confirmDelete by remember { mutableStateOf(false) }
     var moreMenuOpen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(account.id) {
+    LaunchedEffect(account.id, account.updatedAt) {
         detail = vm.loadAccountDetails(account.id)
     }
 
