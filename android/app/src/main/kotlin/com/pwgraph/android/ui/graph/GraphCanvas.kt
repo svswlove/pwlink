@@ -326,7 +326,7 @@ private fun DrawScope.drawGraphScene(
                 path = path,
                 color = if (p.reuse) pal.reuseEdge else pal.edgeNeutral,
                 alpha = pal.dimEdgeAlpha,
-                style = Stroke(width = max(1f, 1.25f * zoom * comp), cap = StrokeCap.Round),
+                style = Stroke(width = max(1f, 1.25f * comp), cap = StrokeCap.Round),
             )
             continue
         }
@@ -337,9 +337,9 @@ private fun DrawScope.drawGraphScene(
                 color = pal.reuseEdge,
                 alpha = pal.reuseEdgeAlpha * w,
                 style = Stroke(
-                    width = 1.5f * zoom * comp,
+                    width = 1.5f * comp,
                     cap = StrokeCap.Round,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f * zoom * comp, 3.5f * zoom * comp), 0f),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f * zoom, 3.5f * zoom), 0f),
                 ),
             )
             // 共用密码风险锚点：中点小红点
@@ -353,13 +353,13 @@ private fun DrawScope.drawGraphScene(
                     path = path,
                     color = pal.edgeActiveGlow,
                     alpha = pal.edgeActiveGlowAlpha * w,
-                    style = Stroke(width = 5f * zoom * comp, cap = StrokeCap.Round),
+                    style = Stroke(width = 5f * comp, cap = StrokeCap.Round),
                 )
                 drawPath(
                     path = path,
                     color = pal.edgeActive,
                     alpha = 0.95f * w,
-                    style = Stroke(width = 2.25f * zoom * comp, cap = StrokeCap.Round),
+                    style = Stroke(width = 2.25f * comp, cap = StrokeCap.Round),
                 )
             } else {
                 // 普通绑定线：身份侧主色 → 账号侧中性灰的走向渐变
@@ -375,7 +375,7 @@ private fun DrawScope.drawGraphScene(
                 drawPath(
                     path = path,
                     brush = brush,
-                    style = Stroke(width = 1.7f * zoom * comp, cap = StrokeCap.Round),
+                    style = Stroke(width = 1.7f * comp, cap = StrokeCap.Round),
                 )
             }
         }
@@ -486,9 +486,9 @@ private fun DrawScope.drawGraphScene(
                     start = Offset(c.x - halfW * 0.6f, c.y - halfH),
                     end = Offset(c.x + halfW * 0.4f, c.y + halfH * 0.55f),
                 ),
-                radius = halfW - 1.2f * zoom * comp,
+                radius = halfW - 1.2f * comp,
                 center = c,
-                style = Stroke(width = 1.6f * zoom * comp),
+                style = Stroke(width = 1.6f * comp),
             )
         } else {
             val topLeft = Offset(c.x - halfW, c.y - halfH)
@@ -504,7 +504,7 @@ private fun DrawScope.drawGraphScene(
                 topLeft = Offset(topLeft.x + 1.2f * zoom, topLeft.y + 1.2f * zoom),
                 size = Size(rectSize.width - 2.4f * zoom, rectSize.height - 2.4f * zoom),
                 cornerRadius = CornerRadius(max(0f, corner.x - 1.2f * zoom), max(0f, corner.y - 1.2f * zoom)),
-                style = Stroke(width = 1.2f * zoom * comp),
+                style = Stroke(width = 1.2f * comp),
             )
         }
     }
@@ -526,11 +526,11 @@ private fun DrawScope.drawGraphScene(
             wt > 0.95f && wt < 1f -> lerpF(1f, baseW, wt)
             wt >= 1f -> baseW
             else -> 1f
-        } * zoom * comp
+        } * comp
         val borderAlpha = lerpF(0.45f, style.borderAlpha, wt) * (if (wt < 0.5f) 0.7f else 1f)
         val borderColor = style.border.copy(alpha = borderAlpha)
         val dash = if (n.isOtherIdentity) {
-            PathEffect.dashPathEffect(floatArrayOf(5f * zoom * comp, 3.5f * zoom * comp), 0f)
+            PathEffect.dashPathEffect(floatArrayOf(5f * zoom, 3.5f * zoom), 0f)
         } else {
             null
         }
@@ -543,8 +543,8 @@ private fun DrawScope.drawGraphScene(
                     radius = halfW + 4.5f * zoom,
                     center = c,
                     style = Stroke(
-                        width = 1f * zoom * comp,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(2f * zoom * comp, 3f * zoom * comp), 0f),
+                        width = 1f * comp,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(2f * zoom, 3f * zoom), 0f),
                     ),
                 )
             }
@@ -568,19 +568,19 @@ private fun DrawScope.drawGraphScene(
         if (isSel) {
             if (box.circle) {
                 drawCircle(
-                    color = pal.edgeActive.copy(alpha = 0.45f),
+                    color = pal.edgeActive.copy(alpha = 0.60f),
                     radius = max(halfW, halfH) + 4.5f * zoom,
                     center = c,
-                    style = Stroke(width = 1.25f * zoom * comp),
+                    style = Stroke(width = 1.6f * comp),
                 )
             } else {
                 val inset = 4.5f * zoom
                 drawRoundRect(
-                    color = pal.edgeActive.copy(alpha = 0.45f),
+                    color = pal.edgeActive.copy(alpha = 0.60f),
                     topLeft = Offset(c.x - halfW - inset, c.y - halfH - inset),
                     size = Size(halfW * 2f + inset * 2f, halfH * 2f + inset * 2f),
                     cornerRadius = CornerRadius(box.corner * zoom * grow + inset, box.corner * zoom * grow + inset),
-                    style = Stroke(width = 1.25f * zoom * comp),
+                    style = Stroke(width = 1.6f * comp),
                 )
             }
         }
@@ -826,6 +826,12 @@ private fun nodeBox(node: GraphNode): NodeBox = when (node.kind) {
     } else {
         NodeBox(64f, 40f, 8f, false)
     }
+}
+
+/** 节点视觉半宽/半高（世界单位）：绘制、适配、防重叠三处共用同一口径，避免尺寸走散。 */
+internal fun graphNodeHalfSize(node: GraphNode): Pair<Float, Float> {
+    val box = nodeBox(node)
+    return box.halfW to box.halfH
 }
 
 /** 从中心沿 unit 方向到边界的世界距离（圆形精确；圆角矩形按矩形近似）。 */

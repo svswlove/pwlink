@@ -86,10 +86,12 @@ fun GraphScreen(
     }
     val positions = remember(graphModel) {
         // 手机画布是瘦高的，力导向默认近似圆形；横向压一点、纵向拉一点，让图多占三成高度
-        ForceGraphLayout.computeLayout(graphModel, iterations = 180)
+        val stretched = ForceGraphLayout.computeLayout(graphModel, iterations = 180)
             .mapValues { (_, p) ->
                 com.pwgraph.android.core.graph.GraphPoint(p.x * 0.84f, p.y * 1.42f)
             }
+        // 横向压缩会把原本刚好错开的节点挤到一起，按视觉外廓再做几轮推开
+        relaxOverlaps(graphModel.nodes, stretched)
     }
 
     val focusSubgraphIds = remember(graphModel, vm.graphFocusNodeId, vm.graphHops) {
@@ -145,8 +147,7 @@ fun GraphScreen(
         for (n in visibleNodes) {
             val pt = positions[n.id] ?: continue
             // 身份节点是横胶囊，比半径宽，适配时按实际外廓算，避免贴边
-            val hw = if (n.kind == GraphNodeKind.IDENTITY) maxOf(n.radius, 35f) else n.radius
-            val hh = if (n.kind == GraphNodeKind.IDENTITY) maxOf(n.radius, 20f) else n.radius
+            val (hw, hh) = graphNodeHalfSize(n)
             if (pt.x - hw < minX) minX = pt.x - hw
             if (pt.x + hw > maxX) maxX = pt.x + hw
             if (pt.y - hh < minY) minY = pt.y - hh
@@ -407,6 +408,66 @@ fun GraphScreen(
             },
         )
     }
+}
+
+/**
+ * 拉伸后的防重叠松弛：横向压缩 0.84 会把原本刚好错开的节点挤到一起。
+ * 按视觉外廓（半径 + 10dp 留白）迭代推开，保证圆片与胶囊不叠、标签有落脚处。
+ */
+private fun relaxOverlaps(
+    nodes: List<GraphNode>,
+    src: Map<String, com.pwgraph.android.core.graph.GraphPoint>,
+    iterations: Int = 6,
+): Map<String, com.pwgraph.android.core.graph.GraphPoint> {
+    if (nodes.size < 2) return src
+    val px = HashMap<String, Float>(nodes.size)
+    val py = HashMap<String, Float>(nodes.size)
+    for (n in nodes) {
+        val p = src[n.id] ?: continue
+        px[n.id] = p.x
+        py[n.id] = p.y
+    }
+    val half = HashMap<String, Pair<Float, Float>>(nodes.size)
+    for (n in nodes) half[n.id] = graphNodeHalfSize(n)
+
+    repeat(iterations) {
+        var moved = false
+        for (i in 0 until nodes.size) {
+            val a = nodes[i]
+            for (j in i + 1 until nodes.size) {
+                val b = nodes[j]
+                val ax = px[a.id] ?: continue
+                val ay = py[a.id] ?: continue
+                val bx = px[b.id] ?: continue
+                val by = py[b.id] ?: continue
+                val ha = half[a.id] ?: continue
+                val hb = half[b.id] ?: continue
+                val ox = (ha.first + hb.first + 10f) - kotlin.math.abs(bx - ax)
+                val oy = (ha.second + hb.second + 10f) - kotlin.math.abs(by - ay)
+                if (ox <= 0f || oy <= 0f) continue
+                moved = true
+                // 沿重叠较小的轴推开，位移对半分，尽量不改变整体形状
+                if (ox < oy) {
+                    val push = ox / 2f * (if (bx >= ax) 1f else -1f)
+                    px[a.id] = ax - push
+                    px[b.id] = bx + push
+                } else {
+                    val push = oy / 2f * (if (by >= ay) 1f else -1f)
+                    py[a.id] = ay - push
+                    py[b.id] = by + push
+                }
+            }
+        }
+        if (!moved) return@repeat
+    }
+
+    val out = HashMap<String, com.pwgraph.android.core.graph.GraphPoint>(nodes.size)
+    for (n in nodes) {
+        val x = px[n.id] ?: continue
+        val y = py[n.id] ?: continue
+        out[n.id] = com.pwgraph.android.core.graph.GraphPoint(x, y)
+    }
+    return out
 }
 
 private fun hitTestNode(
