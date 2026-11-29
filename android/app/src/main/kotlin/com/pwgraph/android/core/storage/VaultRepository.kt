@@ -66,7 +66,7 @@ class VaultRepository(
     private val json = Json { ignoreUnknownKeys = true }
 
     companion object {
-        const val MAX_HISTORY_PER_ACCOUNT = 15
+        const val MAX_HISTORY_PER_ACCOUNT = 15  // 仅 UI 默认折叠条数；库内不再按此截断
         const val DEFAULT_AUTO_LOCK_MINUTES = 15
 
         private val NATIVE_EMAIL_HOSTS: List<Pair<List<String>, List<String>>> = listOf(
@@ -2137,15 +2137,11 @@ class VaultRepository(
     }
 
     private fun recordPasswordHistory(session: SqlSession, accountId: Long, oldEnc: String?) {
+        // 只追加、不截断：同步层按「账号 uid + 明文」只增求并集，库内硬删会让两端摘要不一致
         if (oldEnc.isNullOrEmpty()) return
         session.execute(
             "INSERT INTO password_history(account_id, password_enc, changed_at) VALUES(?,?,?)",
             listOf(accountId, oldEnc, nowIso()),
-        )
-        session.execute(
-            "DELETE FROM password_history WHERE account_id=? AND id NOT IN (" +
-                "SELECT id FROM password_history WHERE account_id=? ORDER BY id DESC LIMIT ?)",
-            listOf(accountId, accountId, MAX_HISTORY_PER_ACCOUNT),
         )
     }
 

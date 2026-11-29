@@ -191,10 +191,13 @@ class TestSyncIdentityMigration(unittest.TestCase):
                 self.assertEqual(bad_ph, 0, "password_history.account_uid 与账号 uid 不一致")
 
                 vault_id = con.execute("SELECT value FROM meta WHERE key='vault_id'").fetchone()
-                device_id = con.execute("SELECT value FROM meta WHERE key='device_id'").fetchone()
                 self.assertTrue(vault_id and vault_id["value"])
-                self.assertTrue(device_id and device_id["value"])
-                self.assertNotEqual(vault_id["value"], device_id["value"])
+                # 设备标识不进 meta：整库下发会被对方覆盖
+                self.assertIsNone(con.execute("SELECT value FROM meta WHERE key='device_id'").fetchone())
+                with open(repo._local_state_path(), "r", encoding="utf-8") as f:
+                    state = json.load(f)
+                self.assertTrue(state.get("device_id"))
+                self.assertNotEqual(state["device_id"], vault_id["value"])
         finally:
             repo.close_vault()
 
@@ -208,7 +211,7 @@ class TestSyncIdentityMigration(unittest.TestCase):
         repo = self._open()
         try:
             with repo.connect() as con:
-                changed = VaultRepository._ensure_sync_identity(con)
+                changed = repo._ensure_sync_identity(con)
             self.assertFalse(changed, "第二次打开时迁移逻辑仍然报告有写入")
         finally:
             repo.close_vault()
@@ -251,7 +254,31 @@ class TestSyncIdentityMigration(unittest.TestCase):
         finally:
             repo.close_vault()
 
-    # --- 7. 主密码变更进新世代，vault_id 不变 ---
+    # --- 7. device_id 不随整库下发被覆盖 ---
+    def test_device_id_survives_whole_vault_replace(self):
+        """模拟「电脑合并后整库下发覆盖手机」：库里 meta 全换，但本机 device_id 必须还是本机的。"""
+        repo = self._open()
+        try:
+            mine = repo._load_device_id()
+            with open(self.db_path, "rb") as f:
+                blob = f.read()
+            # 用一个「别人的库」覆盖：先造一份独立库
+            other_state = os.path.join(self.tmp.name, "other_state")
+            os.makedirs(other_state, exist_ok=True)
+            other_path = os.path.join(other_state, "other.db")
+            other = VaultRepository(other_path)
+            other.open_vault(self.key)
+            other.save_account(self.key, {"platform": "Other", "username": "x", "password": "{{SECRET_mn3q4xha}}"})
+            their_device = other._load_device_id()
+            other.close_vault()
+            self.assertNotEqual(mine, their_device)
+
+            repo.replace_with_pwv1_bytes(blob, self.key)
+            self.assertEqual(repo._load_device_id(), mine, "整库替换后本机设备标识被覆盖了")
+        finally:
+            repo.close_vault()
+
+    # --- 8. 主密码变更进新世代，vault_id 不变 ---
     def test_reencrypt_bumps_key_epoch_and_keeps_vault_id(self):
         """主密码两端都能改，所以世代必须可判：号加一、key_id 换新、vault_id 不动。"""
         repo = self._open()
@@ -297,11 +324,13 @@ class TestSyncIdentityMigration(unittest.TestCase):
                 self.assertIn("uid", cols)
                 self.assertIn("device_id", cols)
                 meta = {r["key"]: r["value"] for r in con.execute(
-                    "SELECT key, value FROM meta WHERE key IN ('vault_id','device_id','key_epoch','key_id')")}
+                    "SELECT key, value FROM meta WHERE key IN ('vault_id','key_epoch','key_id')")}
                 self.assertTrue(meta.get("vault_id"))
-                self.assertTrue(meta.get("device_id"))
                 self.assertEqual(meta.get("key_epoch"), "1")
                 self.assertTrue(meta.get("key_id"))
+                # device_id 在库外，不在 meta
+                self.assertFalse(con.execute("SELECT 1 FROM meta WHERE key='device_id'").fetchone())
+                self.assertTrue(os.path.isfile(repo._local_state_path()))
         finally:
             repo.close_vault()
 

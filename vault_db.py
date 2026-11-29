@@ -99,14 +99,60 @@ def is_native_email_account(platform: str, username: str) -> bool:
 class VaultRepository:
     """封装 pwgraph 全库加密容器（PWV1）及内存 SQLite 仓储与审计逻辑。"""
 
-    MAX_HISTORY_PER_ACCOUNT = 15
+    MAX_HISTORY_PER_ACCOUNT = 15  # 仅 UI 默认折叠展示条数；库内不再按此截断
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, state_dir: str | None = None):
         self.db_path = db_path
         self._io_lock = threading.RLock()
         self._key: bytes | None = None
         self._mem_con: sqlite3.Connection | None = None
         self._header_meta: dict[str, str] = {}
+        self._device_id: str | None = None
+        # 设备标识属于「这台机器上的这个应用」，不属于某个库。同目录多库（例如同步副本）
+        # 必须用不同 state_dir，否则会被当成同一台设备。
+        self._state_dir = state_dir or os.path.dirname(os.path.abspath(db_path))
+
+    def _local_state_path(self) -> str:
+        """端侧私有状态文件：与库分开存放，**绝不随库同步或导出**。
+
+        为什么不能放进 meta：同步采用「电脑合并后整库下发覆盖手机」，手机上的 meta 会被
+        整个换成电脑的。设备身份存在库里就变成对方的，配对凭据与本地基线也会跟着错位。
+        """
+        return os.path.join(self._state_dir, ".device_state.json")
+
+    def _write_local_state(self, device_id: str) -> bool:
+        path = self._local_state_path()
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{path}.{secrets.token_hex(4)}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({"device_id": device_id}, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+            return True
+        except OSError:
+            return False
+
+    def _load_device_id(self) -> str:
+        """读端侧设备标识；没有就生成并落盘。写不进去时退化为内存值，不阻断解锁。"""
+        if self._device_id:
+            return self._device_id
+        device_id = ""
+        try:
+            with open(self._local_state_path(), "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                device_id = str(obj.get("device_id") or "").strip()
+        except (OSError, ValueError):
+            device_id = ""
+        if not device_id:
+            device_id = self._new_uid()
+            self._write_local_state(device_id)
+        self._device_id = device_id
+        return device_id
 
     def _open_raw(self) -> sqlite3.Connection:
         """打开底层旧版 SQLite 连接（仅用于尚未迁移的 legacy_sqlite）。"""
@@ -231,8 +277,7 @@ class VaultRepository:
         ("password_history", "account_uid", "accounts", "account_id"),
     )
 
-    @classmethod
-    def _ensure_sync_identity(cls, con: sqlite3.Connection) -> bool:
+    def _ensure_sync_identity(self, con: sqlite3.Connection) -> bool:
         """补齐跨端同步需要的稳定标识：业务表 uid / device_id、外键 uuid、库级 vault_id。
 
         设计取舍：
@@ -244,7 +289,8 @@ class VaultRepository:
         - 外键列（links.account_uid 等）在每次写盘前按父表 uid 回填，父行已不存在时保持 NULL
           且不重复重试，避免悬空引用被反复「修补」。
         - digest 不含 uid（见 _summarize_con）：不能让「补 uid」把两端判成 diverged。
-          uid 的对齐留给合并引擎按业务键处理。
+        - 设备标识不进 meta：同步整库下发会把它覆盖成对方的。本机 device_id 存库外
+          .device_state.json，业务表只记录「这行最后由哪台设备写」。
         """
         changed = False
         for table in ("accounts", "identities", "links", "categories"):
@@ -291,7 +337,7 @@ class VaultRepository:
                 con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
                 changed = True
 
-        for child, col, parent, fk in cls._SYNC_FK:
+        for child, col, parent, fk in self._SYNC_FK:
             cur = con.execute(
                 f"UPDATE {child} SET {col} = (SELECT uid FROM {parent} WHERE {parent}.id = {child}.{fk}) "
                 f"WHERE ({col} IS NULL OR {col} = '') "
@@ -300,14 +346,24 @@ class VaultRepository:
             if cur.rowcount:
                 changed = True
 
-        for key in ("device_id", "vault_id"):
-            row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-            if not row or not (row[0] or "").strip():
-                con.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
-                    (key, cls._new_uid()),
-                )
-                changed = True
+        row = con.execute("SELECT value FROM meta WHERE key='vault_id'").fetchone()
+        if not row or not (row[0] or "").strip():
+            con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('vault_id', ?)",
+                (self._new_uid(),),
+            )
+            changed = True
+
+        # M1 曾把设备标识写在 meta 里：整库下发会覆盖它，这里迁到库外并沿用旧值，
+        # 让业务表里已写下的 device_id 语义保持连续。
+        legacy_row = con.execute("SELECT value FROM meta WHERE key='device_id'").fetchone()
+        if legacy_row is not None:
+            legacy = (legacy_row[0] or "").strip()
+            con.execute("DELETE FROM meta WHERE key='device_id'")
+            changed = True
+            if legacy and not os.path.isfile(self._local_state_path()):
+                self._device_id = legacy
+                self._write_local_state(legacy)
 
         # 密码库世代：主密码每重加密一次进一代（初始 1），key_id 每代唯一。
         # 两端各自改密 → 世代号可能相同但 key_id 不同，这正是「世代分叉」的判定依据。
@@ -319,13 +375,12 @@ class VaultRepository:
         if not key_row or not (key_row[0] or "").strip():
             con.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('key_id', ?)",
-                (cls._new_uid(),),
+                (self._new_uid(),),
             )
             changed = True
 
-        # device_id 记「本库最后一次落盘由哪台设备写」，同样只补不改；NULL 表示来源未知
-        device_row = con.execute("SELECT value FROM meta WHERE key='device_id'").fetchone()
-        device_id = (device_row[0] or "").strip() if device_row else ""
+        # device_id 记「这行最后由哪台设备写」，同样只补不改；NULL 表示来源未知
+        device_id = self._load_device_id()
         for table in ("accounts", "identities", "links", "categories"):
             cur = con.execute(
                 f"UPDATE {table} SET device_id = ? WHERE device_id IS NULL OR device_id = ''",
@@ -335,8 +390,7 @@ class VaultRepository:
                 changed = True
         return changed
 
-    @staticmethod
-    def _ensure_schema(con: sqlite3.Connection) -> bool:
+    def _ensure_schema(self, con: sqlite3.Connection) -> bool:
         con.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -400,7 +454,7 @@ class VaultRepository:
             if col not in id_cols:
                 con.execute(f"ALTER TABLE identities ADD COLUMN {col} {col_def}")
 
-        return VaultRepository._ensure_sync_identity(con)
+        return self._ensure_sync_identity(con)
 
     @staticmethod
     def _serialize_mem_con(mem_con: sqlite3.Connection) -> bytes:
@@ -687,16 +741,17 @@ class VaultRepository:
         return datetime.date.today().isoformat()
 
     def _record_password_history(self, con: sqlite3.Connection, account_id: int, old_enc: str | None):
+        """追加历史密码，不做库内截断。
+
+        同步层按「账号 uid + 明文密码值」只增求并集；一旦这里按 15 条硬删，
+        满 16 条后两端摘要会不一致，被删的条目还会被对端并集复活。
+        展示条数由 UI 控制（MAX_HISTORY_PER_ACCOUNT 仅作界面默认折叠条数）。
+        """
         if not old_enc:
             return
         con.execute(
             "INSERT INTO password_history(account_id, password_enc, changed_at) VALUES(?,?,?)",
             (account_id, old_enc, self._now_iso()),
-        )
-        con.execute(
-            "DELETE FROM password_history WHERE account_id=? AND id NOT IN ("
-            "SELECT id FROM password_history WHERE account_id=? ORDER BY id DESC LIMIT ?)",
-            (account_id, account_id, self.MAX_HISTORY_PER_ACCOUNT),
         )
 
     @staticmethod
