@@ -5,7 +5,6 @@
 
 package com.pwgraph.android.ui.graph
 
-import android.graphics.Paint
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -57,14 +56,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
@@ -79,7 +72,6 @@ import com.pwgraph.android.core.graph.GraphNode
 import com.pwgraph.android.core.graph.GraphNodeKind
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.ui.PwGraphViewModel
-import com.pwgraph.android.ui.theme.categoryAccentColor
 import kotlin.math.hypot
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,7 +85,11 @@ fun GraphScreen(
         ForceGraphLayout.buildGraphModel(snap, vm.graphFilter, vm.privacyMask)
     }
     val positions = remember(graphModel) {
+        // 手机画布是瘦高的，力导向默认近似圆形；横向压一点、纵向拉一点，让图多占三成高度
         ForceGraphLayout.computeLayout(graphModel, iterations = 180)
+            .mapValues { (_, p) ->
+                com.pwgraph.android.core.graph.GraphPoint(p.x * 0.84f, p.y * 1.42f)
+            }
     }
 
     val focusSubgraphIds = remember(graphModel, vm.graphFocusNodeId, vm.graphHops) {
@@ -148,15 +144,18 @@ fun GraphScreen(
         var maxY = Float.NEGATIVE_INFINITY
         for (n in visibleNodes) {
             val pt = positions[n.id] ?: continue
-            if (pt.x - n.radius < minX) minX = pt.x - n.radius
-            if (pt.x + n.radius > maxX) maxX = pt.x + n.radius
-            if (pt.y - n.radius < minY) minY = pt.y - n.radius
-            if (pt.y + n.radius > maxY) maxY = pt.y + n.radius
+            // 身份节点是横胶囊，比半径宽，适配时按实际外廓算，避免贴边
+            val hw = if (n.kind == GraphNodeKind.IDENTITY) maxOf(n.radius, 35f) else n.radius
+            val hh = if (n.kind == GraphNodeKind.IDENTITY) maxOf(n.radius, 20f) else n.radius
+            if (pt.x - hw < minX) minX = pt.x - hw
+            if (pt.x + hw > maxX) maxX = pt.x + hw
+            if (pt.y - hh < minY) minY = pt.y - hh
+            if (pt.y + hh > maxY) maxY = pt.y + hh
         }
         val spanW = (maxX - minX).coerceAtLeast(120f)
         val spanH = (maxY - minY).coerceAtLeast(120f)
-        val fitScale = minOf(canvasSize.width * 0.78f / spanW, canvasSize.height * 0.72f / spanH)
-            .coerceIn(0.4f, 1.8f)
+        val fitScale = minOf(canvasSize.width * 0.92f / spanW, canvasSize.height * 0.82f / spanH)
+            .coerceIn(0.4f, 2.2f)
         val cx = (minX + maxX) / 2f
         val cy = (minY + maxY) / 2f
         zoomScale = fitScale
@@ -168,20 +167,6 @@ fun GraphScreen(
     }
 
     val isDark = vm.darkTheme
-    val labelPaint = remember(isDark) {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = 28f
-            color = if (isDark) android.graphics.Color.parseColor("#EEF1F7") else android.graphics.Color.parseColor("#16181F")
-        }
-    }
-    val subLabelPaint = remember(isDark) {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = 22f
-            color = if (isDark) android.graphics.Color.parseColor("#94A3B8") else android.graphics.Color.parseColor("#475569")
-        }
-    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // 顶部单行：筛选 / 跳数 / 重置视角 / 隐私（给画布让出高度）
@@ -317,134 +302,17 @@ fun GraphScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             } else {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val center = Offset(size.width / 2f, size.height / 2f)
-                    val edgeNormalColor = if (isDark) Color(0xFF354159) else Color(0xFFCBD5E1)
-                    val edgeActiveColor = Color(0xFF3B82F6)
-                    val edgeDimColor = if (isDark) Color(0xFF1E2636) else Color(0xFFEAECEF)
-                    val reuseEdgeColor = Color(0xFFDC2626)
-                    val dashEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
-                    val scrimColor = if (isDark) Color(0xCC0B101A) else Color(0xCCFFFFFF)
-
-                    // 1. 绘制连线
-                    for (edge in graphModel.edges) {
-                        if (focusSubgraphIds != null && (edge.from !in focusSubgraphIds || edge.to !in focusSubgraphIds)) {
-                            continue
-                        }
-                        val p1 = positions[edge.from] ?: continue
-                        val p2 = positions[edge.to] ?: continue
-                        val s1 = center + Offset(p1.x, p1.y) * zoomScale + panOffset
-                        val s2 = center + Offset(p2.x, p2.y) * zoomScale + panOffset
-                        val active = highlightSet == null || (edge.from in highlightSet && edge.to in highlightSet)
-
-                        if (edge.isReuseEdge) {
-                            drawLine(
-                                color = if (active) reuseEdgeColor else edgeDimColor,
-                                start = s1,
-                                end = s2,
-                                strokeWidth = if (active) 4.5f else 2f,
-                                pathEffect = dashEffect,
-                            )
-                        } else {
-                            drawLine(
-                                color = if (highlightSet != null) {
-                                    if (active) edgeActiveColor else edgeDimColor
-                                } else {
-                                    edgeNormalColor
-                                },
-                                start = s1,
-                                end = s2,
-                                strokeWidth = if (active && highlightSet != null) 4f else 2.5f,
-                            )
-                        }
-                    }
-
-                    // 2. 绘制节点
-                    for (node in graphModel.nodes) {
-                        if (focusSubgraphIds != null && node.id !in focusSubgraphIds) continue
-                        val pt = positions[node.id] ?: continue
-                        val sc = center + Offset(pt.x, pt.y) * zoomScale + panOffset
-                        val r = node.radius * zoomScale.coerceIn(0.65f, 1.45f)
-                        val active = highlightSet == null || node.id in highlightSet
-                        val alpha = if (active) 1f else 0.2f
-
-                        if (node.kind == GraphNodeKind.ACCOUNT) {
-                            val bg = (if (isDark) Color(0xFF1E2738) else Color(0xFFEFF5FF)).copy(alpha = alpha)
-                            val strokeCol = if (node.isReused && vm.graphFilter == GraphFilter.REUSE) {
-                                Color(0xFFDC2626)
-                            } else {
-                                categoryAccentColor(node.category)
-                            }.copy(alpha = alpha)
-                            drawCircle(color = bg, radius = r, center = sc)
-                            drawCircle(
-                                color = strokeCol,
-                                radius = r,
-                                center = sc,
-                                style = Stroke(width = if (node.isEmailHost) 6f else 4f),
-                            )
-                        } else {
-                            val bg: Color
-                            val border: Color
-                            if (node.isOtherIdentity) {
-                                bg = if (isDark) Color(0xFF33171B) else Color(0xFFFEF2F2)
-                                border = Color(0xFFDC2626)
-                            } else if (node.identKind == "phone") {
-                                bg = if (isDark) Color(0xFF2D2112) else Color(0xFFFFF3DC)
-                                border = Color(0xFFD97706)
-                            } else {
-                                bg = if (isDark) Color(0xFF142C22) else Color(0xFFE6F7EE)
-                                border = Color(0xFF16A34A)
-                            }
-                            val boxW = r * 2.5f
-                            val boxH = r * 1.45f
-                            val topLeft = Offset(sc.x - boxW / 2f, sc.y - boxH / 2f)
-                            val cr = if (node.identKind == "phone") CornerRadius(boxH / 2f, boxH / 2f) else CornerRadius(14f, 14f)
-                            drawRoundRect(color = bg.copy(alpha = alpha), topLeft = topLeft, size = Size(boxW, boxH), cornerRadius = cr)
-                            drawRoundRect(
-                                color = border.copy(alpha = alpha),
-                                topLeft = topLeft,
-                                size = Size(boxW, boxH),
-                                cornerRadius = cr,
-                                style = Stroke(
-                                    width = if (node.isOtherIdentity) 5.5f else 4f,
-                                    pathEffect = if (node.isOtherIdentity) dashEffect else null,
-                                ),
-                            )
-                        }
-
-                    }
-
-                    // 高亮时压暗底图并把文字单独一层：非关联节点不画字，避免满屏文字糊在一起
-                    if (highlightSet != null) {
-                        drawRect(color = scrimColor)
-                    }
-                    for (node in graphModel.nodes) {
-                        if (focusSubgraphIds != null && node.id !in focusSubgraphIds) continue
-                        if (highlightSet != null && node.id !in highlightSet) continue
-                        if (zoomScale < 0.48f) continue
-                        val pt = positions[node.id] ?: continue
-                        val sc = center + Offset(pt.x, pt.y) * zoomScale + panOffset
-                        val r = node.radius * zoomScale.coerceIn(0.65f, 1.45f)
-                        val yText = sc.y + r + 26f
-                        labelPaint.alpha = 255
-                        drawContext.canvas.nativeCanvas.drawText(
-                            if (node.title.length > 8) node.title.take(8) + "…" else node.title,
-                            sc.x,
-                            yText,
-                            labelPaint,
-                        )
-                        // 放大到一定程度才补第二行（账号 / 号码），小屏默认不堆字
-                        if (zoomScale >= 1.6f && node.subtitle.isNotBlank()) {
-                            subLabelPaint.alpha = 255
-                            drawContext.canvas.nativeCanvas.drawText(
-                                if (node.subtitle.length > 14) node.subtitle.take(14) + "…" else node.subtitle,
-                                sc.x,
-                                yText + 30f,
-                                subLabelPaint,
-                            )
-                        }
-                    }
-                }
+                GraphCanvas(
+                    model = graphModel,
+                    positions = positions,
+                    focusIds = focusSubgraphIds,
+                    highlightSet = highlightSet,
+                    selectedId = vm.graphSelectedNodeId,
+                    pan = panOffset,
+                    zoom = zoomScale,
+                    dark = isDark,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
 
         }
