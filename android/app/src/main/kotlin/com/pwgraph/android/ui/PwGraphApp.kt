@@ -87,6 +87,8 @@ import kotlinx.coroutines.delay
 fun PwGraphApp(vm: PwGraphViewModel) {
     var pendingDetailAccountId by remember { mutableStateOf<Long?>(null) }
     var pendingEditAccountId by remember { mutableStateOf<Long?>(null) }
+    // 从其他页跳进账号详情时记住来源页，详情里能一键回去，不用重走流程
+    var detailOriginTab by remember { mutableStateOf<AppTab?>(null) }
 
     LaunchedEffect(vm.toastMessage) {
         if (vm.toastMessage != null) {
@@ -213,10 +215,17 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                     onConsumeInitialAccount = { pendingDetailAccountId = null },
                                     initialEditAccountId = pendingEditAccountId,
                                     onConsumeInitialEditAccount = { pendingEditAccountId = null },
+                                    onBackToOrigin = detailOriginTab?.let { origin ->
+                                        {
+                                            vm.activeTab = origin
+                                            detailOriginTab = null
+                                        }
+                                    },
                                 )
                                 AppTab.GRAPH -> GraphScreen(
                                     vm = vm,
                                     onOpenAccountDetail = { aid ->
+                                        detailOriginTab = AppTab.GRAPH
                                         pendingDetailAccountId = aid
                                         vm.activeTab = AppTab.VAULT
                                     },
@@ -224,6 +233,7 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                 AppTab.IDENTITIES -> IdentitiesScreen(
                                     vm = vm,
                                     onOpenAccountDetail = { aid ->
+                                        detailOriginTab = AppTab.IDENTITIES
                                         pendingDetailAccountId = aid
                                         vm.activeTab = AppTab.VAULT
                                     },
@@ -235,6 +245,7 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                         vm.activeTab = AppTab.VAULT
                                     },
                                     onOpenAccountDetail = { aid ->
+                                        detailOriginTab = AppTab.WATCHTOWER
                                         pendingDetailAccountId = aid
                                         vm.activeTab = AppTab.VAULT
                                     },
@@ -242,6 +253,7 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                 AppTab.TOOLS -> ToolsAndSettingsScreen(
                                     vm = vm,
                                     onOpenAccountDetail = { aid ->
+                                        detailOriginTab = AppTab.TOOLS
                                         pendingDetailAccountId = aid
                                         vm.activeTab = AppTab.VAULT
                                     },

@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CheckCircle
@@ -150,12 +151,13 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun VaultScreen(
+    fun VaultScreen(
     vm: PwGraphViewModel,
     initialDetailAccountId: Long? = null,
     onConsumeInitialAccount: () -> Unit = {},
     initialEditAccountId: Long? = null,
     onConsumeInitialEditAccount: () -> Unit = {},
+    onBackToOrigin: (() -> Unit)? = null,
 ) {
     val snap = vm.snapshot ?: return
     val haptic = LocalHapticFeedback.current
@@ -585,6 +587,12 @@ fun VaultScreen(
             onDelete = {
                 detailAccountId = null
                 vm.deleteAccount(curDetailAcc.id)
+            },
+            onBackToOrigin = onBackToOrigin?.let { back ->
+                {
+                    detailAccountId = null
+                    back()
+                }
             },
         )
     }
@@ -1160,6 +1168,7 @@ private fun AccountDetailBottomSheet(
     onLocateInGraph: () -> Unit,
     onOpenOtherAccount: (Long) -> Unit,
     onDelete: () -> Unit,
+    onBackToOrigin: (() -> Unit)? = null,
 ) {
     var detail by remember(account.id) { mutableStateOf<AccountFullDetail?>(null) }
     var showPassword by remember(account.id) { mutableStateOf(false) }
@@ -1214,6 +1223,13 @@ private fun AccountDetailBottomSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (onBackToOrigin != null) {
+                TextButton(onClick = onBackToOrigin, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                    Icon(Icons.Default.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("返回上一页")
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier

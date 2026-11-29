@@ -29,6 +29,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -52,6 +55,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -118,6 +122,7 @@ fun GraphScreen(
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var sheetNode by remember { mutableStateOf<GraphNode?>(null) }
+    var showFilterSheet by remember { mutableStateOf(false) }
 
     fun fitToVisible() {
         val visibleNodes = if (focusSubgraphIds != null) {
@@ -172,54 +177,46 @@ fun GraphScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部控制栏：1跳/2跳、图层筛选、隐私小眼睛
-        Column(
+        // 顶部单行：筛选 / 跳数 / 重置视角 / 隐私（给画布让出高度）
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = vm.graphHops == 1,
-                    onClick = { vm.graphHops = 1 },
-                    label = { Text("1 跳直连") },
-                )
-                FilterChip(
-                    selected = vm.graphHops == 2,
-                    onClick = { vm.graphHops = 2 },
-                    label = { Text("2 跳网络") },
-                )
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = { fitToVisible() }) {
-                    Icon(Icons.Default.CenterFocusStrong, contentDescription = "居中适配画布")
-                }
-                IconButton(onClick = { vm.togglePrivacyMask() }) {
-                    Icon(
-                        if (vm.privacyMask) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                        contentDescription = "隐私小眼睛",
+            IconButton(onClick = { showFilterSheet = true }) {
+                Icon(Icons.Default.FilterList, contentDescription = "筛选图层")
+            }
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { vm.graphHops = if (vm.graphHops == 1) 2 else 1 },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (vm.graphHops == 1) "1 跳" else "2 跳",
+                        style = MaterialTheme.typography.labelMedium,
                     )
                 }
             }
-
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(GraphFilter.entries) { gf ->
-                    val isWarn = gf == GraphFilter.REUSE
-                    FilterChip(
-                        selected = vm.graphFilter == gf,
-                        onClick = { vm.graphFilter = gf },
-                        label = { Text(gf.label) },
-                        colors = if (isWarn) {
-                            FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
-                                selectedLabelColor = MaterialTheme.colorScheme.error,
-                            )
-                        } else {
-                            FilterChipDefaults.filterChipColors()
-                        },
-                    )
-                }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = { fitToVisible() }) {
+                Icon(Icons.Default.CenterFocusStrong, contentDescription = "居中适配画布")
+            }
+            IconButton(onClick = { vm.togglePrivacyMask() }) {
+                Icon(
+                    if (vm.privacyMask) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    contentDescription = "隐私小眼睛",
+                )
             }
         }
 
@@ -320,6 +317,7 @@ fun GraphScreen(
                     val edgeDimColor = if (isDark) Color(0xFF1E2636) else Color(0xFFEAECEF)
                     val reuseEdgeColor = Color(0xFFDC2626)
                     val dashEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
+                    val scrimColor = if (isDark) Color(0xCC0B101A) else Color(0xCCFFFFFF)
 
                     // 1. 绘制连线
                     for (edge in graphModel.edges) {
@@ -407,22 +405,74 @@ fun GraphScreen(
                             )
                         }
 
-                        // 小屏只画平台名一行：副标题（账号/号码）会密密麻麻占满画面，
-                        // 需要看具体信息时点节点看详情即可。
-                        if (zoomScale >= 0.48f) {
-                            labelPaint.alpha = (alpha * 255).toInt()
-                            val yText = sc.y + r + 26f
+                    }
+
+                    // 高亮时压暗底图并把文字单独一层：非关联节点不画字，避免满屏文字糊在一起
+                    if (highlightSet != null) {
+                        drawRect(color = scrimColor)
+                    }
+                    for (node in graphModel.nodes) {
+                        if (focusSubgraphIds != null && node.id !in focusSubgraphIds) continue
+                        if (highlightSet != null && node.id !in highlightSet) continue
+                        if (zoomScale < 0.48f) continue
+                        val pt = positions[node.id] ?: continue
+                        val sc = center + Offset(pt.x, pt.y) * zoomScale + panOffset
+                        val r = node.radius * zoomScale.coerceIn(0.65f, 1.45f)
+                        val yText = sc.y + r + 26f
+                        labelPaint.alpha = 255
+                        drawContext.canvas.nativeCanvas.drawText(
+                            if (node.title.length > 8) node.title.take(8) + "…" else node.title,
+                            sc.x,
+                            yText,
+                            labelPaint,
+                        )
+                        // 放大到一定程度才补第二行（账号 / 号码），小屏默认不堆字
+                        if (zoomScale >= 1.6f && node.subtitle.isNotBlank()) {
+                            subLabelPaint.alpha = 255
                             drawContext.canvas.nativeCanvas.drawText(
-                                if (node.title.length > 8) node.title.take(8) + "…" else node.title,
+                                if (node.subtitle.length > 14) node.subtitle.take(14) + "…" else node.subtitle,
                                 sc.x,
-                                yText,
-                                labelPaint,
+                                yText + 30f,
+                                subLabelPaint,
                             )
                         }
                     }
                 }
             }
 
+        }
+    }
+
+    // 图层筛选：从顶部单行点开，不再常驻一排芯片
+    if (showFilterSheet) {
+        ModalBottomSheet(onDismissRequest = { showFilterSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("显示哪些节点", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                GraphFilter.entries.forEach { gf ->
+                    val selected = vm.graphFilter == gf
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable {
+                                vm.graphFilter = gf
+                                showFilterSheet = false
+                            }
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(gf.label, modifier = Modifier.weight(1f))
+                        if (selected) Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
         }
     }
 
