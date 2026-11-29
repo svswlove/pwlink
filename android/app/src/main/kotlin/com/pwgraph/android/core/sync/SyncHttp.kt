@@ -88,7 +88,10 @@ class SyncHttp(
             val msg = obj?.get("message")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
             (code ?: "http_$status") to (msg ?: "")
         } catch (_: Exception) {
-            "http_$status" to ""
+            // 非 JSON 的错误体（例如并发保护直接回的 “server busy”）也要带出原文，
+            // 否则真机/CI 上只能看到一句空的异常
+            val raw = data.toString(Charsets.UTF_8).trim().take(120)
+            "http_$status" to raw
         }
     }
 }

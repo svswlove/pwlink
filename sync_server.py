@@ -51,6 +51,9 @@ DEFAULT_IDLE = 300.0
 # 单条连接的空闲读超时：单会话设计下，一条挂着不动的 keep-alive 会永久占住唯一会话位，
 # 后面对端只能收到 409 busy。测试会把这个值调小来验证回收。
 SOCKET_IDLE_TIMEOUT = 60.0
+# 会话位的等待宽限：对端一请求一连接时，上一条连接的收尾可能晚几毫秒，
+# 硬等 0 会误判成并发连接（真机/CI 上表现为偶发 409 busy）。
+SESSION_ACQUIRE_GRACE = 2.0
 _TLS_HANDSHAKE_TIMEOUT = 15.0
 
 # 固定高位端口：端口一变，手机的 adb reverse 映射与旧地址全部作废。
@@ -190,7 +193,7 @@ class _SyncHTTPServer(ThreadingHTTPServer):
         return tls_sock, addr
 
     def process_request(self, request, client_address):
-        if not self.sync_app.begin_session():
+        if not self.sync_app.begin_session(wait_seconds=SESSION_ACQUIRE_GRACE):
             try:
                 request.sendall(b"HTTP/1.1 409 Conflict\r\nContent-Length: 11\r\n"
                                 b"Connection: close\r\n\r\nserver busy")
@@ -582,7 +585,15 @@ class SyncServer:
     def _new_pair_token() -> str:
         return secrets.token_urlsafe(24)
 
-    def begin_session(self) -> bool:
+    def begin_session(self, wait_seconds: float = 0.0) -> bool:
+        """占住唯一会话位。
+
+        wait_seconds > 0 时允许短暂等待：对端「一请求一连接」时，上一条连接的收尾
+        可能比下一条连接的握手晚几毫秒，硬等 0 会把它误判成并发连接（真机上表现为
+        偶发「服务器忙」）。真并发仍会在等待窗口过后被 409 拒掉。
+        """
+        if wait_seconds > 0:
+            return self._gate.acquire(timeout=wait_seconds)
         return self._gate.acquire(blocking=False)
 
     def end_session(self):
