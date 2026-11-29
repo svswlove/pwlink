@@ -5,6 +5,7 @@
 
 package com.pwgraph.android.ui.vault
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -103,6 +105,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -110,11 +114,13 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.pwgraph.android.core.crypto.PasswordTools
@@ -169,6 +175,19 @@ fun VaultScreen(
     var deletingCatTarget by remember { mutableStateOf<String?>(null) }
     var showBatchMoveSheet by remember { mutableStateOf(false) }
     var searchExpanded by remember { mutableStateOf(false) }
+    val searchFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    BackHandler(enabled = searchExpanded) {
+        vm.searchQuery = ""
+        searchExpanded = false
+    }
+    LaunchedEffect(searchExpanded) {
+        if (searchExpanded) {
+            delay(120)
+            searchFocus.requestFocus()
+            keyboard?.show()
+        }
+    }
 
     LaunchedEffect(initialDetailAccountId) {
         if (initialDetailAccountId != null) {
@@ -302,7 +321,7 @@ fun VaultScreen(
                             leadingIcon = { Icon(Icons.Default.Search, null, Modifier.size(18.dp)) },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f).height(48.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).focusRequester(searchFocus),
                         )
                         IconButton(onClick = {
                             vm.searchQuery = ""
@@ -345,13 +364,19 @@ fun VaultScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(Icons.Default.Menu, contentDescription = "打开分组抽屉", modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "$curLabel ($curCount)",
+                                text = curLabel,
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "($curCount)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
@@ -362,24 +387,36 @@ fun VaultScreen(
                             tint = if (vm.onlyPinnedFilter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    // 排序：两态胶囊（按平台 / 按更新时间）
+                    // 排序：单胶囊双向切换（点一下切到另一种），省下横向空间给分组名
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                vm.vaultSortMode = if (vm.vaultSortMode == VaultSortMode.PLATFORM) {
+                                    VaultSortMode.UPDATED
+                                } else {
+                                    VaultSortMode.PLATFORM
+                                }
+                            },
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            SortHalf("平台", selected = vm.vaultSortMode == VaultSortMode.PLATFORM) {
-                                vm.vaultSortMode = VaultSortMode.PLATFORM
-                            }
-                            SortHalf("时间", selected = vm.vaultSortMode != VaultSortMode.PLATFORM) {
-                                vm.vaultSortMode = VaultSortMode.UPDATED
-                            }
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Default.Sort, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (vm.vaultSortMode == VaultSortMode.PLATFORM) "平台" else "时间",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
                     }
                     // 隐私：短按切换遮罩，长按进自定义遮蔽字段
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .background(if (vm.privacyMask) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
                             .combinedClickable(
@@ -794,23 +831,6 @@ private fun VaultCategoryDrawer(
             accent = null,
             leadingIcon = { Icon(Icons.Default.Folder, null, Modifier.size(18.dp)) },
             onClick = onManageCategories,
-        )
-    }
-}
-
-@Composable
-private fun SortHalf(label: String, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-            .clickable { onClick() }
-            .padding(horizontal = 9.dp, vertical = 7.dp),
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
@@ -1785,6 +1805,8 @@ private fun CategoryManagerBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 620.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1804,6 +1826,7 @@ private fun CategoryManagerBottomSheet(
                     shadowElevation = if (dragging) 8.dp else 0.dp,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .zIndex(if (dragging) 1f else 0f)
                         .graphicsLayer { translationY = if (dragging) dragOffset else 0f },
                 ) {
                     Row(
