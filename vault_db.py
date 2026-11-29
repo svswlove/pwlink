@@ -219,7 +219,110 @@ class VaultRepository:
         con.execute("PRAGMA secure_delete=ON")
 
     @staticmethod
-    def _ensure_schema(con: sqlite3.Connection):
+    def _new_uid() -> str:
+        """跨端稳定标识：16 位十六进制随机串，与本地自增 id 无关。"""
+        return secrets.token_hex(8)
+
+    # 跨端外键：(子表, 子表列, 父表, 子表里指向父表自增 id 的列)
+    # 自增 id 各端自增、含义不同，所以跨端一律只认父表的 uid。
+    _SYNC_FK = (
+        ("links", "account_uid", "accounts", "account_id"),
+        ("links", "identity_uid", "identities", "identity_id"),
+        ("password_history", "account_uid", "accounts", "account_id"),
+    )
+
+    @classmethod
+    def _ensure_sync_identity(cls, con: sqlite3.Connection) -> bool:
+        """补齐跨端同步需要的稳定标识：业务表 uid / device_id、外键 uuid、库级 vault_id。
+
+        设计取舍：
+        - uid 用 SQL 的 hex(randomblob(8)) 逐行生成，不走 Python 循环——几千行也只是一条 UPDATE，
+          同一事务内原子完成；碰撞概率 2^-64，另有唯一索引兜底。
+        - 只补不改：已有 uid 一律保留。迁移与重跑都幂等，返回 False 表示这次零写入。
+        - 挂在写盘前（_ensure_schema 与 _flush_locked）而不是逐个改 INSERT：commit_pending、
+          import_json、安卓端写入的记录都能被兜住，不会漏某条路径。
+        - 外键列（links.account_uid 等）在每次写盘前按父表 uid 回填，父行已不存在时保持 NULL
+          且不重复重试，避免悬空引用被反复「修补」。
+        - digest 不含 uid（见 _summarize_con）：不能让「补 uid」把两端判成 diverged。
+          uid 的对齐留给合并引擎按业务键处理。
+        """
+        changed = False
+        for table in ("accounts", "identities", "links", "categories"):
+            cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+            if "uid" not in cols:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN uid TEXT")
+                changed = True
+            if "device_id" not in cols:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN device_id TEXT")
+                changed = True
+            if table == "links" and "updated_at" not in cols:
+                con.execute("ALTER TABLE links ADD COLUMN updated_at TEXT")
+                changed = True
+
+        # 密码历史条目也要跨端去重（按 账号 uid + 明文值），所以自成一类实体
+        ph_cols = {r[1] for r in con.execute("PRAGMA table_info(password_history)")}
+        if "uid" not in ph_cols:
+            con.execute("ALTER TABLE password_history ADD COLUMN uid TEXT")
+            changed = True
+        if "account_uid" not in ph_cols:
+            con.execute("ALTER TABLE password_history ADD COLUMN account_uid TEXT")
+            changed = True
+
+        link_cols = {r[1] for r in con.execute("PRAGMA table_info(links)")}
+        for col in ("account_uid", "identity_uid"):
+            if col not in link_cols:
+                con.execute(f"ALTER TABLE links ADD COLUMN {col} TEXT")
+                changed = True
+
+        for table in ("accounts", "identities", "links", "categories", "password_history"):
+            cur = con.execute(
+                f"UPDATE {table} SET uid = lower(hex(randomblob(8))) WHERE uid IS NULL OR uid = ''"
+            )
+            if cur.rowcount:
+                changed = True
+            try:
+                con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
+            except sqlite3.IntegrityError:
+                # 理论上不会发生；真撞了就把重复项重发一遍，保证迁移能继续而不是卡死
+                con.execute(
+                    f"UPDATE {table} SET uid = lower(hex(randomblob(8))) WHERE rowid IN ("
+                    f"SELECT rowid FROM {table} GROUP BY uid HAVING COUNT(*) > 1)"
+                )
+                con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
+                changed = True
+
+        for child, col, parent, fk in cls._SYNC_FK:
+            cur = con.execute(
+                f"UPDATE {child} SET {col} = (SELECT uid FROM {parent} WHERE {parent}.id = {child}.{fk}) "
+                f"WHERE ({col} IS NULL OR {col} = '') "
+                f"AND EXISTS (SELECT 1 FROM {parent} WHERE {parent}.id = {child}.{fk})"
+            )
+            if cur.rowcount:
+                changed = True
+
+        for key in ("device_id", "vault_id"):
+            row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            if not row or not (row[0] or "").strip():
+                con.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                    (key, cls._new_uid()),
+                )
+                changed = True
+
+        # device_id 记「本库最后一次落盘由哪台设备写」，同样只补不改；NULL 表示来源未知
+        device_row = con.execute("SELECT value FROM meta WHERE key='device_id'").fetchone()
+        device_id = (device_row[0] or "").strip() if device_row else ""
+        for table in ("accounts", "identities", "links", "categories"):
+            cur = con.execute(
+                f"UPDATE {table} SET device_id = ? WHERE device_id IS NULL OR device_id = ''",
+                (device_id,),
+            )
+            if cur.rowcount:
+                changed = True
+        return changed
+
+    @staticmethod
+    def _ensure_schema(con: sqlite3.Connection) -> bool:
         con.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -283,6 +386,8 @@ class VaultRepository:
             if col not in id_cols:
                 con.execute(f"ALTER TABLE identities ADD COLUMN {col} {col_def}")
 
+        return VaultRepository._ensure_sync_identity(con)
+
     @staticmethod
     def _serialize_mem_con(mem_con: sqlite3.Connection) -> bytes:
         raw = mem_con.serialize()
@@ -341,6 +446,8 @@ class VaultRepository:
     def _flush_locked(self):
         if self._mem_con is None or self._key is None:
             return
+        # 写盘前兜底补齐跨端标识：任何插入路径（含导入、安卓写入）都不会落出无 uid 的记录
+        self._ensure_sync_identity(self._mem_con)
         self._mem_con.execute("DELETE FROM meta WHERE key IN ('hint', 'hint_positions')")
         self._mem_con.commit()
         header_meta = self._extract_header_meta(self._mem_con)
@@ -393,7 +500,7 @@ class VaultRepository:
                 try:
                     mem_con.deserialize(sqlite_bytes)
                     self._configure_mem_con(mem_con)
-                    self._ensure_schema(mem_con)
+                    schema_changed = self._ensure_schema(mem_con)
                     public_header = self._mount_pwv1_con(mem_con, header_meta)
                 except Exception:
                     mem_con.close()
@@ -401,7 +508,7 @@ class VaultRepository:
                 self._key = key
                 self._mem_con = mem_con
                 self._header_meta = public_header
-                if needs_header_scrub:
+                if needs_header_scrub or schema_changed:
                     self._flush_locked()
                 return False
 
@@ -897,9 +1004,9 @@ class VaultRepository:
             try:
                 mem_con.deserialize(sqlite_bytes)
                 self._configure_mem_con(mem_con)
-                self._ensure_schema(mem_con)
+                schema_changed = self._ensure_schema(mem_con)
                 public_header = self._mount_pwv1_con(mem_con, header_meta)
-                if needs_header_scrub:
+                if needs_header_scrub or schema_changed:
                     mem_con.execute("DELETE FROM meta WHERE key IN ('hint', 'hint_positions')")
                     mem_con.commit()
                     blob = self._build_pwv1_bytes(self._extract_header_meta(mem_con), self._serialize_mem_con(mem_con), key)
