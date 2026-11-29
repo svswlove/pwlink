@@ -75,9 +75,11 @@ import androidx.compose.ui.unit.dp
 import com.pwgraph.android.core.model.IdentityDraft
 import com.pwgraph.android.core.model.IdentityItem
 import com.pwgraph.android.core.storage.VaultRepository
+import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.IdentityFilterMode
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.theme.MaskedSensitiveText
+import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -92,6 +94,8 @@ fun IdentitiesScreen(
     var longPressedIdentity by remember { mutableStateOf<IdentityItem?>(null) }
     var editingIdentity by remember { mutableStateOf<IdentityItem?>(null) }
     var showEditor by remember { mutableStateOf(false) }
+    // 身份页内直接弹账号详情，不跳回首页
+    var detailAccountId by remember { mutableStateOf<Long?>(null) }
 
     val linksByIdent = remember(snap.links) {
         snap.links.groupBy { it.identityId }.mapValues { (_, list) -> list.map { it.accountId }.toSet() }
@@ -323,7 +327,7 @@ fun IdentitiesScreen(
                             .fillMaxWidth()
                             .clickable {
                                 selectedIdentity = null
-                                onOpenAccountDetail(hostAcc.id)
+                                detailAccountId = hostAcc.id
                             },
                     ) {
                         Text(
@@ -352,7 +356,7 @@ fun IdentitiesScreen(
                                 .fillMaxWidth()
                                 .clickable {
                                     selectedIdentity = null
-                                    onOpenAccountDetail(acc.id)
+                                    detailAccountId = acc.id
                                 },
                         ) {
                             Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -427,6 +431,31 @@ fun IdentitiesScreen(
             onSave = { draft ->
                 showEditor = false
                 vm.saveIdentity(draft)
+            },
+        )
+    }
+
+    // 身份页内的账号详情弹窗（不切 Tab，关掉回到身份页）
+    val detailAcc = detailAccountId?.let { id -> snap.accounts.find { it.id == id } }
+    if (detailAcc != null) {
+        AccountDetailBottomSheet(
+            account = detailAcc,
+            snap = snap,
+            vm = vm,
+            onDismiss = { detailAccountId = null },
+            onEdit = {
+                detailAccountId = null
+                onOpenAccountDetail(detailAcc.id)
+            },
+            onLocateInGraph = {
+                vm.graphSelectedNodeId = "a${detailAcc.id}"
+                vm.activeTab = AppTab.GRAPH
+                detailAccountId = null
+            },
+            onOpenOtherAccount = { target -> detailAccountId = target },
+            onDelete = {
+                detailAccountId = null
+                vm.deleteAccount(detailAcc.id)
             },
         )
     }

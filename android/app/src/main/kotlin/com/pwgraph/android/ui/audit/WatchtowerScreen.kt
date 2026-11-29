@@ -37,7 +37,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +51,7 @@ import com.pwgraph.android.core.graph.GraphFilter
 import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.PwGraphViewModel
+import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
 
 @Composable
 fun WatchtowerScreen(
@@ -56,6 +60,7 @@ fun WatchtowerScreen(
     onOpenAccountDetail: (Long) -> Unit,
 ) {
     val snap = vm.snapshot ?: return
+    var detailAccountId by remember { mutableStateOf<Long?>(null) }
     val audit = snap.audit
     val summary = audit.summary
     val accMap = remember(snap.accounts) { snap.accounts.associateBy { it.id } }
@@ -230,7 +235,7 @@ fun WatchtowerScreen(
                 emptyTip = "没有依赖他人手机或邮箱的账号",
                 accounts = otherIdentityAccs,
                 badgeProvider = { "核查归属" },
-                onAccountClick = onOpenAccountDetail,
+                onAccountClick = { aid -> detailAccountId = aid },
             )
         }
 
@@ -252,6 +257,31 @@ fun WatchtowerScreen(
                 }
             }
         }
+    }
+
+    // 安全体检页内的账号详情弹窗（不跳首页）
+    val detailAcc = detailAccountId?.let { id -> snap.accounts.find { it.id == id } }
+    if (detailAcc != null) {
+        AccountDetailBottomSheet(
+            account = detailAcc,
+            snap = snap,
+            vm = vm,
+            onDismiss = { detailAccountId = null },
+            onEdit = {
+                detailAccountId = null
+                onOpenAccountDetail(detailAcc.id)
+            },
+            onLocateInGraph = {
+                vm.graphSelectedNodeId = "a${detailAcc.id}"
+                vm.activeTab = AppTab.GRAPH
+                detailAccountId = null
+            },
+            onOpenOtherAccount = { target -> detailAccountId = target },
+            onDelete = {
+                detailAccountId = null
+                vm.deleteAccount(detailAcc.id)
+            },
+        )
     }
 }
 

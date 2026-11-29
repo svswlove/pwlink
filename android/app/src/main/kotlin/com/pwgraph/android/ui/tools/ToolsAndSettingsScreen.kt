@@ -90,8 +90,10 @@ import com.pwgraph.android.core.model.AccountDraft
 import com.pwgraph.android.core.model.SyncRelation
 import com.pwgraph.android.platform.QrCodeScanner
 import com.pwgraph.android.platform.SyncConflictException
+import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.theme.ColoredPasswordText
+import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.util.concurrent.Executors
@@ -103,6 +105,8 @@ fun ToolsAndSettingsScreen(
 ) {
     var subTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("2FA 验证器", "密码生成", "同步与备份", "安全设置")
+    // 工具页内直接弹账号详情，不跳首页
+    var detailAccountId by remember { mutableStateOf<Long?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = subTab) {
@@ -118,11 +122,36 @@ fun ToolsAndSettingsScreen(
             }
         }
         when (subTab) {
-            0 -> TotpVerifierTab(vm, onOpenAccountDetail)
+            0 -> TotpVerifierTab(vm, { aid -> detailAccountId = aid })
             1 -> PasswordGeneratorTab(vm)
             2 -> SyncAndBackupTab(vm)
             else -> SecuritySettingsTab(vm)
         }
+    }
+
+    val snap = vm.snapshot
+    val detailAcc = detailAccountId?.let { id -> snap?.accounts?.find { it.id == id } }
+    if (detailAcc != null && snap != null) {
+        AccountDetailBottomSheet(
+            account = detailAcc,
+            snap = snap,
+            vm = vm,
+            onDismiss = { detailAccountId = null },
+            onEdit = {
+                detailAccountId = null
+                onOpenAccountDetail(detailAcc.id)
+            },
+            onLocateInGraph = {
+                vm.graphSelectedNodeId = "a${detailAcc.id}"
+                vm.activeTab = AppTab.GRAPH
+                detailAccountId = null
+            },
+            onOpenOtherAccount = { target -> detailAccountId = target },
+            onDelete = {
+                detailAccountId = null
+                vm.deleteAccount(detailAcc.id)
+            },
+        )
     }
 }
 
