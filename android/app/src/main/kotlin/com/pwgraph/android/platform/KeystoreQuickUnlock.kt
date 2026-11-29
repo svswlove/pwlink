@@ -32,6 +32,9 @@ private data class QuickUnlockRecord(
     val pinOuterCipherB64: String? = null,
     val pinOuterIvB64: String? = null,
     val pinSaltB64: String? = null,
+    /** 首次绑定的时间与最近一次用主密码验证的时间（毫秒）。 */
+    val enrolledAt: Long = 0L,
+    val lastVerifiedAt: Long = 0L,
 )
 
 @Serializable
@@ -43,6 +46,8 @@ data class QuickUnlockCapabilities(
     val biometricHardwareAvailable: Boolean,
     val biometricEnrolledForVault: Boolean,
     val pinEnrolledForVault: Boolean,
+    /** 超过 7 天没用主密码验过：快捷解锁一律让位，必须手输一次主密码。 */
+    val biometricNeedsReverify: Boolean = false,
 )
 
 class KeystoreQuickUnlock(private val context: Context) {
@@ -54,6 +59,8 @@ class KeystoreQuickUnlock(private val context: Context) {
         private const val BIO_ALIAS_PREFIX = "pwgraph_bio_"
         private const val PIN_ALIAS_PREFIX = "pwgraph_pin_"
         private const val PIN_SCRYPT_N = 16384
+        /** 连续 7 天没有用主密码验证过，就强制回退手输一次。 */
+        private const val MAX_VERIFY_AGE_MS = 7L * 24 * 60 * 60 * 1000
     }
 
     fun vaultFingerprint(salt: String, check: String): String {
@@ -70,10 +77,14 @@ class KeystoreQuickUnlock(private val context: Context) {
             hasKeystoreKey(BIO_ALIAS_PREFIX + vaultFp)
         val pinReady = !rec?.pinOuterCipherB64.isNullOrEmpty() && !rec?.pinOuterIvB64.isNullOrEmpty() &&
             !rec?.pinSaltB64.isNullOrEmpty() && hasKeystoreKey(PIN_ALIAS_PREFIX + vaultFp)
+        val lastVerified = rec?.lastVerifiedAt ?: 0L
+        val stale = lastVerified <= 0L ||
+            (System.currentTimeMillis() - lastVerified) > MAX_VERIFY_AGE_MS
         return QuickUnlockCapabilities(
             biometricHardwareAvailable = hwOk,
-            biometricEnrolledForVault = bioReady,
-            pinEnrolledForVault = pinReady,
+            biometricEnrolledForVault = bioReady && !stale,
+            pinEnrolledForVault = pinReady && !stale,
+            biometricNeedsReverify = (bioReady || pinReady) && stale,
         )
     }
 
@@ -104,10 +115,13 @@ class KeystoreQuickUnlock(private val context: Context) {
                             val enc = authedCipher.doFinal(masterKey)
                             val ivB64 = Base64.getEncoder().encodeToString(authedCipher.iv)
                             val ctB64 = Base64.getEncoder().encodeToString(enc)
+                            val now = System.currentTimeMillis()
                             updateRecord(vaultFp) { cur ->
                                 (cur ?: QuickUnlockRecord(vaultFp)).copy(
                                     bioCipherB64 = ctB64,
                                     bioIvB64 = ivB64,
+                                    enrolledAt = if ((cur?.enrolledAt ?: 0L) > 0L) cur!!.enrolledAt else now,
+                                    lastVerifiedAt = now,
                                 )
                             }
                             onResult(Result.success(Unit))
@@ -193,6 +207,18 @@ class KeystoreQuickUnlock(private val context: Context) {
             prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
         } catch (e: Exception) {
             onResult(Result.failure(e))
+        }
+    }
+
+    /** 成功用主密码（或 PIN）验证一次：刷新计时，7 天规则从这一刻重新起算。 */
+    fun markVerified(vaultFp: String) {
+        if (vaultFp.isEmpty()) return
+        val now = System.currentTimeMillis()
+        updateRecord(vaultFp) { cur ->
+            (cur ?: QuickUnlockRecord(vaultFp)).copy(
+                enrolledAt = if ((cur?.enrolledAt ?: 0L) > 0L) cur!!.enrolledAt else now,
+                lastVerifiedAt = now,
+            )
         }
     }
 

@@ -1,4 +1,4 @@
-// 职责：实现移动端门禁与初始化页面，支持生物识别/手机独立 PIN 快捷解锁、完整主密码与 2~8 组助记词输入、导入已有加密库、.key 救援解锁与重设、以及免解锁内存速记。
+// 职责：实现移动端门禁与初始化页面，支持生物识别/手机独立 PIN 快捷解锁、完整主密码与 2~8 组助记词输入、导入已有加密库（冷备导入）、以及免解锁内存速记。
 // 设计初心：既让首次导入同步库的跨端用户一键导入并绑定手机指纹/PIN，又保留桌面端完整助记词与救援密钥能力。
 // 数据源与口径：门禁状态与操作路由通过 PwGraphViewModel 驱动，速记条目仅暂存内存队列。
 // 上下游调用关系：在未解锁态由 PwGraphApp 渲染；解锁成功后切换到主工作区。
@@ -79,20 +79,8 @@ fun GateScreen(vm: PwGraphViewModel) {
     val caps = vm.quickCaps
 
     var showQuickAddDialog by remember { mutableStateOf(false) }
-    var showKeyfileResetDialog by remember { mutableStateOf(false) }
-    var pendingResetKfUri by remember { mutableStateOf<Uri?>(null) }
-
     val importDbLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.importDbFileFromGate(uri)
-    }
-    val unlockKeyfileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.unlockWithKeyfileUri(uri)
-    }
-    val resetKeyfileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            pendingResetKfUri = uri
-            showKeyfileResetDialog = true
-        }
+        if (uri != null) vm.importColdBackup(uri)
     }
 
     Column(
@@ -197,14 +185,6 @@ fun GateScreen(vm: PwGraphViewModel) {
                 onBiometric = {
                     if (activity != null) vm.unlockWithBiometric(activity)
                 },
-                onUnlockKeyfile = {
-                    vm.suppressShieldForPicker()
-                    unlockKeyfileLauncher.launch(arrayOf("*/*"))
-                },
-                onResetByKeyfile = {
-                    vm.suppressShieldForPicker()
-                    resetKeyfileLauncher.launch(arrayOf("*/*"))
-                },
                 onSwitchVaultFile = {
                     vm.suppressShieldForPicker()
                     importDbLauncher.launch(arrayOf("*/*"))
@@ -233,20 +213,6 @@ fun GateScreen(vm: PwGraphViewModel) {
         )
     }
 
-    if (showKeyfileResetDialog && pendingResetKfUri != null) {
-        KeyfileResetDialog(
-            onDismiss = {
-                showKeyfileResetDialog = false
-                pendingResetKfUri = null
-            },
-            onConfirm = { newMaster, newPin ->
-                val uri = pendingResetKfUri!!
-                showKeyfileResetDialog = false
-                pendingResetKfUri = null
-                vm.resetMasterByKeyfileUri(uri, newMaster, newPin)
-            },
-        )
-    }
 }
 
 @Composable
@@ -435,8 +401,6 @@ private fun InitVaultCard(
 private fun UnlockVaultCard(
     vm: PwGraphViewModel,
     onBiometric: () -> Unit,
-    onUnlockKeyfile: () -> Unit,
-    onResetByKeyfile: () -> Unit,
     onSwitchVaultFile: () -> Unit,
     onQuickAdd: () -> Unit,
 ) {
@@ -569,18 +533,8 @@ private fun UnlockVaultCard(
                 }
             }
 
-            // 安卓端刻意不提供 .key 救援/重设：密钥与库放在同一台手机里没有第二因素意义，
-            // 救援统一走电脑端（桌面版仍保留完整 .key 能力）。
-            if (false) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(onClick = onUnlockKeyfile, modifier = Modifier.weight(1f)) {
-                        Text(".key 救援解锁")
-                    }
-                    OutlinedButton(onClick = onResetByKeyfile, modifier = Modifier.weight(1f)) {
-                        Text(".key 重设主密码")
-                    }
-                }
-            }
+            // 手机端不提供 .key 救援/重设：密钥与库放在同一台手机里没有第二因素意义，
+            // 救援统一走电脑端（桌面版保留完整 .key 能力）。
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 FilledTonalButton(onClick = onQuickAdd, modifier = Modifier.weight(1f)) {
@@ -641,70 +595,6 @@ private fun QuickAddPendingDialog(
                 enabled = platform.trim().isNotEmpty(),
             ) {
                 Text("暂存")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
-}
-
-@Composable
-private fun KeyfileResetDialog(
-    onDismiss: () -> Unit,
-    onConfirm: (String, String) -> Unit,
-) {
-    var newMaster by remember { mutableStateOf("") }
-    var confirmMaster by remember { mutableStateOf("") }
-    var newPin by remember { mutableStateOf("") }
-    var err by remember { mutableStateOf<String?>(null) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("使用 .key 密钥重设主密码") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("验证救援密钥后将原子重加密全库。", style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(
-                    newMaster,
-                    { newMaster = it },
-                    label = { Text("新主密码（≥8 位）") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                )
-                OutlinedTextField(
-                    confirmMaster,
-                    { confirmMaster = it },
-                    label = { Text("核对新主密码") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                )
-                OutlinedTextField(
-                    newPin,
-                    { newPin = it },
-                    label = { Text("新手机快捷 PIN（可选，≥4 位）") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    visualTransformation = PasswordVisualTransformation(),
-                )
-                if (!err.isNullOrEmpty()) {
-                    Text(err!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        },
-        confirmButton = {
-            Button(onClick = {
-                if (newMaster.trim().length < 8) {
-                    err = "新主密码至少 8 位"
-                } else if (newMaster.trim() != confirmMaster.trim()) {
-                    err = "两次输入的新主密码不一致"
-                } else if (newPin.trim().isNotEmpty() && newPin.trim().length < 4) {
-                    err = "手机 PIN 至少 4 位"
-                } else {
-                    onConfirm(newMaster.trim(), newPin.trim())
-                }
-            }) {
-                Text("执行重加密")
             }
         },
         dismissButton = {

@@ -1,6 +1,6 @@
-// 职责：实现「工具与设置」综合工作台，包含离线 2FA 验证器（我的 2FA 一屏倒计时 + 免入库临时验码与相机/相册扫码）、高强度密码生成器、SAF 物理离线跨端同步与滚动快照回滚、Android Keystore 生物识别/PIN 绑定、防截屏开关及加密导入导出。
+// 职责：实现「工具与设置」综合工作台，包含离线 2FA 验证器（我的 2FA 一屏倒计时 + 免入库临时验码与相机/相册扫码）、高强度密码生成器、局域网同步入口与冷备导出导入、Android Keystore 生物识别/PIN 绑定、防截屏开关。
 // 设计初心：把手机高频工具与跨端同步护栏统一放在指尖可达处，确保同步前必做新鲜度校验与冲突保护。
-// 数据源与口径：2FA 与密码生成调用本地 TotpEngine / PasswordTools；同步调用 SafSyncManager；高危操作强制二次验密。
+// 数据源与口径：2FA 与密码生成调用本地 TotpEngine / PasswordTools；同步状态来自 PwGraphViewModel.lanSync；冷备读写走 ColdBackupStore。
 // 上下游调用关系：作为主 Tab TOOLS 在 PwGraphApp 中展示。
 
 package com.pwgraph.android.ui.tools
@@ -62,6 +62,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -87,9 +88,7 @@ import androidx.fragment.app.FragmentActivity
 import com.pwgraph.android.core.crypto.PasswordTools
 import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.model.AccountDraft
-import com.pwgraph.android.core.model.SyncRelation
 import com.pwgraph.android.platform.QrCodeScanner
-import com.pwgraph.android.platform.SyncConflictException
 import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.theme.ColoredPasswordText
@@ -105,7 +104,7 @@ fun ToolsAndSettingsScreen(
     onOpenAccountDetail: (Long) -> Unit,
 ) {
     var subTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("2FA 验证器", "密码生成", "同步与备份", "安全设置")
+    val tabs = listOf("2FA 验证器", "密码生成", "同步与冷备", "安全设置")
     // 工具页内直接弹账号详情，不跳首页
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
     var editingAcc by remember { mutableStateOf<com.pwgraph.android.core.model.AccountSummary?>(null) }
@@ -543,110 +542,72 @@ private fun PasswordGeneratorTab(vm: PwGraphViewModel) {
 
 @Composable
 private fun SyncAndBackupTab(vm: PwGraphViewModel) {
-    val st = vm.syncStatus
-    var conflictDialog by remember { mutableStateOf<SyncConflictException?>(null) }
-    var conflictMode by remember { mutableStateOf("") } // "push" | "pull"
-    var cloudPwDialog by remember { mutableStateOf(false) }
-    var cloudPwInput by remember { mutableStateOf("") }
-    var pendingPlainJson by remember { mutableStateOf<String?>(null) }
+    var confirmImport by remember { mutableStateOf(false) }
+    var pendingImportUri by remember { mutableStateOf<android.net.Uri?>(null) }
 
-    val pickSyncDirLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) vm.bindSyncDirectory(uri)
+    val exportDbLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        if (uri != null) vm.exportColdBackupToUri(uri)
     }
-    val pickSyncFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.bindSyncFile(uri)
+    val importDbLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            pendingImportUri = uri
+            confirmImport = true
+        }
     }
-    val exportDbLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        if (uri != null) vm.writeEncryptedBackupToSafUri(uri)
-    }
-    val exportJsonLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        val txt = pendingPlainJson
-        pendingPlainJson = null
-        if (uri != null && txt != null) vm.writeTextToSafUri(uri, txt, "明文 JSON 备份")
-    }
-    val importJsonLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.importPlainJsonFromUri(uri)
-    }
+
+    LaunchedEffect(Unit) { vm.refreshSyncInfo() }
 
     LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("物理离线 SAF 跨端同步（与 Windows 版共用 pwgraph-sync.db）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text("电脑 ↔ 手机 局域网同步", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        if (st?.targetLabel.isNullOrEmpty()) "未绑定同步目录或文件（可选手机本地或网盘客户端同步文件夹）"
-                        else "当前同步目标：${st!!.targetLabel}",
+                        if (!vm.lanSync.paired) "还没配对电脑：扫码一次即可，之后同一 Wi-Fi 下自动找。"
+                        else "已配对 · 上次地址 ${vm.lanSync.endpoint.ifEmpty { "未知" }}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (st != null && st.relation != SyncRelation.UNCONFIGURED) {
-                        val relLabel = when (st.relation) {
-                            SyncRelation.IN_SYNC -> "✓ 本机与同步文件已对齐"
-                            SyncRelation.LOCAL_NEWER -> "⬆ 本机有新改动，待推送覆盖"
-                            SyncRelation.CLOUD_NEWER -> "⬇ 同步文件版本更新，可拉取恢复"
-                            SyncRelation.DIVERGED -> "⚠ 两端各有独立改动（分叉冲突）"
-                            SyncRelation.CLOUD_MISSING -> "同步文件尚未创建"
-                            SyncRelation.CLOUD_DIFFERENT_KEY -> "远端文件使用了不同的主密码"
-                            SyncRelation.CLOUD_CORRUPTED -> "远端文件损坏或未同步完成"
-                            SyncRelation.UNCONFIGURED -> ""
-                        }
-                        Surface(
-                            color = if (st.relation == SyncRelation.IN_SYNC) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(relLabel, fontWeight = FontWeight.SemiBold)
-                                st.local?.let { l ->
-                                    Text("本机：rev=${l.rev} · ${l.accounts}账号/${l.identities}身份 · ${l.updatedAt}", style = MaterialTheme.typography.labelSmall)
-                                }
-                                st.cloud?.let { c ->
-                                    Text("远端：rev=${c.rev} · ${c.accounts}账号/${c.identities}身份 · ${c.updatedAt}", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-                    }
+                    Text(
+                        "双端都解锁才允许同步；每条改动都会在电脑上做三方合并，冲突留给人在电脑上裁决。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = { vm.showSyncScreen = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (vm.lanSync.paired) "打开同步" else "扫码配对电脑") }
+                }
+            }
+        }
 
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("冷备导出 / 导入（手动，单文件）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text(
+                        "导出的是加密库本体一个文件，不含配对密钥、证书私钥与同步游标——拷到网盘或 U 盘都只是密文。" +
+                            "导入会先留一份本机快照，替换后自动清空同步基线，下次连电脑做一次全量对照。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(onClick = {
-                            vm.suppressShieldForPicker()
-                            pickSyncDirLauncher.launch(null)
-                        }, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.FolderOpen, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("选同步目录")
-                        }
-                        OutlinedButton(onClick = {
-                            vm.suppressShieldForPicker()
-                            pickSyncFileLauncher.launch(arrayOf("*/*"))
-                        }, modifier = Modifier.weight(1f)) {
-                            Text("直接选 .db 文件")
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(onClick = { vm.refreshSyncStatus() }, modifier = Modifier.weight(1f)) {
-                            Text("检查新鲜度")
-                        }
-                        Button(onClick = {
-                            vm.pushToSync(force = false) { ex ->
-                                conflictMode = "push"
-                                conflictDialog = ex
-                            }
-                        }, modifier = Modifier.weight(1f)) {
-                            Text("推送覆盖")
-                        }
-                        Button(onClick = {
-                            vm.pullFromSync(force = false) { ex ->
-                                conflictMode = "pull"
-                                conflictDialog = ex
-                            }
-                        }, modifier = Modifier.weight(1f)) {
-                            Text("拉取恢复")
-                        }
-                    }
-                    if (!st?.targetUri.isNullOrEmpty()) {
-                        TextButton(onClick = { vm.clearSyncBinding() }) { Text("解除同步绑定") }
+                        OutlinedButton(
+                            onClick = {
+                                vm.suppressShieldForPicker()
+                                exportDbLauncher.launch("pwlink-vault-${LocalDate.now()}.db")
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("导出加密库") }
+                        OutlinedButton(
+                            onClick = {
+                                vm.suppressShieldForPicker()
+                                importDbLauncher.launch(arrayOf("application/octet-stream", "*/*"))
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("导入加密库") }
                     }
                 }
             }
@@ -656,15 +617,23 @@ private fun SyncAndBackupTab(vm: PwGraphViewModel) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("本机回滚历史快照 (${vm.syncHistory.size}/5)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text("本机回滚快照 (${vm.syncHistory.size}/5)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     if (vm.syncHistory.isEmpty()) {
-                        Text("推送或拉取覆盖前会自动在私有目录保存最多 5 份快照", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            "同步落盘、冷备导入与快照回滚前都会自动在本机留一份快照，最多 5 份。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     } else {
                         vm.syncHistory.forEach { entry ->
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(entry.fileName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-                                    Text("${entry.modifiedAt} · ${entry.sizeBytes / 1024} KB", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        "${entry.modifiedAt} · ${entry.sizeBytes / 1024} KB",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
                                 TextButton(onClick = { vm.rollbackHistorySnapshot(entry.file) }) { Text("回滚") }
                             }
@@ -673,103 +642,30 @@ private fun SyncAndBackupTab(vm: PwGraphViewModel) {
                 }
             }
         }
-
-        // 导入与导出
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("导入与导出", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Button(
-                        onClick = {
-                            vm.suppressShieldForPicker()
-                            exportDbLauncher.launch("pwgraph-vault-${LocalDate.now()}.db")
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("导出加密库快照 (.db)") }
-                    OutlinedButton(
-                        onClick = {
-                            vm.requestExportPlainJson { jsonText ->
-                                pendingPlainJson = jsonText
-                                vm.suppressShieldForPicker()
-                                exportJsonLauncher.launch("pwgraph-plain-${LocalDate.now()}.json")
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("导出明文 JSON（需二次验密）") }
-                    OutlinedButton(
-                        onClick = {
-                            vm.suppressShieldForPicker()
-                            importJsonLauncher.launch(arrayOf("application/json", "*/*"))
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("合并导入 JSON 备份") }
-                }
-            }
-        }
     }
 
-    if (conflictDialog != null) {
-        val ex = conflictDialog!!
+    if (confirmImport) {
         AlertDialog(
-            onDismissRequest = { conflictDialog = null },
-            title = { Text("同步版本冲突确认") },
+            onDismissRequest = { confirmImport = false; pendingImportUri = null },
+            title = { Text("用这份文件替换本机密码库？") },
             text = {
                 Text(
-                    when (ex.relation) {
-                        SyncRelation.CLOUD_NEWER -> "同步文件比本机更新，直接推送会覆盖远端新改动。确认强制覆盖吗？"
-                        SyncRelation.LOCAL_NEWER -> "本机比同步文件更新，直接拉取会丢失本机新改动。确认强制恢复吗？"
-                        SyncRelation.CLOUD_DIFFERENT_KEY -> "远端同步文件使用了不同的主密码，请确认覆盖或输入远端主密码拉取。"
-                        else -> "本机与远端各自有独立修改（分叉），强制操作前本机已自动保留回滚快照。"
-                    },
+                    "替换后本机会锁定，需要用这份库的主密码解锁。本机当前库存会先留一份快照（可在「本机回滚快照」里找回）。" +
+                        "配对关系保留，但同步基线会清空，下次连电脑做全量对照。",
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val mode = conflictMode
-                        conflictDialog = null
-                        if (mode == "push") vm.pushToSync(force = true)
-                        else vm.pullFromSync(force = true)
+                        val uri = pendingImportUri
+                        confirmImport = false
+                        pendingImportUri = null
+                        if (uri != null) vm.importColdBackup(uri)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) { Text("强制执行") }
+                ) { Text("替换并锁定") }
             },
-            dismissButton = {
-                Row {
-                    if (ex.relation == SyncRelation.CLOUD_DIFFERENT_KEY && conflictMode == "pull") {
-                        TextButton(onClick = {
-                            conflictDialog = null
-                            cloudPwDialog = true
-                        }) { Text("输远端主密码") }
-                    }
-                    TextButton(onClick = { conflictDialog = null }) { Text("取消") }
-                }
-            },
-        )
-    }
-
-    if (cloudPwDialog) {
-        AlertDialog(
-            onDismissRequest = { cloudPwDialog = false },
-            title = { Text("输入同步文件主密码") },
-            text = {
-                OutlinedTextField(
-                    value = cloudPwInput,
-                    onValueChange = { cloudPwInput = it },
-                    label = { Text("远端主密码") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                )
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val pw = cloudPwInput
-                    cloudPwInput = ""
-                    cloudPwDialog = false
-                    vm.pullFromSync(cloudPassword = pw, force = true)
-                }) { Text("验证并恢复") }
-            },
-            dismissButton = { TextButton(onClick = { cloudPwDialog = false }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirmImport = false; pendingImportUri = null }) { Text("取消") } },
         )
     }
 }
@@ -783,16 +679,6 @@ private fun SecuritySettingsTab(vm: PwGraphViewModel) {
 
     var showPinDialog by remember { mutableStateOf(false) }
     var showChangeMasterDialog by remember { mutableStateOf(false) }
-    var generatedKeyfileContent by remember { mutableStateOf<String?>(null) }
-
-    val saveKeyfileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val txt = generatedKeyfileContent
-        generatedKeyfileContent = null
-        if (uri != null && txt != null) {
-            vm.writeTextToSafUri(uri, txt, "pwgraph.key 救援密钥")
-        }
-    }
-
     LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -868,22 +754,7 @@ private fun SecuritySettingsTab(vm: PwGraphViewModel) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("主密码与救援密钥（.key）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Button(
-                        onClick = {
-                            vm.requestCreateKeyfile { kfContent ->
-                                generatedKeyfileContent = kfContent
-                                vm.suppressShieldForPicker()
-                                saveKeyfileLauncher.launch("pwgraph.key")
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("生成并保存救援密钥 pwgraph.key（二次验密）") }
-                    if (status.hasKeyfile) {
-                        OutlinedButton(onClick = { vm.disableKeyfile() }, modifier = Modifier.fillMaxWidth()) {
-                            Text("停用当前救援密钥")
-                        }
-                    }
+                    Text("主密码与锁库", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     OutlinedButton(onClick = { showChangeMasterDialog = true }, modifier = Modifier.fillMaxWidth()) {
                         Text("修改主密码（全库原子重加密）")
                     }

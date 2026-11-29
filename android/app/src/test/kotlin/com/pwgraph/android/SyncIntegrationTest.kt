@@ -19,6 +19,7 @@ import com.pwgraph.android.core.sync.SyncRemoteException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -63,6 +64,8 @@ class PyServer(val workDir: File, val password: String, accounts: Int = 0) : Aut
             "--state-dir", stateDir.absolutePath,
             "--accounts", accounts.toString()))
         pb.directory(workDir)
+        // 服务端崩了要看得见：stderr 落到文件，测试失败时能倒查
+        pb.redirectError(File(System.getProperty("java.io.tmpdir"), "pwgraph_pc_stderr.log"))
         process = pb.start()
         reader = BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8))
         val first = reader.readLine() ?: ""
@@ -120,6 +123,24 @@ class PyServer(val workDir: File, val password: String, accounts: Int = 0) : Aut
     fun setPassword(user: String, pw: String) = send("SETPASS $user $pw")
     fun changePassword(newPw: String) = send("CHANGE PASSWORD $newPw")
     fun lock() = send("LOCK")
+
+    /** 电脑端墓碑表里的 entity_uid 列表。 */
+    fun tombstoneUids(): List<String> {
+        val raw = send("TOMBSTONES")
+        check(raw.startsWith("OK")) { raw }
+        return Json.parseToJsonElement(raw.substringAfter("OK ")).jsonArray
+            .mapNotNull { (it as? JsonObject)?.get("uid")?.jsonPrimitive?.content }
+    }
+
+    /** 电脑端账号的明文密码；账号不存在返回 null。 */
+    fun shownPassword(username: String): String? {
+        val raw = send("SHOW $username")
+        if (!raw.startsWith("OK")) return null
+        val pw = Json.parseToJsonElement(raw.substringAfter("OK ")).jsonObject["password"]
+        return (pw as? JsonPrimitive)?.content
+    }
+
+    fun deleteAccount(username: String) = send("DELETE $username")
 
     override fun close() {
         try {
@@ -265,6 +286,25 @@ class SyncIntegrationTest {
 
     private fun everyFile(root: File, visit: (File) -> Unit) {
         root.walkTopDown().filter { it.isFile }.forEach(visit)
+    }
+
+    private fun shaOf(file: File): String =
+        if (!file.isFile) "missing"
+        else MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+            .joinToString("") { "%02x".format(it) }
+
+    /** 等电脑端抬出世代裁决就替它点掉（重连时可能走暂存包复用、不再弹裁决）。 */
+    private fun decideUnlessFinished(pc: PyServer, fut: CompletableFuture<Any>,
+                                     timeoutMs: Long = 20_000) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (pc.hasDecision()) {
+                pc.send("DECIDE generation pc")
+                return
+            }
+            if (fut.isDone) return
+            Thread.sleep(100)
+        }
     }
 
     // ---------------- 1. 配对与安全闸门 ----------------
@@ -662,6 +702,134 @@ class SyncIntegrationTest {
                 }
             }
             assertEquals("这些文件里出现了明文密码：$hits", 0, hits.size)
+        }
+    }
+    // ---------------- 6. 删改裁决：保留修改版→撤销墓碑 ----------------
+
+    @Test
+    fun keepModifiedRevokesTombstone() {
+        assumeTrue("环境里没有 Python 或 cryptography，跳过跨语言联调", PyServer.pythonAvailable())
+        PyServer(tmp.newFolder("pc13"), pcPassword, accounts = 2).use { pc ->
+            val phone = newPhone("phone13")
+            pairPhone(pc, phone)
+            initPhone(pc, phone)
+
+            val uid = phone.repo.inspectSession { s ->
+                s.queryOne("SELECT uid FROM accounts WHERE username='user0'")!!
+                    .getStringOrNull("uid")!!
+            }
+            assertEquals("初始化后电脑端应该有这条", "pw-0", pc.shownPassword("user0"))
+
+            // 手机删、电脑改 → 删改冲突
+            phone.repo.deleteAccount(phoneAccountId(phone, "user0")!!)
+            pc.setPassword("user0", "pc-modified-13")
+
+            val fut = runAsync { phone.client.sync(Recorder(), maxWaitMs = 90_000) }
+            val conflicts = awaitConflicts(pc)
+            val choices = (0 until conflicts.size).joinToString(",", "{", "}") { i ->
+                val kind = (conflicts[i] as JsonObject)["kind"]?.jsonPrimitive?.content ?: ""
+                val pick = if (kind == "delete_modify") "keep_modified" else "keep"
+                "\"$i\":\"$pick\""
+            }
+            assertTrue("应该出现删改冲突：$choices", choices.contains("keep_modified"))
+            pc.resolve(choices)
+            val result = fut.get(120, TimeUnit.SECONDS) as
+                com.pwgraph.android.core.sync.SyncResult
+            assertEquals("done", result.route)
+
+            // 双端墓碑都已撤销
+            assertEquals("手机上不该再有这条墓碑", 0, phone.repo.inspectSession { s ->
+                s.queryOne("SELECT COUNT(*) AS c FROM tombstones WHERE entity_uid=?", listOf(uid))!!
+                    .getInt("c")
+            })
+            assertFalse("电脑端墓碑里不该再有这条：${pc.tombstoneUids()}",
+                uid in pc.tombstoneUids())
+
+            // 账号回到手机，且保留的是改过的那份
+            val back = phoneAccountId(phone, "user0")
+            assertNotNull("账号应该被保留下来", back)
+            assertEquals("pc-modified-13", phone.repo.revealPassword(back!!))
+
+            // 紧接着再同步一次：不能被重新删掉
+            assertEquals("in_sync", phone.client.sync(Recorder(), maxWaitMs = 60_000).route)
+            assertNotNull(phoneAccountId(phone, "user0"))
+            assertEquals(2, pc.accounts())
+        }
+    }
+
+    // ---------------- 7. 跨世代 rekey：取消与输错都不留痕 ----------------
+
+    @Test
+    fun rekeyCancelAndWrongPasswordLeaveNoTrace() {
+        assumeTrue("环境里没有 Python 或 cryptography，跳过跨语言联调", PyServer.pythonAvailable())
+        val newPcPassword = "pc-new-pass-2"
+        PyServer(tmp.newFolder("pc14"), pcPassword, accounts = 2).use { pc ->
+            val phone = newPhone("phone14")
+            pairPhone(pc, phone)
+            initPhone(pc, phone)
+
+            pc.changePassword(newPcPassword)
+            phone.repo.saveAccount(AccountDraft(platform = "知乎", username = "zhihu-14",
+                password = "zh-pass"))
+
+            val stateFile = File(phone.dir, "sync_state/sync_state.json")
+            val dbBefore = shaOf(phone.dbFile)
+            val pairBefore = shaOf(phone.state.pairKeyFile)
+            val stateBefore = shaOf(stateFile)
+            val snapDir = File(phone.dir, "snapshots")
+            val snapsBefore = snapDir.listFiles()?.size ?: 0
+
+            fun assertUntouched(why: String) {
+                assertEquals("$why：正式库不能被改", dbBefore, shaOf(phone.dbFile))
+                assertEquals("$why：配对密钥不能被改", pairBefore, shaOf(phone.state.pairKeyFile))
+                assertEquals("$why：游标不能被改", stateBefore, shaOf(stateFile))
+                assertEquals("$why：不能留下半截快照", snapsBefore,
+                    snapDir.listFiles()?.size ?: 0)
+                val leftovers = phone.dir.walkTopDown().filter {
+                    it.isFile && (it.name.endsWith(".incoming") || it.name.endsWith(".tmp"))
+                }.toList()
+                assertEquals("$why：临时文件没清干净：$leftovers", 0, leftovers.size)
+            }
+
+            // ① 用户取消输新密码
+            val cancelled = Recorder()          // newPassword 留空 = 回调返回 null = 取消
+            val fut = runAsync { phone.client.sync(cancelled, maxWaitMs = 90_000) }
+            awaitDecision(pc)
+            pc.send("DECIDE generation pc")
+            val err = runCatching { fut.get(120, TimeUnit.SECONDS) }.exceptionOrNull()
+            assertNotNull("取消应该把这次同步中止", err)
+            val cause = err!!.cause ?: err
+            val code = (cause as? SyncRemoteException)?.code ?: ""
+            assertTrue("取消路径应该以 cancelled 结束，实际：$code ${cause.message}",
+                code == "cancelled" || (cause.message ?: "").contains("取消"))
+            assertUntouched("取消之后")
+
+            // 电脑端不能已经提交，且暂存包留着供重试
+            val st = pc.state()
+            assertNotEquals("电脑端不能把取消的那次提交掉", "done",
+                st["stage"]?.jsonPrimitive?.content)
+            assertNotNull("暂存包应留着供重试", st["staged"])
+
+            // ② 连输三次错密码
+            val wrong = Recorder().apply { newPassword = "definitely-wrong" }
+            val fut2 = runAsync { phone.client.sync(wrong, maxWaitMs = 90_000) }
+            decideUnlessFinished(pc, fut2)
+            val err2 = runCatching { fut2.get(120, TimeUnit.SECONDS) }.exceptionOrNull()
+            assertNotNull("输错密码应该失败", err2)
+            assertEquals("应该给用户三次机会", 3, wrong.passwordRequests)
+            assertUntouched("输错密码之后")
+            assertNotEquals("电脑端仍然不能提交", "done",
+                pc.state()["stage"]?.jsonPrimitive?.content)
+
+            // ③ 输对之后重试能跑通，而且还能继续同步
+            val ok = Recorder().apply { newPassword = newPcPassword }
+            val fut3 = runAsync { phone.client.sync(ok, maxWaitMs = 90_000) }
+            decideUnlessFinished(pc, fut3)
+            val done = fut3.get(120, TimeUnit.SECONDS) as
+                com.pwgraph.android.core.sync.SyncResult
+            assertEquals("done", done.route)
+            assertEquals("done", pc.state()["stage"]?.jsonPrimitive?.content)
+            assertEquals("in_sync", phone.client.sync(Recorder(), maxWaitMs = 90_000).route)
         }
     }
 }

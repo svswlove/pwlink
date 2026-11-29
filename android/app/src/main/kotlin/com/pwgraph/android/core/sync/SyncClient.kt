@@ -104,6 +104,11 @@ class SyncClient(
         cancelled = true
     }
 
+    /** 一次取消不能把这个实例永久废掉：重新发起时先复位。 */
+    private fun resetCancel() {
+        cancelled = false
+    }
+
     private fun checkCancelled() {
         if (cancelled) throw SyncRemoteException("cancelled", "已取消本次同步")
     }
@@ -114,6 +119,7 @@ class SyncClient(
 
     fun pair(qr: QrPayload, callbacks: SyncCallbacks,
              timeoutMs: Long = 120_000): PairResult {
+        resetCancel()
         val masterKey = requireKey()
         val ident = state.ensureTlsIdentity()
         val ctx = SyncTls.buildContext(qr.pcCertSha256)          // 配对是单向 TLS
@@ -177,7 +183,14 @@ class SyncClient(
     // 同步
     // ------------------------------------------------------------------
 
-    fun sync(callbacks: SyncCallbacks, maxWaitMs: Long = 180_000): SyncResult {
+    /**
+     * 按「候选地址」依次试连：直连上次成功地址 → mDNS 发现的地址 → 手动／USB。
+     * 某一个连不上就换下一个；已经连上（握手完成）之后的错误不再换地址——
+     * 那时候问题不在网络，换地址只会把真错误掩盖掉。
+     */
+    fun sync(callbacks: SyncCallbacks, maxWaitMs: Long = 180_000,
+             endpoints: List<SyncEndpoint>? = null): SyncResult {
+        resetCancel()
         val masterKey = requireKey()
         val pairKey = state.unwrapPairKey(masterKey)
             ?: throw SyncRemoteException("no_pair_key", "本机配对密钥解不开，重新配对一次")
@@ -186,15 +199,58 @@ class SyncClient(
         val ident = state.ensureTlsIdentity()
         val ctx = SyncTls.buildContext(peerSha, ident.certPem, ident.keyPem)
 
-        val endpoint = pickKnownEndpoint(ctx)
-        val http = SyncHttp(endpoint, ctx)
+        val candidates = candidatesFor(endpoints)
+        var lastErr: Throwable? = null
+        for ((idx, ep) in candidates.withIndex()) {
+            checkCancelled()
+            if (candidates.size > 1) {
+                callbacks.onStageChanged("connecting",
+                    "正在连接 ${ep.host}:${ep.port}" + if (idx > 0) "（第 ${idx + 1} 个地址）" else "")
+            }
+            try {
+                return syncAt(ep, ctx, callbacks, masterKey, pairKey, ident, peerSha, maxWaitMs)
+            } catch (e: ConnectFailure) {
+                lastErr = e.cause ?: e          // 只是连不上，换下一个地址
+            }
+        }
+        throw (lastErr as? Exception)
+            ?: SyncRemoteException("unreachable", "电脑的每个地址都连不上")
+    }
+
+    /** 连不上（建连/握手阶段的错误）——只有这一类才值得换地址重试。 */
+    private class ConnectFailure(cause: Throwable?) :
+        Exception(cause?.message ?: "连接失败", cause)
+
+    private fun candidatesFor(endpoints: List<SyncEndpoint>?): List<SyncEndpoint> {
+        val out = mutableListOf<SyncEndpoint>()
+        val last = state.loadState()
+        if (last.lastIp.isNotEmpty() && last.lastPort > 0) {
+            out.add(SyncEndpoint(last.lastIp, last.lastPort))
+        }
+        endpoints?.forEach { ep ->
+            if (out.none { it.host == ep.host && it.port == ep.port }) out.add(ep)
+        }
+        if (out.isEmpty()) throw SyncRemoteException("unknown_endpoint", "不知道电脑在哪，先扫一次码")
+        return out
+    }
+
+    private fun syncAt(ep: SyncEndpoint, ctx: javax.net.ssl.SSLContext,
+                       callbacks: SyncCallbacks, masterKey: ByteArray, pairKey: ByteArray,
+                       ident: LocalTlsIdentity, peerSha: String, maxWaitMs: Long): SyncResult {
+        val http = SyncHttp(ep, ctx)
 
         callbacks.onStageChanged("handshake", "正在与电脑建立加密连接")
         val noncePhone = SyncProtocol.newNonce()
-        val hello = json.parseToJsonElement(
-            http.postJson("/sync/hello", buildJsonObject {
-                put("nonce_phone", noncePhone)
-            }.toString().toByteArray()).toString(Charsets.UTF_8)).jsonObject
+        val hello = try {
+            json.parseToJsonElement(
+                http.postJson("/sync/hello", buildJsonObject {
+                    put("nonce_phone", noncePhone)
+                }.toString().toByteArray()).toString(Charsets.UTF_8)).jsonObject
+        } catch (e: java.io.IOException) {
+            throw ConnectFailure(e)            // 建连/握手失败：换下一个候选地址
+        } catch (e: javax.net.ssl.SSLException) {
+            throw ConnectFailure(e)
+        }
         val noncePc = hello["nonce_pc"]?.jsonPrimitive?.content ?: ""
         val pcSha = hello["pc_cert_sha256"]?.jsonPrimitive?.content ?: peerSha
 
@@ -450,14 +506,6 @@ class SyncClient(
         val hosts = qr.ips.ifEmpty { listOf("127.0.0.1") }
         return SyncProbe.findFirstReachable(hosts, qr.port, ctx)
             ?: SyncEndpoint(hosts.first(), qr.port)      // 探测失败也返回第一个，让真正的请求给出错误
-    }
-
-    private fun pickKnownEndpoint(ctx: javax.net.ssl.SSLContext): SyncEndpoint {
-        val st = state.loadState()
-        val host = st.lastIp.ifEmpty { "127.0.0.1" }
-        val port = st.lastPort
-        if (port <= 0) throw SyncRemoteException("unknown_endpoint", "不知道电脑在哪，先扫一次码")
-        return SyncEndpoint(host, port)
     }
 
     private fun containerHeader(blob: ByteArray): Map<String, String> {

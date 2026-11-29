@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 全局禁止明文：同步只走 TLS 1.3，明文请求由系统直接拦掉。
+     配对时手机要连的是「电脑自签证书」的私网 IP，所以不能开 MITM 默认信任，
+     信任判断交给 SyncTls 里的自定义 TrustManager（只认二维码里的证书指纹）。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

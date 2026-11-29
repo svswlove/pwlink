@@ -252,29 +252,6 @@ data class VaultSummaryInfo(
     val contentHash: String,
 )
 
-enum class SyncRelation {
-    UNCONFIGURED,
-    IN_SYNC,
-    LOCAL_NEWER,
-    CLOUD_NEWER,
-    DIVERGED,
-    CLOUD_MISSING,
-    CLOUD_DIFFERENT_KEY,
-    CLOUD_CORRUPTED,
-}
-
-data class SyncStatusInfo(
-    val targetLabel: String,
-    val targetUri: String,
-    val relation: SyncRelation,
-    val needsBackup: Boolean,
-    val local: VaultSummaryInfo?,
-    val cloud: VaultSummaryInfo?,
-    val cloudFileSize: Long = 0L,
-    val historyCount: Int = 0,
-    val errorMessage: String = "",
-)
-
 data class PendingQuickAddItem(
     val pid: Long,
     val platform: String,

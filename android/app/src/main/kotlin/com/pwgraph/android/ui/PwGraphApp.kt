@@ -79,6 +79,7 @@ import com.pwgraph.android.ui.graph.GraphScreen
 import com.pwgraph.android.ui.identity.IdentitiesScreen
 import com.pwgraph.android.ui.theme.PwGraphTheme
 import com.pwgraph.android.ui.tools.ToolsAndSettingsScreen
+import com.pwgraph.android.ui.sync.SyncScreen
 import com.pwgraph.android.ui.vault.VaultScreen
 import kotlinx.coroutines.delay
 
@@ -117,35 +118,17 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                 Surface(color = MaterialTheme.colorScheme.background) {
                     GateScreen(vm)
                 }
+            } else if (vm.showSyncScreen) {
+                // 同步是独占流程：运行中锁住本地编辑入口，退出前不能一边改一边同步
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    SyncScreen(vm) { vm.showSyncScreen = false }
+                }
             } else {
                 Scaffold(
                     topBar = {
-                        // 手机屏幕寸土寸金：不再占一整条标题栏（应用名/主题/手动锁全部下放到设置页），
-                        // 仅在需要备份时露出一枚悬浮小红标，其余时候只给状态栏留出安全区。
-                        if (vm.syncStatus?.needsBackup == true) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .statusBarsPadding()
-                                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.End,
-                            ) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f),
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.clickable { vm.activeTab = AppTab.TOOLS },
-                                ) {
-                                    Text(
-                                        "待同步",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.tertiary,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    )
-                                }
-                            }
-                        } else {
-                            Spacer(Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
-                        }
+                        // 手机屏幕寸土寸金：不占一整条标题栏，只给状态栏留出安全区。
+                        // （原来的「待同步」小红标属于 SAF 云盘同步那套，已随日常同步退场）
+                        Spacer(Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
                     },
                     bottomBar = {
                         // 只留图标、不带文字：底部栏高度从 ~80dp 降到 56dp，手机竖屏多点可视面积
@@ -269,11 +252,6 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                 PendingReviewDialog(vm)
             }
 
-            // 高危二次验密弹窗
-            if (vm.isUnlocked && vm.stepUpRequest != null) {
-                StepUpAuthDialog(vm)
-            }
-
             // 切后台隐私防窥遮罩
             if (vm.isUnlocked && vm.blurShieldEnabled && vm.isAppInBackground && !vm.suppressShieldOnce) {
                 Box(
@@ -346,51 +324,6 @@ private fun PendingReviewDialog(vm: PwGraphViewModel) {
                 ) { Text("全部丢弃") }
                 TextButton(onClick = { vm.showPendingReviewDialog = false }) { Text("稍后") }
             }
-        },
-    )
-}
-
-@Composable
-private fun StepUpAuthDialog(vm: PwGraphViewModel) {
-    val req = vm.stepUpRequest ?: return
-    val context = LocalContext.current
-    val activity = context as? FragmentActivity
-    var pwOrPin by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = { vm.stepUpRequest = null },
-        title = { Text(req.title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(req.description, style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(
-                    value = pwOrPin,
-                    onValueChange = { pwOrPin = it },
-                    label = { Text("输入主密码或本机快捷 PIN") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (vm.quickCaps.biometricEnrolledForVault && activity != null) {
-                    OutlinedButton(
-                        onClick = { vm.verifyStepUpWithBiometric(activity) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Default.Fingerprint, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("使用指纹 / 面容二次验证")
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { vm.submitStepUpVerification(pwOrPin) },
-                enabled = pwOrPin.trim().isNotEmpty(),
-            ) { Text("确认验证") }
-        },
-        dismissButton = {
-            TextButton(onClick = { vm.stepUpRequest = null }) { Text("取消") }
         },
     )
 }

@@ -14,7 +14,6 @@ import com.pwgraph.android.core.graph.GraphFilter
 import com.pwgraph.android.core.model.AccountDraft
 import com.pwgraph.android.core.model.IdentityDraft
 import com.pwgraph.android.core.model.NewIdentityInput
-import com.pwgraph.android.core.model.SyncRelation
 import com.pwgraph.android.core.model.VaultSummaryInfo
 import com.pwgraph.android.core.storage.VaultRepository
 import org.junit.Assert.assertEquals
@@ -176,16 +175,4 @@ class VaultCoreUnitTest {
         assertNotEquals("WinMaster#2026", parsed.headerMeta["hint_text"])
     }
 
-    @Test
-    fun syncFreshnessComparisonDetectsAllStates() {
-        val base = VaultSummaryInfo(1, "2026-11-27T00:00:00Z", "e1", listOf("e1"), 2, 1, "h1")
-        val same = base.copy()
-        val newerLocal = VaultSummaryInfo(2, "2026-11-27T00:01:00Z", "e2", listOf("e1", "e2"), 3, 1, "h2")
-        val forked = VaultSummaryInfo(2, "2026-11-27T00:02:00Z", "e3", listOf("e1", "e3"), 2, 2, "h3")
-
-        assertEquals(SyncRelation.IN_SYNC, VaultRepository.compareFreshness(base, same))
-        assertEquals(SyncRelation.LOCAL_NEWER, VaultRepository.compareFreshness(newerLocal, base))
-        assertEquals(SyncRelation.CLOUD_NEWER, VaultRepository.compareFreshness(base, newerLocal))
-        assertEquals(SyncRelation.DIVERGED, VaultRepository.compareFreshness(newerLocal, forked))
     }
-}

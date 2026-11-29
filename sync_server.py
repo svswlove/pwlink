@@ -35,6 +35,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import security
 import sync_apply
 import sync_crossvault
+import sync_mdns
 import sync_merge
 import sync_protocol as proto
 import sync_tls
@@ -308,6 +309,7 @@ class SyncServer:
         self._httpd: _SyncHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._watchdog: threading.Thread | None = None
+        self._mdns = None
         self._mode: str | None = None
         self._port = 0
         self._last_activity = time.time()
@@ -442,6 +444,14 @@ class SyncServer:
         self._thread = threading.Thread(target=httpd.serve_forever,
                                         kwargs={"poll_interval": 0.2}, daemon=True)
         self._thread.start()
+        # 同步模式下顺手广播自己：手机不必知道你现在的 IP 也能找回来（找不到就是多一条降级路）。
+        if mode == MODE_SYNC:
+            try:
+                self._mdns = sync_mdns.MdnsAdvertiser(self._port)
+                if not self._mdns.start():
+                    self._mdns = None
+            except Exception:
+                self._mdns = None
         self._watchdog = threading.Thread(target=self._idle_loop, daemon=True)
         self._watchdog.start()
         return {"port": self._port, "mode": mode, "bind": self._bind,
@@ -451,6 +461,13 @@ class SyncServer:
         httpd = self._httpd
         self._httpd = None
         self._sess = None
+        mdns = getattr(self, "_mdns", None)
+        if mdns is not None:
+            try:
+                mdns.stop()
+            except Exception:
+                pass
+            self._mdns = None
         self._set_stage("idle", "")
         if httpd is not None:
             try:
@@ -853,12 +870,17 @@ class SyncServer:
                 self.note_failure("epoch_mac", "同世代增强校验不匹配")
                 raise ProtocolError("两端在同一代但增强校验没通过", "auth_failed")
 
-        route, reason = proto.route_branch(pc_state, phone_state, self._store.staged_meta())
+        staged = self._store.staged_meta()
+        route, reason = proto.route_branch(pc_state, phone_state, staged)
+        # 复用上一份暂存包时，把它的「换了钥匙」标记一并带回来
+        reuse_rekey = bool(staged and staged.get("require_peer_rekey"))
         with self._lock:
             sess["pair_key"] = pair_key
             sess["phone_state"] = phone_state
             sess["route"] = route
             sess["decision"] = None
+            if reuse_rekey:
+                sess["require_peer_rekey"] = True
 
         reply = {
             "ok": True,
@@ -1140,6 +1162,11 @@ class SyncServer:
             "created_at": time.time(),
             "mode": plan.get("mode"),
             "meta_ops": plan.get("meta_ops") or {},
+            # 暂存包是「跨世代后电脑钥匙加密的」这件事必须跟着包走。
+            # 只放会话内存的话，手机中途取消、重连时按 staged 复用这条路（RESEND_STAGED）
+            # 就丢了标记，手机会拿旧主密钥去开新容器，报「这个密码打不开下发的容器」——
+            # 而正确行为应该是再问一次新密码，让用户重试。
+            "require_peer_rekey": bool(sess.get("require_peer_rekey")),
         }
         self._store.set_staged(meta)
         with self._lock:
@@ -1198,6 +1225,7 @@ class SyncServer:
             "path": "",
             "mode": "init",
             "meta_ops": {},
+            "require_peer_rekey": bool(sess.get("require_peer_rekey")),
         })
         with self._lock:
             sess["target_sync_id"] = target
@@ -1208,7 +1236,8 @@ class SyncServer:
         if not meta:
             return None
         return {k: meta.get(k) for k in
-                ("target_sync_id", "base_sync_id", "sha256", "expected_digest", "mode")}
+                ("target_sync_id", "base_sync_id", "sha256", "expected_digest", "mode",
+                 "require_peer_rekey")}
 
     def _sync_ack(self, body: dict, sock):
         sess = self._sess_or_fail()

@@ -126,6 +126,39 @@ def main(argv=None) -> int:
                 repo.close_vault()
                 _out("OK locked")
                 continue
+            if cmd == "TOMBSTONES":
+                # 电脑端墓碑表：给集成测试验证「保留修改版后墓碑已撤销」用
+                with repo.connect() as con:
+                    rows = con.execute(
+                        "SELECT entity_type, entity_uid FROM tombstones").fetchall()
+                _out("OK", json.dumps([{"type": r[0], "uid": r[1]} for r in rows],
+                                      ensure_ascii=False))
+                continue
+            if cmd == "SHOW":
+                # SHOW <username> -> 该账号的明文密码（仅测试用，库在临时目录）
+                username = rest.strip()
+                with repo.connect() as con:
+                    row = con.execute(
+                        "SELECT id FROM accounts WHERE username=?", (username,)).fetchone()
+                if not row:
+                    _out("ERR no_such_account")
+                    continue
+                pw = repo.reveal_password(server._master_key(), int(row["id"]))
+                _out("OK", json.dumps({"id": int(row["id"]), "password": pw},
+                                      ensure_ascii=False))
+                continue
+            if cmd == "DELETE":
+                # DELETE <username>：模拟电脑端的人在本机删掉一个账号
+                username = rest.strip()
+                with repo.connect() as con:
+                    row = con.execute(
+                        "SELECT id FROM accounts WHERE username=?", (username,)).fetchone()
+                if not row:
+                    _out("ERR no_such_account")
+                    continue
+                repo.delete_account(int(row["id"]))
+                _out("OK")
+                continue
             if cmd == "SETPASS":
                 # SETPASS <username> <new password>：模拟电脑端改了一个账号的密码
                 bits = rest.split(" ", 1)

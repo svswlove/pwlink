@@ -1,6 +1,6 @@
 // 职责：管理 pwgraph Android 应用全量状态机，包括门禁解锁、内存态待确认速记、空闲与切后台锁屏、隐私遮罩、多选批量改分组、图谱状态、2FA 定时刷新、安全剪贴板倒计时与 SAF 同步。
 // 设计初心：将密码学解锁生命周期与所有敏感操作收口在单一 ViewModel，确保锁库或超时立即清零内存密钥、明文快照与剪贴板。
-// 数据源与口径：下游驱动 VaultRepository、KeystoreQuickUnlock、SafSyncManager 与 SecureClipboardController。
+// 数据源与口径：下游驱动 VaultRepository、KeystoreQuickUnlock、ColdBackupStore、SyncClient 与 SecureClipboardController。
 // 上下游调用关系：由 MainActivity 注入并驱动 PwGraphApp 全部 Compose 页面。
 
 package com.pwgraph.android.ui
@@ -32,18 +32,21 @@ import com.pwgraph.android.core.model.PendingQuickAddItem
 import com.pwgraph.android.core.model.PlainImportStats
 import com.pwgraph.android.core.model.PrivacyMaskConfig
 import com.pwgraph.android.core.model.StoredTotpAccount
-import com.pwgraph.android.core.model.SyncRelation
-import com.pwgraph.android.core.model.SyncStatusInfo
 import com.pwgraph.android.core.model.TotpCodeResult
+import com.pwgraph.android.core.sync.AndroidSyncState
 import com.pwgraph.android.core.model.VaultPublicStatus
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.core.storage.VaultRepository
 import com.pwgraph.android.platform.AndroidSqliteEngine
 import com.pwgraph.android.platform.KeystoreQuickUnlock
 import com.pwgraph.android.platform.QuickUnlockCapabilities
-import com.pwgraph.android.platform.SafSyncManager
+import com.pwgraph.android.platform.ColdBackupStore
+import com.pwgraph.android.platform.MdnsDiscovery
+import com.pwgraph.android.core.sync.QrPayload
+import com.pwgraph.android.core.sync.SyncCallbacks
+import com.pwgraph.android.core.sync.SyncClient
+import com.pwgraph.android.core.sync.SyncEndpoint
 import com.pwgraph.android.platform.SecureClipboardController
-import com.pwgraph.android.platform.SyncConflictException
 import com.pwgraph.android.platform.SyncHistoryEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -79,24 +82,14 @@ enum class IdentityFilterMode(val label: String) {
     IDLE("闲置"),
 }
 
-enum class StepUpAction {
-    EXPORT_PLAIN_JSON,
-    CREATE_KEYFILE,
-}
-
-data class PendingStepUpRequest(
-    val action: StepUpAction,
-    val title: String,
-    val description: String,
-)
-
 class PwGraphViewModel(application: Application) : AndroidViewModel(application) {
     // 切后台宽限期：足够完成「复制 → 切到另一个应用粘贴 → 切回」的往返，超时立即锁库
     private val BACKGROUND_LOCK_GRACE_MS = 60_000L
     private val prefs = application.getSharedPreferences("pwgraph_ui_prefs", Context.MODE_PRIVATE)
     private val sqlEngine = AndroidSqliteEngine(application)
-    val safSync = SafSyncManager(application, sqlEngine)
-    private val repo = VaultRepository(safSync.getVaultFile(), sqlEngine)
+    val coldBackup = ColdBackupStore(application, sqlEngine)
+    private val repo = VaultRepository(coldBackup.getVaultFile(), sqlEngine)
+    val syncState = AndroidSyncState(java.io.File(application.filesDir, "sync_state"))
     val quickUnlock = KeystoreQuickUnlock(application)
     private val clipboard = SecureClipboardController(application)
     private val rateLimiter = AuthRateLimiter()
@@ -187,9 +180,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     var totpPreviewError by mutableStateOf<String?>(null)
         private set
 
-    // 跨端手动同步状态
-    var syncStatus by mutableStateOf<SyncStatusInfo?>(null)
-        private set
+    // 本机滚动快照（冷备导入与回滚）
     var syncHistory by mutableStateOf<List<SyncHistoryEntry>>(emptyList())
         private set
     var autoLockMinutes by mutableIntStateOf(VaultRepository.DEFAULT_AUTO_LOCK_MINUTES)
@@ -203,9 +194,6 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     var showPendingReviewDialog by mutableStateOf(false)
 
     // 高危二次验密请求
-    var stepUpRequest by mutableStateOf<PendingStepUpRequest?>(null)
-    var pendingExportCallback: ((String) -> Unit)? = null
-    var pendingKeyfileCallback: ((String) -> Unit)? = null
 
     // 剪贴板倒计时与提示消息
     var clipboardRemainingSec by mutableIntStateOf(0)
@@ -442,6 +430,9 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 }
                 key.fill(0)
                 rateLimiter.recordSuccess()
+                // 主密码验过一次：7 天计时重新起算，快捷解锁重新可用
+                quickUnlock.markVerified(currentVaultFingerprint())
+                refreshPublicStatus()
                 onUnlockedSuccess(isFreshUnlock = true)
             } catch (e: SecurityException) {
                 val cd = rateLimiter.recordFailure()
@@ -471,6 +462,8 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                     }
                     withContext(Dispatchers.IO) { repo.openVault(mk) }
                     rateLimiter.recordSuccess()
+                    quickUnlock.markVerified(fp)
+                    refreshPublicStatus()
                     onUnlockedSuccess(isFreshUnlock = true)
                 } finally {
                     mk.fill(0)
@@ -503,68 +496,6 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 }
             }.onFailure { err ->
                 gateError = err.message ?: "生物识别已取消"
-            }
-        }
-    }
-
-    fun unlockWithKeyfileUri(uri: Uri) {
-        gateError = null
-        runBusy("正在读取救援密钥...") {
-            try {
-                val kfB64 = withContext(Dispatchers.IO) { safSync.readTextFromUri(uri).trim() }
-                val mk = withContext(Dispatchers.Default) { repo.unlockWithKeyfile(kfB64) }
-                mk.fill(0)
-                rateLimiter.recordSuccess()
-                onUnlockedSuccess(isFreshUnlock = true)
-            } catch (e: Exception) {
-                rateLimiter.recordFailure()
-                gateError = e.message ?: "救援密钥无效"
-            }
-        }
-    }
-
-    fun resetMasterByKeyfileUri(uri: Uri, newMaster: String, newDevicePin: String) {
-        gateError = null
-        runBusy("正在重加密密码库...") {
-            try {
-                val kfB64 = withContext(Dispatchers.IO) { safSync.readTextFromUri(uri).trim() }
-                val oldFp = currentVaultFingerprint()
-                withContext(Dispatchers.Default) {
-                    repo.resetMasterByKeyfile(kfB64, newMaster)
-                }
-                if (oldFp.isNotEmpty()) quickUnlock.clearVaultBindings(oldFp)
-                refreshPublicStatus()
-                val newFp = currentVaultFingerprint()
-                val curKey = repo.currentKeyCopy()
-                if (curKey != null) {
-                    try {
-                        if (newDevicePin.trim().length >= 4 && newFp.isNotEmpty()) {
-                            quickUnlock.enrollDevicePin(newFp, newDevicePin, curKey)
-                        }
-                    } finally {
-                        curKey.fill(0)
-                    }
-                }
-                onUnlockedSuccess(isFreshUnlock = true)
-                showToast("主密码已重设并全库重加密")
-            } catch (e: Exception) {
-                gateError = e.message ?: "救援密钥重设失败"
-            }
-        }
-    }
-
-    fun importDbFileFromGate(uri: Uri) {
-        gateError = null
-        runBusy("正在导入加密库...") {
-            try {
-                withContext(Dispatchers.IO) {
-                    repo.closeVault()
-                    safSync.importEncryptedDbFromUri(uri)
-                }
-                refreshPublicStatus()
-                showToast("已导入加密库，请使用该库的主密码解锁一次")
-            } catch (e: Exception) {
-                gateError = e.message ?: "导入加密库失败"
             }
         }
     }
@@ -638,10 +569,6 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         selectedAccountIds = emptySet()
         revealedAccountIds = emptySet()
         revealedIdentityIds = emptySet()
-        syncStatus = null
-        stepUpRequest = null
-        pendingExportCallback = null
-        pendingKeyfileCallback = null
         refreshPublicStatus()
         if (!reason.isNullOrEmpty()) {
             showToast(reason)
@@ -661,7 +588,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         if (pendingQueue.isNotEmpty()) {
             showPendingReviewDialog = true
         }
-        refreshSyncStatusSilent()
+        refreshSyncHistory()
     }
 
     private suspend fun reloadAllUnlockedData() {
@@ -743,7 +670,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val aid = withContext(Dispatchers.IO) { repo.saveAccount(draft) }
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 showToast("账号已保存")
                 onDone(aid)
             } catch (e: Exception) {
@@ -758,7 +685,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             withContext(Dispatchers.IO) { repo.deleteAccount(accountId) }
             selectedAccountIds = selectedAccountIds - accountId
             reloadAllUnlockedData()
-            refreshSyncStatusSilent()
+            refreshSyncHistory()
             showToast("账号已安全擦除")
             onDone()
         }
@@ -769,7 +696,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             withContext(Dispatchers.IO) { repo.pinAccount(accountId, pinned) }
             reloadAllUnlockedData()
-            refreshSyncStatusSilent()
+            refreshSyncHistory()
         }
     }
 
@@ -797,7 +724,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val iid = withContext(Dispatchers.IO) { repo.saveIdentity(draft) }
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 showToast("身份已保存")
                 onDone(iid)
             } catch (e: Exception) {
@@ -811,7 +738,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         runBusy("正在删除身份...") {
             withContext(Dispatchers.IO) { repo.deleteIdentity(identityId) }
             reloadAllUnlockedData()
-            refreshSyncStatusSilent()
+            refreshSyncHistory()
             showToast("身份已删除")
             onDone()
         }
@@ -822,7 +749,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             withContext(Dispatchers.IO) { repo.link(accountId, identityId) }
             reloadAllUnlockedData()
-            refreshSyncStatusSilent()
+            refreshSyncHistory()
         }
     }
 
@@ -831,7 +758,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             withContext(Dispatchers.IO) { repo.unlink(accountId, identityId) }
             reloadAllUnlockedData()
-            refreshSyncStatusSilent()
+            refreshSyncHistory()
         }
     }
 
@@ -841,7 +768,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val clean = withContext(Dispatchers.IO) { repo.createCategory(name) }
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 showToast("已新建分组「$clean」")
             } catch (e: Exception) {
                 showToast(e.message ?: "新建分组失败", isError = true)
@@ -856,7 +783,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 val updated = withContext(Dispatchers.IO) { repo.renameCategory(oldName, newName) }
                 if (categoryFilter == oldName) categoryFilter = newName.trim()
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 showToast("分组已改名（同步 $updated 个账号）")
             } catch (e: Exception) {
                 showToast(e.message ?: "重命名失败", isError = true)
@@ -871,7 +798,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 val moved = withContext(Dispatchers.IO) { repo.deleteCategory(name) }
                 if (categoryFilter == name) categoryFilter = ""
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 showToast("已移除分组「$name」，$moved 个账号已归回「未分类」")
             } catch (e: Exception) {
                 showToast(e.message ?: "删除分组失败", isError = true)
@@ -885,7 +812,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             try {
                 withContext(Dispatchers.IO) { repo.reorderCategories(order, uncategorizedIndex) }
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
             } catch (e: Exception) {
                 showToast(e.message ?: "保存排序失败", isError = true)
             }
@@ -901,7 +828,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 val cnt = withContext(Dispatchers.IO) { repo.batchSetCategory(ids, category) }
                 selectedAccountIds = emptySet()
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 val targetName = category.trim().ifEmpty { "未分类" }
                 showToast("已将 $cnt 个账号移至「$targetName」")
             } catch (e: Exception) {
@@ -931,7 +858,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 }
                 refreshPublicStatus()
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 showToast("设置已加密保存")
             } catch (e: Exception) {
                 showToast(e.message ?: "保存设置失败", isError = true)
@@ -1004,7 +931,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 if (oldFp.isNotEmpty()) quickUnlock.clearVaultBindings(oldFp)
                 refreshPublicStatus()
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 showToast("主密码已更新，重加密 $changed 条密码（手机快捷解锁需重新绑定）")
             } catch (e: Exception) {
                 showToast(e.message ?: "修改主密码失败", isError = true)
@@ -1012,288 +939,43 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // ---------- 高危二次验密（导出明文 JSON / 生成救援密钥） ----------
+    // ---------- 冷备导出／导入（单文件，物理隔离库外端侧状态） ----------
 
-    fun requestExportPlainJson(onReady: (String) -> Unit) {
-        touchActivity()
-        pendingExportCallback = onReady
-        stepUpRequest = PendingStepUpRequest(
-            action = StepUpAction.EXPORT_PLAIN_JSON,
-            title = "导出明文 JSON 备份（二次验密）",
-            description = "明文 JSON 包含所有账号密码与 2FA 密钥，请再次验证主密码或手机端 PIN。",
-        )
-    }
-
-    fun requestCreateKeyfile(onReady: (String) -> Unit) {
-        touchActivity()
-        pendingKeyfileCallback = onReady
-        stepUpRequest = PendingStepUpRequest(
-            action = StepUpAction.CREATE_KEYFILE,
-            title = "生成救援密钥（二次验密）",
-            description = "救援密钥可直接解锁或重设主密码，请再次验证主密码或手机端 PIN。",
-        )
-    }
-
-    fun submitStepUpVerification(passwordOrPin: String) {
-        val req = stepUpRequest ?: return
-        val wait = rateLimiter.check()
-        if (wait > 0) {
-            showToast("尝试次数过多，请 $wait 秒后再试", isError = true)
-            return
-        }
-        val curKey = repo.currentKeyCopy() ?: return
-        runBusy("正在二次验密...") {
-            try {
-                val verified = withContext(Dispatchers.Default) {
-                    var ok = false
-                    val fp = currentVaultFingerprint()
-                    if (quickCaps.pinEnrolledForVault) {
-                        try {
-                            val mk = quickUnlock.unlockWithDevicePin(fp, passwordOrPin)
-                            ok = VaultCrypto.constantTimeEquals(mk, curKey)
-                            mk.fill(0)
-                        } catch (_: Exception) {
-                        }
-                    }
-                    if (!ok) {
-                        val header = mapOf(
-                            "salt" to publicStatus.salt,
-                            "check" to publicStatus.check,
-                            "kdf_n" to publicStatus.kdfN.toString(),
-                        )
-                        val mk = VaultCrypto.verifyMasterPasswordForHeader(header, passwordOrPin)
-                        if (mk != null) {
-                            ok = VaultCrypto.constantTimeEquals(mk, curKey)
-                            mk.fill(0)
-                        }
-                    }
-                    ok
-                }
-                if (!verified) {
-                    val cd = rateLimiter.recordFailure()
-                    showToast(if (cd > 0) "验证失败，请 $cd 秒后再试" else "主密码或手机 PIN 不正确", isError = true)
-                    return@runBusy
-                }
-                rateLimiter.recordSuccess()
-                touchActivity()
-                stepUpRequest = null
-                when (req.action) {
-                    StepUpAction.EXPORT_PLAIN_JSON -> {
-                        val jsonText = withContext(Dispatchers.IO) { repo.exportPlainJson() }
-                        val cb = pendingExportCallback
-                        pendingExportCallback = null
-                        cb?.invoke(jsonText)
-                    }
-                    StepUpAction.CREATE_KEYFILE -> {
-                        val kf = withContext(Dispatchers.IO) { repo.createAndSaveKeyfile() }
-                        refreshPublicStatus()
-                        reloadAllUnlockedData()
-                        val cb = pendingKeyfileCallback
-                        pendingKeyfileCallback = null
-                        cb?.invoke(kf)
-                    }
-                }
-            } finally {
-                curKey.fill(0)
-            }
-        }
-    }
-
-    fun verifyStepUpWithBiometric(activity: FragmentActivity) {
-        val req = stepUpRequest ?: return
-        val curKey = repo.currentKeyCopy() ?: return
-        val fp = currentVaultFingerprint()
-        quickUnlock.unlockWithBiometric(activity, fp) { res ->
-            res.onSuccess { mk ->
-                val match = VaultCrypto.constantTimeEquals(mk, curKey)
-                mk.fill(0)
-                curKey.fill(0)
-                if (!match) {
-                    showToast("生物识别密钥与当前库不匹配", isError = true)
-                    return@onSuccess
-                }
-                rateLimiter.recordSuccess()
-                touchActivity()
-                stepUpRequest = null
-                runBusy("正在执行操作...") {
-                    when (req.action) {
-                        StepUpAction.EXPORT_PLAIN_JSON -> {
-                            val jsonText = withContext(Dispatchers.IO) { repo.exportPlainJson() }
-                            val cb = pendingExportCallback
-                            pendingExportCallback = null
-                            cb?.invoke(jsonText)
-                        }
-                        StepUpAction.CREATE_KEYFILE -> {
-                            val kf = withContext(Dispatchers.IO) { repo.createAndSaveKeyfile() }
-                            refreshPublicStatus()
-                            reloadAllUnlockedData()
-                            val cb = pendingKeyfileCallback
-                            pendingKeyfileCallback = null
-                            cb?.invoke(kf)
-                        }
-                    }
-                }
-            }.onFailure { err ->
-                curKey.fill(0)
-                showToast(err.message ?: "生物识别验证失败", isError = true)
-            }
-        }
-    }
-
-    fun disableKeyfile() {
-        touchActivity()
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { repo.disableKeyfile() }
-            refreshPublicStatus()
-            reloadAllUnlockedData()
-            showToast("已停用当前救援密钥")
-        }
-    }
-
-    fun importPlainJsonFromUri(uri: Uri) {
-        touchActivity()
-        runBusy("正在合并导入 JSON...") {
-            try {
-                val stats: PlainImportStats = withContext(Dispatchers.IO) {
-                    val raw = safSync.readTextFromUri(uri)
-                    repo.importPlainJson(raw, mode = "merge")
-                }
-                reloadAllUnlockedData()
-                refreshSyncStatusSilent()
-                showToast("导入完成：新增 ${stats.addedAccounts} 个账号，跳过 ${stats.skippedAccounts} 个重复账号")
-            } catch (e: Exception) {
-                showToast(e.message ?: "导入 JSON 失败", isError = true)
-            }
-        }
-    }
-
-    fun writeTextToSafUri(uri: Uri, text: String, label: String) {
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) { safSync.writeTextToUri(uri, text) }
-                showToast("已保存 $label")
-            } catch (e: Exception) {
-                showToast(e.message ?: "保存失败", isError = true)
-            }
-        }
-    }
-
-    fun writeEncryptedBackupToSafUri(uri: Uri) {
+    fun exportColdBackupToUri(uri: Uri) {
         touchActivity()
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    val bytes = repo.backupPwv1Bytes()
-                    safSync.writeBytesToUri(uri, bytes)
+                    coldBackup.writeBytesToUri(uri, coldBackup.exportEncryptedBytes(repo))
                 }
-                showToast("已导出加密库备份 (.db)")
+                showToast("已导出加密库（只含库本体，不含配对凭据）")
             } catch (e: Exception) {
-                showToast(e.message ?: "导出加密备份失败", isError = true)
+                showToast(e.message ?: "导出失败", isError = true)
             }
         }
     }
 
-    // ---------- SAF 手动跨端同步 ----------
-
-    fun bindSyncFile(uri: Uri) {
+    /** 冷备导入：留快照 → 换库 → 清基线 → 标冷备恢复；配对关系不动，下次同步走全量对照。 */
+    fun importColdBackup(uri: Uri) {
         touchActivity()
-        viewModelScope.launch {
+        runBusy("正在导入加密库...") {
             try {
-                withContext(Dispatchers.IO) { safSync.bindSyncFileUri(uri) }
-                refreshSyncStatusSilent()
-                showToast("已绑定同步文件")
-            } catch (e: Exception) {
-                showToast(e.message ?: "绑定失败", isError = true)
-            }
-        }
-    }
-
-    fun bindSyncDirectory(treeUri: Uri) {
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) { safSync.bindSyncDirectoryUri(treeUri) }
-                refreshSyncStatusSilent()
-                showToast("已绑定同步目录（pwgraph-sync.db）")
-            } catch (e: Exception) {
-                showToast(e.message ?: "绑定目录失败", isError = true)
-            }
-        }
-    }
-
-    fun clearSyncBinding() {
-        safSync.clearSyncTarget()
-        syncStatus = SyncStatusInfo("", "", SyncRelation.UNCONFIGURED, false, null, null)
-        showToast("已解除同步绑定")
-    }
-
-    fun refreshSyncStatus() {
-        touchActivity()
-        viewModelScope.launch {
-            refreshSyncStatusSilent()
-            showToast("已刷新同步新鲜度")
-        }
-    }
-
-    private suspend fun refreshSyncStatusSilent() {
-        val key = repo.currentKeyCopy() ?: return
-        try {
-            val st = withContext(Dispatchers.IO) { safSync.checkSyncStatus(repo, key) }
-            val hist = withContext(Dispatchers.IO) { safSync.listHistorySnapshots() }
-            syncStatus = st
-            syncHistory = hist
-        } finally {
-            key.fill(0)
-        }
-    }
-
-    fun pushToSync(force: Boolean = false, onConflict: (SyncConflictException) -> Unit = {}) {
-        touchActivity()
-        val key = repo.currentKeyCopy() ?: return
-        runBusy("正在推送到同步文件...") {
-            try {
-                val st = withContext(Dispatchers.IO) { safSync.pushToSyncTarget(repo, key, force = force) }
-                syncStatus = st
-                syncHistory = withContext(Dispatchers.IO) { safSync.listHistorySnapshots() }
-                showToast(if (st.relation == SyncRelation.IN_SYNC) "同步推送成功（两端已对齐）" else "推送完成")
-            } catch (conflict: SyncConflictException) {
-                syncStatus = conflict.status
-                onConflict(conflict)
-            } catch (e: Exception) {
-                showToast(e.message ?: "推送失败", isError = true)
-            } finally {
-                key.fill(0)
-            }
-        }
-    }
-
-    fun pullFromSync(
-        cloudPassword: String? = null,
-        force: Boolean = false,
-        onConflict: (SyncConflictException) -> Unit = {},
-    ) {
-        touchActivity()
-        val key = repo.currentKeyCopy() ?: return
-        runBusy("正在从同步文件拉取恢复...") {
-            try {
-                val (st, newKey) = withContext(Dispatchers.IO) {
-                    safSync.pullFromSyncTarget(repo, key, cloudPassword = cloudPassword, force = force)
+                val res = withContext(Dispatchers.IO) {
+                    coldBackup.importFromUri(uri, repo, syncState)
                 }
-                newKey.fill(0)
-                syncStatus = st
                 refreshPublicStatus()
-                reloadAllUnlockedData()
-                syncHistory = withContext(Dispatchers.IO) { safSync.listHistorySnapshots() }
-                showToast("已从同步文件拉取最新库")
-            } catch (conflict: SyncConflictException) {
-                syncStatus = conflict.status
-                onConflict(conflict)
+                refreshSyncHistory()
+                lockVault("已导入加密库，请用这份库的主密码解锁一次")
+                showToast("导入完成（${res.bytes / 1024} KB），已保留一份导入前快照")
             } catch (e: Exception) {
-                showToast(e.message ?: "拉取恢复失败", isError = true)
-            } finally {
-                key.fill(0)
+                gateError = e.message ?: "导入加密库失败"
+                showToast(e.message ?: "导入加密库失败", isError = true)
             }
         }
+    }
+
+    private fun refreshSyncHistory() {
+        syncHistory = coldBackup.listHistorySnapshots()
     }
 
     fun rollbackHistorySnapshot(file: File) {
@@ -1301,11 +983,11 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         val key = repo.currentKeyCopy() ?: return
         runBusy("正在从快照恢复...") {
             try {
-                val newKey = withContext(Dispatchers.IO) { safSync.restoreHistorySnapshot(repo, key, file) }
+                val newKey = withContext(Dispatchers.IO) { coldBackup.restoreHistorySnapshot(repo, key, file) }
                 newKey.fill(0)
                 refreshPublicStatus()
                 reloadAllUnlockedData()
-                refreshSyncStatusSilent()
+                refreshSyncHistory()
                 showToast("已回滚到历史快照 ${file.name}")
             } catch (e: Exception) {
                 showToast(e.message ?: "快照恢复失败", isError = true)
@@ -1313,6 +995,189 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 key.fill(0)
             }
         }
+    }
+
+    // ---------- 局域网同步（M5-C 界面层） ----------
+
+    private val syncClient = SyncClient(
+        repo, syncState, coldBackup.getVaultFile(),
+        java.io.File(application.filesDir, "sync_snapshots"),
+    )
+    val mdns = MdnsDiscovery(application)
+
+    /** 跨世代要密码时，同步线程在这里等；界面提交或取消后放行。 */
+    private val syncPasswordQueue = java.util.concurrent.ArrayBlockingQueue<String?>(1)
+
+    var lanSync by mutableStateOf(LanSyncUiState())
+        private set
+    var syncPasswordPrompt by mutableStateOf<LanSyncPasswordPrompt?>(null)
+        private set
+
+    /** 同步页是否打开（解锁后整页接管界面）。 */
+    var showSyncScreen by mutableStateOf(false)
+
+    private fun onMain(block: () -> Unit) {
+        viewModelScope.launch(Dispatchers.Main.immediate) { block() }
+    }
+
+    private val syncCallbacks = object : SyncCallbacks {
+        override fun onSasGenerated(sasCode: String, pcDeviceSummary: String) {
+            onMain { lanSync = lanSync.copy(sas = sasCode, pcSummary = pcDeviceSummary) }
+        }
+
+        override fun onStageChanged(stage: String, detail: String) {
+            onMain { lanSync = lanSync.copy(stage = stage, stageDetail = detail) }
+        }
+
+        override fun onRequireNewMasterPassword(headerParams: Map<String, String>): String? {
+            onMain {
+                syncPasswordPrompt = LanSyncPasswordPrompt(
+                    salt = headerParams["salt"] ?: "",
+                    kdfN = headerParams["kdf_n"] ?: "",
+                )
+            }
+            val pw = syncPasswordQueue.poll(10, java.util.concurrent.TimeUnit.MINUTES)
+            onMain { syncPasswordPrompt = null }
+            return pw
+        }
+    }
+
+    /** 读一次已配对信息与上次同步落点（页面进入时调用）。 */
+    fun refreshSyncInfo() {
+        val st = syncState.loadState()
+        lanSync = lanSync.copy(
+            paired = syncState.peerCertSha256() != null,
+            peerDeviceId = syncState.peerDeviceId(),
+            endpoint = if (st.lastIp.isEmpty()) "" else "${st.lastIp}:${st.lastPort}",
+            coldRestorePending = st.coldRestorePending,
+        )
+    }
+
+    /** 扫到的二维码文本交给这里：先解析，再走配对。 */
+    fun pairWithQrText(text: String) {
+        if (!isUnlocked) {
+            showToast("先解锁密码库再配对", isError = true)
+            return
+        }
+        val qr = try {
+            QrPayload.parse(text)
+        } catch (e: Exception) {
+            showToast(e.message ?: "二维码内容不是配对码", isError = true)
+            return
+        }
+        // 已经配对过：这张码只当「电脑现在的地址」用，不能凭它改配对关系
+        val paired = syncState.peerCertSha256()
+        if (paired != null) {
+            if (paired != qr.pcCertSha256) {
+                showToast("这张码不是已配对的那台电脑", isError = true)
+                return
+            }
+            val host = qr.ips.firstOrNull() ?: ""
+            if (host.isEmpty()) {
+                showToast("二维码里没有可用地址", isError = true)
+                return
+            }
+            startLanSync(host = host, port = qr.port, useMdns = false)
+            return
+        }
+        if (lanSync.running) return
+        lanSync = lanSync.copy(running = true, stage = "pairing", stageDetail = "正在向电脑申请配对",
+            sas = "", error = null)
+        syncPasswordQueue.clear()
+        viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { syncClient.pair(qr, syncCallbacks) }
+                lanSync = lanSync.copy(running = false, stage = "paired",
+                    stageDetail = "配对完成，接着做第一次同步", sas = res.sas)
+                refreshSyncInfo()
+                // 配对完成立刻衔接首次同步：手机空库会被电脑主库接管
+                startLanSyncInternal()
+            } catch (e: Exception) {
+                lanSync = lanSync.copy(running = false, stage = "error",
+                    error = e.message ?: "配对失败")
+            }
+        }
+    }
+
+    /** 手动输地址 / USB 直连（127.0.0.1:47821）走这里。 */
+    fun startLanSync(host: String = "", port: Int = 0, usbMode: Boolean = false,
+                     useMdns: Boolean = true) {
+        if (!isUnlocked) {
+            showToast("先解锁密码库再同步", isError = true)
+            return
+        }
+        if (lanSync.running) return
+        lanSync = lanSync.copy(running = true, stage = "connecting", stageDetail = "准备连接",
+            sas = "", error = null)
+        syncPasswordQueue.clear()
+        viewModelScope.launch {
+            try {
+                val extra = mutableListOf<SyncEndpoint>()
+                if (host.isNotBlank() && port > 0) extra.add(SyncEndpoint(host.trim(), port))
+                if (usbMode) extra.add(SyncEndpoint("127.0.0.1", 47821))
+                if (useMdns && !usbMode) {
+                    lanSync = lanSync.copy(stageDetail = "正在局域网里找电脑…")
+                    val found = withContext(Dispatchers.IO) { mdns.discover() }
+                    found.forEach { (h, p) -> extra.add(SyncEndpoint(h, p)) }
+                    if (found.isEmpty()) {
+                        lanSync = lanSync.copy(stageDetail = "局域网里没找到，改用记忆的地址")
+                    }
+                }
+                val res = withContext(Dispatchers.IO) {
+                    syncClient.sync(syncCallbacks, 180_000, extra)
+                }
+                lanSync = lanSync.copy(
+                    running = false, stage = "done",
+                    stageDetail = if (res.route == "in_sync") "两端已经一致" else "同步完成",
+                    error = null,
+                )
+                refreshSyncInfo()
+                refreshPublicStatus()
+                reloadAllUnlockedData()
+            } catch (e: Exception) {
+                lanSync = lanSync.copy(running = false, stage = "error",
+                    error = e.message ?: "同步失败")
+            }
+        }
+    }
+
+    private fun startLanSyncInternal() {
+        viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { syncClient.sync(syncCallbacks, 180_000) }
+                lanSync = lanSync.copy(running = false, stage = "done",
+                    stageDetail = if (res.route == "in_sync") "两端已经一致" else "同步完成")
+                refreshSyncInfo()
+                refreshPublicStatus()
+                reloadAllUnlockedData()
+            } catch (e: Exception) {
+                lanSync = lanSync.copy(running = false, stage = "error",
+                    error = e.message ?: "首次同步失败")
+            }
+        }
+    }
+
+    /** 用户在跨世代弹框里输密码（null = 取消）。 */
+    fun submitSyncPassword(password: String?) {
+        syncPasswordQueue.offer(password)
+    }
+
+    fun cancelLanSync() {
+        syncClient.cancel()
+        syncPasswordQueue.offer(null)
+        lanSync = lanSync.copy(running = false, stage = "error", error = "已取消本次同步")
+    }
+
+    /** 解除配对：清掉对端证书与配对密钥，同步状态一并作废。 */
+    fun unpair() {
+        touchActivity()
+        syncState.clearPeer()
+        syncState.clearPairKey()
+        syncState.saveState(syncState.loadState().copy(
+            lastSyncId = "", lastSyncRev = 0, lastIp = "", lastPort = 0))
+        refreshSyncInfo()
+        lanSync = lanSync.copy(stage = "", stageDetail = "", error = null, sas = "")
+        showToast("已解除配对")
     }
 
     fun jumpToAccountInGraph(accountId: Long) {
@@ -1352,6 +1217,26 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         super.onCleared()
     }
 }
+
+/** 局域网同步的界面状态：页面只读这一份，不在 Compose 里另外存一份。 */
+data class LanSyncUiState(
+    val running: Boolean = false,
+    val stage: String = "",
+    val stageDetail: String = "",
+    val sas: String = "",
+    val pcSummary: String = "",
+    val error: String? = null,
+    val paired: Boolean = false,
+    val peerDeviceId: String = "",
+    val endpoint: String = "",
+    val coldRestorePending: Boolean = false,
+)
+
+/** 跨世代时向用户要电脑新主密码的提示（界面据此弹框）。 */
+data class LanSyncPasswordPrompt(
+    val salt: String = "",
+    val kdfN: String = "",
+)
 
 data class AccountFullDetail(
     val password: String,

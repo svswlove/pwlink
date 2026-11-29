@@ -24,7 +24,6 @@ import com.pwgraph.android.core.model.PrivacyMaskConfig
 import com.pwgraph.android.core.model.PrivacyMaskFields
 import com.pwgraph.android.core.model.ReusedGroup
 import com.pwgraph.android.core.model.StoredTotpAccount
-import com.pwgraph.android.core.model.SyncRelation
 import com.pwgraph.android.core.model.VaultPublicStatus
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.core.model.VaultSummaryInfo
@@ -189,29 +188,6 @@ class VaultRepository(
                 }
                 return summarizeSession(tmp) to matchedKey
             }
-        }
-
-        fun compareFreshness(local: VaultSummaryInfo, cloud: VaultSummaryInfo): SyncRelation {
-            val lId = local.editId
-            val cId = cloud.editId
-            val lRev = local.rev
-            val cRev = cloud.rev
-            if (lId.isNotEmpty() && cId.isNotEmpty() && lId == cId) {
-                return SyncRelation.IN_SYNC
-            }
-            if (lId.isEmpty() && cId.isEmpty()) {
-                return if (local.contentHash == cloud.contentHash) SyncRelation.IN_SYNC else SyncRelation.DIVERGED
-            }
-            if (cId.isNotEmpty() && cId in local.editHistory && lRev > cRev) {
-                return SyncRelation.LOCAL_NEWER
-            }
-            if (lId.isNotEmpty() && lId in cloud.editHistory && cRev > lRev) {
-                return SyncRelation.CLOUD_NEWER
-            }
-            if ((cId.isEmpty() || lId.isEmpty()) && local.contentHash == cloud.contentHash) {
-                return SyncRelation.IN_SYNC
-            }
-            return SyncRelation.DIVERGED
         }
 
         private fun summarizeSession(session: SqlSession): VaultSummaryInfo {
