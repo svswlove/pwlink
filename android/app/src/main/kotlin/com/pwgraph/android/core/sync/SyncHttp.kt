@@ -47,6 +47,9 @@ class SyncHttp(
         val conn = url.openConnection() as HttpsURLConnection
         SyncTls.applyTo(conn, ctx)
         conn.requestMethod = method
+        // 服务端是「一条连接一把钥匙」的设计：客户端不得复用到对端的第二条连接上。
+        // 每次都明确关连接，宁可多一次握手，也不要让对端卡在 409 busy。
+        conn.setRequestProperty("Connection", "close")
         conn.connectTimeout = connectTimeoutMs
         conn.readTimeout = readTimeout
         conn.instanceFollowRedirects = false

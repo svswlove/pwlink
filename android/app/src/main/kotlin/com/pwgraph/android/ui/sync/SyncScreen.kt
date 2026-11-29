@@ -91,6 +91,7 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
     var showManual by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
     var confirmUnpair by remember { mutableStateOf(false) }
+    var showPasteCode by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
     LaunchedEffect(Unit) { vm.refreshSyncInfo() }
@@ -191,10 +192,10 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
                             Text("扫电脑屏幕上的二维码")
                         }
                         OutlinedButton(
-                            onClick = { showManual = true },
+                            onClick = { showPasteCode = true },
                             modifier = Modifier.fillMaxWidth(),
                             enabled = !st.running,
-                        ) { Text("手动输入 IP 与端口") }
+                        ) { Text("粘贴配对码（相机扫不出时用）") }
                     }
                 }
             }
@@ -319,6 +320,39 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
                 ) { Text("连接") }
             },
             dismissButton = { TextButton(onClick = { showManual = false }) { Text("取消") } },
+        )
+    }
+
+    if (showPasteCode) {
+        var code by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPasteCode = false },
+            title = { Text("粘贴电脑上的配对码") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "把电脑同步面板里那串以 { 开头的文本原样粘进来，效果与扫码完全一样（同样会核对 6 位数字）。",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        code, { code = it },
+                        label = { Text("配对码") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPasteCode = false
+                        vm.pairWithQrText(code.trim())
+                    },
+                    enabled = code.trim().startsWith("{"),
+                ) { Text("开始配对") }
+            },
+            dismissButton = { TextButton(onClick = { showPasteCode = false }) { Text("取消") } },
         )
     }
 

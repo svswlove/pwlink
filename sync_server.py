@@ -81,7 +81,26 @@ def is_private_ip(host: str) -> bool:
 
 
 def local_ipv4_addresses() -> list[str]:
-    """列出本机可用于配对的私网 IPv4：剔除回环、未指定与 169.254 这类自分配地址。"""
+    """列出本机可用于配对的私网 IPv4：剔除回环、未指定与 169.254 这类自分配地址。
+
+    顺序跟着 sync_mdns 走：物理网卡地址在前，虚拟网卡 / VPN 地址在后。
+    手机拿到二维码后是直接拿第一条地址去连的（安卓端 qr.ips.firstOrNull），
+    把 tun 地址排在前面会让配对必然失败。
+    """
+    ordered = list(sync_mdns._local_ipv4())
+    out: list[str] = []
+    for addr in ordered:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
+            continue
+        if ip.is_private and addr not in out:
+            out.append(addr)
+    if out:
+        return out
+
     found: set[str] = set()
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
@@ -98,7 +117,6 @@ def local_ipv4_addresses() -> list[str]:
     except OSError:
         pass
 
-    out = []
     for addr in sorted(found):
         try:
             ip = ipaddress.ip_address(addr)
@@ -164,7 +182,8 @@ class _SyncHTTPServer(ThreadingHTTPServer):
             except OSError:
                 pass
             raise OSError(f"tls handshake failed: {exc}") from exc
-        tls_sock.settimeout(None)
+        tls_sock.settimeout(60)   # 单会话设计下，空闲长连接必须死：否则一条祽掉的 keep-alive
+        # 会永久占着唯一会话位，后面对端永远收到 409 busy（真机上手机被系统杀掉就是这个场景）
         return tls_sock, addr
 
     def process_request(self, request, client_address):
@@ -780,7 +799,23 @@ class SyncServer:
             self._pair = None
         self._reset_failures()
         self._set_stage("paired", "配对完成")
+        # 配对完立刻切回同步模式（同一个端口）：手机那边是无缝衔接首次同步的，
+        # 电脑还死在「等扫码」上就会直接回 wrong_mode——那一步不该让用户手动点。
+        threading.Thread(target=self._switch_to_sync_after_pair, daemon=True).start()
         return 200, {"ok": True, "pc_device_id": self._store.ensure_device_id()}
+
+    def _switch_to_sync_after_pair(self):
+        """等这一轮响应发完再重启服务：不能在处理请求的同一连接里 shutdown。"""
+        time.sleep(1.0)
+        try:
+            if self._mode != MODE_PAIRING or not self._store.peer():
+                return
+            port = self._port
+            self.stop()
+            self.start(MODE_SYNC, port=port)
+        except Exception as exc:      # noqa: BLE001
+            traceback.print_exc()
+            self.note_failure("mode_switch", f"配对后切同步模式失败：{exc}")
 
     # ------------------------------------------------------------------
     # 同步：握手

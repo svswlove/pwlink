@@ -208,7 +208,13 @@ class SyncClient(
                     "正在连接 ${ep.host}:${ep.port}" + if (idx > 0) "（第 ${idx + 1} 个地址）" else "")
             }
             try {
-                return syncAt(ep, ctx, callbacks, masterKey, pairKey, ident, peerSha, maxWaitMs)
+                val res = syncAt(ep, ctx, callbacks, masterKey, pairKey, ident, peerSha, maxWaitMs)
+                // 记住这次真正用上的地址：靠 mDNS 找回来的场景下，记忆里的旧地址多半已经失效，
+                // 不刷新的话每轮同步都要先白连一次。
+                runCatching {
+                    state.saveState(state.loadState().copy(lastIp = ep.host, lastPort = ep.port))
+                }
+                return res
             } catch (e: ConnectFailure) {
                 lastErr = e.cause ?: e          // 只是连不上，换下一个地址
             }

@@ -45,6 +45,7 @@ import com.pwgraph.android.platform.MdnsDiscovery
 import com.pwgraph.android.core.sync.QrPayload
 import com.pwgraph.android.core.sync.SyncCallbacks
 import com.pwgraph.android.core.sync.SyncClient
+import com.pwgraph.android.core.sync.SyncRemoteException
 import com.pwgraph.android.core.sync.SyncEndpoint
 import com.pwgraph.android.platform.SecureClipboardController
 import com.pwgraph.android.platform.SyncHistoryEntry
@@ -1042,6 +1043,20 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /** 界面要能说清失败原因：异常消息为空时补上类型名，别让用户看到一片空白。 */
+    private fun describeError(e: Throwable, fallback: String): String {
+        val detail = when (e) {
+            is SyncRemoteException -> "${e.code}: ${e.message ?: ""}"
+            else -> e.message ?: ""
+        }.takeIf { it.isNotBlank() }
+        if (detail != null) return detail
+        // 消息为空时把整条异常链摊开：宁可在界面上丑一行，也不能让用户看着「没成功」干瞪眼
+        val chain = generateSequence(e) { it.cause }
+            .take(3)
+            .joinToString(" <- ") { "${it.javaClass.simpleName}(${it.message ?: ""})" }
+        return "$fallback：$chain"
+    }
+
     /** 读一次已配对信息与上次同步落点（页面进入时调用）。 */
     fun refreshSyncInfo() {
         val st = syncState.loadState()
@@ -1094,7 +1109,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 startLanSyncInternal()
             } catch (e: Exception) {
                 lanSync = lanSync.copy(running = false, stage = "error",
-                    error = e.message ?: "配对失败")
+                    error = describeError(e, "配对失败"))
             }
         }
     }
@@ -1136,7 +1151,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 reloadAllUnlockedData()
             } catch (e: Exception) {
                 lanSync = lanSync.copy(running = false, stage = "error",
-                    error = e.message ?: "同步失败")
+                    error = describeError(e, "同步失败"))
             }
         }
     }
@@ -1152,7 +1167,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 reloadAllUnlockedData()
             } catch (e: Exception) {
                 lanSync = lanSync.copy(running = false, stage = "error",
-                    error = e.message ?: "首次同步失败")
+                    error = describeError(e, "首次同步失败"))
             }
         }
     }

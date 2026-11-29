@@ -76,6 +76,47 @@ def _record(name: str, rtype: int, rdata: bytes, ttl: int = 120,
 
 
 def _local_ipv4() -> list[str]:
+    """返回本机可广播的 IPv4，物理网卡地址排在前面。
+
+    顺序很重要：安卓 NsdManager 解析 SRV 后往往只取第一条 A 记录去连。装了 VPN /
+    虚拟网卡时，默认路由常指向 tun（如 singbox_tun 172.18.0.1），那个地址手机根本连不上，
+    所以虚拟网卡的地址一律排到后面，并且不参与首条。
+    """
+    virtual_hints = (
+        "tun", "tap", "vpn", "wireguard", "tailscale", "zerotier", "docker", "veth",
+        "hyper-v", "vmware", "virtualbox", "wsl", "loopback", "bluetooth", "蓝牙",
+    )
+    physical: list[str] = []
+    virtual: list[str] = []
+    try:
+        import psutil   # 可选依赖：拿不到网卡名就退回老逻辑
+    except Exception:
+        psutil = None
+    if psutil is not None:
+        try:
+            stats = psutil.net_if_stats()
+            for name, addrs in psutil.net_if_addrs().items():
+                st = stats.get(name)
+                if st is not None and not st.isup:
+                    continue
+                low = name.lower()
+                is_virtual = any(h in low for h in virtual_hints)
+                for a in addrs:
+                    if getattr(a, "family", None) != socket.AF_INET:
+                        continue
+                    ip = str(a.address or "")
+                    if not ip or ip.startswith("127.") or ip.startswith("169.254."):
+                        continue
+                    if not _is_private(ip):
+                        continue
+                    bucket = virtual if is_virtual else physical
+                    if ip not in physical and ip not in virtual:
+                        bucket.append(ip)
+        except Exception:
+            physical, virtual = [], []
+    if physical or virtual:
+        return physical + virtual
+
     out: list[str] = []
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -159,8 +200,20 @@ class MdnsAdvertiser:
             except (AttributeError, OSError):
                 pass
             sock.bind(("", MDNS_PORT))
-            group = socket.inet_aton(MDNS_ADDR) + struct.pack("!I", 0)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group)
+            group = socket.inet_aton(MDNS_ADDR)
+            # 每个本机地址都加入一次组播：多网卡（含 VPN / 虚拟网卡）时，只在默认网卡加入
+            # 会漏收局域网那一路的查询，而应答又会从默认网卡出去，对方永远收不到。
+            joined = 0
+            for ip in (self.ips or []):
+                try:
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                    group + socket.inet_aton(ip))
+                    joined += 1
+                except OSError:
+                    continue
+            if not joined:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                group + struct.pack("!I", 0))
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
             sock.settimeout(0.5)
             self._sock = sock
@@ -185,6 +238,31 @@ class MdnsAdvertiser:
             self._thread = None
 
     # ---------- 内部 ----------
+    def _send_all(self, sock, payload: bytes):
+        """按每个本机地址各发一次组播。
+
+        只发一次的话，内核按路由表挑默认网卡（装了 VPN / 虚拟机常是虚拟网卡），
+        局域网那头的手机就永远收不到应答。多发的几份由 mDNS 对端去重，不影响正确性。
+        """
+        targets = [ip for ip in (self.ips or []) if ip]
+        sent_any = False
+        for ip in targets:
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                                socket.inet_aton(ip))
+            except Exception:
+                continue
+            try:
+                sock.sendto(payload, (MDNS_ADDR, MDNS_PORT))
+                sent_any = True
+            except Exception:
+                continue
+        if not sent_any:
+            try:
+                sock.sendto(payload, (MDNS_ADDR, MDNS_PORT))
+            except Exception:
+                pass
+
     def _announce(self):
         # 开机主动喊两次：有些系统不会立刻来问
         for _ in range(2):
@@ -192,7 +270,7 @@ class MdnsAdvertiser:
                 return
             try:
                 if self._sock is not None:
-                    self._sock.sendto(self._response(self._answers()), (MDNS_ADDR, MDNS_PORT))
+                    self._send_all(self._sock, self._response(self._answers()))
             except Exception:
                 pass
             time.sleep(1.0)
@@ -232,7 +310,4 @@ class MdnsAdvertiser:
         if not hit:
             return
         # 只应答，不转发别人的应答（简化：不看 answer 段）
-        try:
-            sock.sendto(self._response(self._answers()), (MDNS_ADDR, MDNS_PORT))
-        except Exception:
-            pass
+        self._send_all(sock, self._response(self._answers()))
