@@ -230,10 +230,14 @@ class QRCode:
                 self._set(i, 6, i % 2 == 0)
 
         # 校正图形
+        # 注意：跳过的条件是「与定位图形重叠」，不是「已被占位」。
+        # 校正图形会与定时图形相交（例如 v7 的中心 (6,22) 就在第 6 行上），
+        # 标准要求校正图形覆盖定时图形；按 reserved 位来跳会把这些图案全漏掉，
+        # 扫码器找不到定位图就整个解不出来。
         pos = _ALIGN[self.version]
         for r0 in pos:
             for c0 in pos:
-                if self._reserved[r0][c0]:
+                if self._overlaps_finder(r0, c0):
                     continue
                 for dr in range(-2, 3):
                     for dc in range(-2, 3):
@@ -255,6 +259,13 @@ class QRCode:
                 for j in range(3):
                     self._reserved[i][self.size - 11 + j] = True
                     self._reserved[self.size - 11 + j][i] = True
+
+    def _overlaps_finder(self, r: int, c: int) -> bool:
+        """校正图形的中心是否落在三个定位图形（含分隔符）的区域里。"""
+        size = self.size
+        return ((r <= 7 and c <= 7) or
+                (r <= 7 and c >= size - 8) or
+                (r >= size - 8 and c <= 7))
 
     def _place_data(self, codewords: list[int]):
         bits: list[int] = []
@@ -383,9 +394,10 @@ class QRCode:
 
     def _draw_version(self):
         bits = _version_bits(self.version)
-        seq = [(bits >> i) & 1 for i in range(17, -1, -1)]
+        # 位序：位置 i 放 bit i（从最低位起），不是从最高位。
+        # 倒过来写的话自己解自己照样对（自洽），但标准扫码器对不上整块版本信息，直接不认。
         for i in range(18):
-            bit = bool(seq[i])
+            bit = bool((bits >> i) & 1)
             r = i // 3
             c = i % 3
             self._set(r, self.size - 11 + c, bit)

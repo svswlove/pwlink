@@ -193,3 +193,50 @@ def test_mask_choice_is_deterministic():
     b = qr.QRCode("stable-content-123")
     assert a.mask == b.mask
     assert a.modules == b.modules
+
+def _force_version(v: int) -> "qr.QRCode":
+    """用刚好超过前一版容量的内容，逼编码器选到目标版本。"""
+    n = 1 if v == 1 else qr.QRCode._capacity_bytes(v - 1, "M") + 1
+    q = qr.QRCode("x" * n)
+    assert q.version == v, f"期望版本 {v}，实际 {q.version}"
+    return q
+
+
+@pytest.mark.parametrize("version", [2, 5, 7, 8])
+def test_alignment_patterns_exist_where_standard_requires(version):
+    """校正图形必须按标准位置画出来——包括与定时图形相交的那些。
+
+    这是上一版真实翻车点：用「该位置是否已被占位」来判断跳过，结果把所有
+    落在第 6 行/第 6 列上的校正图形全漏掉了，扫码器找不到定位图就整个解不出。
+    """
+    q = _force_version(version)
+    checked = 0
+    for r0 in qr._ALIGN[version]:
+        for c0 in qr._ALIGN[version]:
+            if q._overlaps_finder(r0, c0):
+                continue
+            checked += 1
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    expect = max(abs(dr), abs(dc)) != 1
+                    assert q.modules[r0 + dr][c0 + dc] == expect,                         f"v{version} 的校正图形中心 ({r0},{c0}) 偏移 ({dr},{dc}) 不对"
+    assert checked > 0, "该版本应该有校正图形"
+
+
+@pytest.mark.parametrize("version", [7, 8])
+def test_version_info_matches_standard_bit_order(version):
+    """版本信息必须低位在前——倒序写自己解自己对，但标准扫码器不认。"""
+    q = _force_version(version)
+    got = 0
+    for i in range(18):
+        r, c = i // 3, q.size - 11 + i % 3
+        if q.modules[r][c]:
+            got |= 1 << i
+    assert got == qr._version_bits(version),         f"版本信息读回 0x{got:05X}，应为 0x{qr._version_bits(version):05X}"
+    # 另一份拷贝（左下角）也要一致
+    got2 = 0
+    for i in range(18):
+        r, c = q.size - 11 + i % 3, i // 3
+        if q.modules[r][c]:
+            got2 |= 1 << i
+    assert got2 == got

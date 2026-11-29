@@ -121,6 +121,29 @@ def main(argv=None) -> int:
                 st = server.console_state()
                 _out("OK", st.get("accounts", 0))
                 continue
+            if cmd == "LOCK":
+                server.stop()
+                repo.close_vault()
+                _out("OK locked")
+                continue
+            if cmd == "SETPASS":
+                # SETPASS <username> <new password>：模拟电脑端改了一个账号的密码
+                bits = rest.split(" ", 1)
+                username, new_pw = bits[0], (bits[1] if len(bits) > 1 else "")
+                with repo.connect() as con:
+                    row = con.execute("SELECT * FROM accounts WHERE username=?",
+                                      (username,)).fetchone()
+                if not row:
+                    _out("ERR no_such_account")
+                    continue
+                repo.save_account(server._master_key(), {
+                    "id": row["id"], "platform": row["platform"],
+                    "username": row["username"], "url": row["url"] or "",
+                    "category": row["category"] or "", "note": row["note"] or "",
+                    "password": new_pw,
+                })
+                _out("OK")
+                continue
             if cmd == "QR":
                 # 把手机扫码需要的东西直接给测试，不用真去扫屏幕
                 qr = server.qr_payload()

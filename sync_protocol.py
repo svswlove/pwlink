@@ -591,6 +591,28 @@ def _align_field(dst: View, src: View, entity: str, conflict: dict, field: str):
         setattr(dst_item, field, getattr(src_item, field))
 
 
+
+def _upsert_op(entity: str, conflict: dict, item, source: str) -> dict | None:
+    """把「裁决保留」的实体变成一条真正的写入操作，否则它只活在结果视图里、落不了库。"""
+    uid = str(conflict.get("uid") or "")
+    if entity == "account":
+        return {"op": "upsert_account", "uid": uid, "source": source, "values": item.values()}
+    if entity == "identity":
+        return {"op": "upsert_identity", "uid": uid, "source": source, "values": item.values()}
+    if entity == "category":
+        return {"op": "upsert_category", "uid": uid, "source": source,
+                "values": {"name": item.name, "sort_order": item.sort_order}}
+    if entity == "link":
+        return {"op": "upsert_link", "uid": uid, "source": source,
+                "account_uid": item.account_uid, "identity_uid": item.identity_uid,
+                "relation": item.relation}
+    if entity == "history":
+        return {"op": "append_history", "uid": uid, "account_uid": item.account_uid,
+                "source": source, "password_enc": item.password_enc,
+                "password_fp": item.password_fp, "changed_at": item.changed_at}
+    return None
+
+
 def apply_resolutions(local: View, remote: View, plan: dict,
                       choices: dict) -> tuple[View, View, list]:
     """把用户选定的每一条裁决预先落到两端视图上，返回（新 local, 新 remote, 追加操作）。
@@ -630,16 +652,20 @@ def apply_resolutions(local: View, remote: View, plan: dict,
         if kind == "presence":
             only = conflict.get("only_in")
             if raw == "keep":
-                if only == "local":
-                    item = _fetch(local2, entity, conflict)
-                    if item is not None:
-                        _put(remote2, entity, conflict, item.copy())
-                elif only == "remote":
-                    item = _fetch(remote2, entity, conflict)
-                    if item is not None:
-                        _put(local2, entity, conflict, item.copy())
+                # 保留 = 让它真正落到两边：补到另一端视图（这样重跑计划不再判成单边存在），
+                # 同时显式排一条写入操作——补视图后合并引擎会以为两端已经一致、
+                # 于是不产生任何 op，而真实库里那边其实没有，落盘摘要就对不上。
+                src_view, dst_view = (local2, remote2) if only == "local" else (remote2, local2)
+                item = _fetch(src_view, entity, conflict)
+                if item is not None:
+                    _put(dst_view, entity, conflict, item.copy())
+                    op = _upsert_op(entity, conflict, item,
+                                    "local" if only == "local" else "remote")
+                    if op:
+                        extra_ops.append(op)
             elif raw == "drop":
-                _drop(local2 if only == "local" else remote2, entity, conflict)
+                _drop(local2, entity, conflict)
+                _drop(remote2, entity, conflict)
             else:
                 raise ProtocolError(f"单边存在的裁决只能是 keep 或 drop，收到 {raw!r}",
                                     "bad_choice")

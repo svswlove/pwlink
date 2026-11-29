@@ -49,6 +49,16 @@ MAX_FAILURES = 5
 DEFAULT_IDLE = 300.0
 _TLS_HANDSHAKE_TIMEOUT = 15.0
 
+# 固定高位端口：端口一变，手机的 adb reverse 映射与旧地址全部作废。
+# 从 47821 起撞上别的程序就往后顺延，全被占才交给系统随机分配。
+DEFAULT_PORT = 47821
+_PORT_SCAN = 20
+# 等裁决的阶段不该被「空闲 5 分钟」误杀：人还在看，只是没在操作。
+_HOLD_STAGES = frozenset({
+    "waiting_conflicts", "waiting_decision", "resolved_waiting_phone", "waiting_ack",
+})
+_HOLD_MAX = 1800.0
+
 
 # ---------------------------------------------------------------------------
 # 网络辅助
@@ -423,7 +433,7 @@ class SyncServer:
         self._mode = mode
         self._reset_failures()
 
-        httpd = _SyncHTTPServer((self._bind, port or self._port or 0), _Handler, self, ctx)
+        httpd = _SyncHTTPServer((self._bind, self._resolve_port(port)), _Handler, self, ctx)
         self._httpd = httpd
         self._port = httpd.server_address[1]
         self._last_activity = time.time()
@@ -471,9 +481,46 @@ class SyncServer:
             time.sleep(1.0)
             if self._httpd is None:
                 return
-            if time.time() - self._last_activity > self._idle_timeout:
+            idle_for = time.time() - self._last_activity
+            if self._stage in _HOLD_STAGES:
+                # 等人做决定的阶段只看一个更宽的上限，不按「空闲」算
+                if idle_for > _HOLD_MAX:
+                    self.stop()
+                    return
+                continue
+            if idle_for > self._idle_timeout:
                 self.stop()
                 return
+
+    def _resolve_port(self, requested: int) -> int:
+        """配对切同步要同端口：先试上次用的，再试固定高位端口，都被占才随机。
+
+        这一步不是「优化」而是必需品：手机记的是配对时那个端口，桌面重启换端口的话，
+        首次同步直接失联；USB 降级的 adb reverse 映射也会一起作废。
+        """
+        candidates: list[int] = []
+        if requested:
+            candidates.append(requested)
+        if self._port and self._port not in candidates:
+            candidates.append(self._port)
+        if DEFAULT_PORT not in candidates:
+            candidates.append(DEFAULT_PORT)
+            candidates.extend(range(DEFAULT_PORT + 1, DEFAULT_PORT + _PORT_SCAN))
+        for p in candidates:
+            if self._port_is_free(p):
+                return p
+        return 0
+
+    def _port_is_free(self, port: int) -> bool:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((self._bind, port))
+            return True
+        except OSError:
+            return False
+        finally:
+            probe.close()
 
     def qr_payload(self) -> dict:
         """二维码内容：手机扫这一张就能找到电脑、认出证书、拿到一次性配对码。"""
@@ -965,6 +1012,8 @@ class SyncServer:
         with self._lock:
             sess["decision"] = None
             sess["cross_vault_choice"] = choice
+            # 跨库之后下发的库是电脑这把钥匙加密的，手机必须改认电脑主密码
+            sess["require_peer_rekey"] = True
             if choice == proto.CROSS_VAULT_PC_WINS:
                 sess["route"] = proto.ROUTE_INIT_FROM_PC
                 sess["intent"] = "override_pc"
@@ -1051,6 +1100,9 @@ class SyncServer:
                                       target_sync_id=None,
                                       vault_id=local2.vault_id)
         plan2["operations"].extend(extra)
+        # 裁决会把「落败方」的值改成胜出方的值，local2 已经不等于真实库了；
+        # 而 stage_apply 校验的是真实库的摘要，所以这里必须改回来。
+        plan2["inputs_digest"]["local"] = sync_merge.logical_digest(local_view)
         with self._lock:
             sess["plan"] = plan2
             sess["remote_view"] = remote2

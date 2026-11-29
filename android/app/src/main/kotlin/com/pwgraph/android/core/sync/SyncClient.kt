@@ -93,6 +93,21 @@ class SyncClient(
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    /**
+     * 随时可取消。轮询总时长不设死限，但每一次等待都要能被用户或界面打断——
+     * 否则 Wi-Fi 静默断了，界面会一直卡在「等待电脑裁决」上。
+     */
+    @Volatile
+    private var cancelled = false
+
+    fun cancel() {
+        cancelled = true
+    }
+
+    private fun checkCancelled() {
+        if (cancelled) throw SyncRemoteException("cancelled", "已取消本次同步")
+    }
+
     // ------------------------------------------------------------------
     // 配对
     // ------------------------------------------------------------------
@@ -125,6 +140,7 @@ class SyncClient(
         val deadline = System.currentTimeMillis() + timeoutMs
         var approved = false
         while (System.currentTimeMillis() < deadline) {
+            checkCancelled()
             val st = json.parseToJsonElement(
                 http.postJsonShort("/pair/status").toString(Charsets.UTF_8)).jsonObject
             if (st["rejected"]?.jsonPrimitive?.booleanOrNull == true) {
@@ -266,6 +282,7 @@ class SyncClient(
     private fun awaitDecision(http: SyncHttp, maxWaitMs: Long): String {
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (System.currentTimeMillis() < deadline) {
+            checkCancelled()
             val st = json.parseToJsonElement(
                 http.postJsonShort("/sync/pending").toString(Charsets.UTF_8)).jsonObject
             val decision = st["decision"]
@@ -281,6 +298,7 @@ class SyncClient(
                              maxWaitMs: Long): JsonObject {
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (System.currentTimeMillis() < deadline) {
+            checkCancelled()
             val st = json.parseToJsonElement(
                 http.postJsonShort("/sync/pending").toString(Charsets.UTF_8)).jsonObject
             val choices = st["choices"] as? JsonObject

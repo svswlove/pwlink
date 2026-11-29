@@ -951,6 +951,12 @@ class VaultRepository(
                 for (dk in deleteMetaKeys) {
                     deleteMeta(s, dk)
                 }
+                // 主密码/密钥重加密 = 库进入新的一代：世代号递增、换新 key_id。
+                // vault_id 不变——同一个库换了密码，仍然是同一个库。
+                // 不推世代的话，两端各改一次密码后会“同代不同钥匙”，同步时会被当成同代合并而算错。
+                val epoch = getMeta(s, "key_epoch")?.toIntOrNull() ?: 1
+                setMeta(s, "key_epoch", (epoch + 1).toString())
+                setMeta(s, "key_id", SyncProtocol.newUid())
                 bumpRevisionCon(s)
                 s.setTransactionSuccessful()
             } finally {
