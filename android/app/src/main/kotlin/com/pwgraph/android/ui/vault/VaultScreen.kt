@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -59,6 +60,7 @@ import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
@@ -68,6 +70,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -140,6 +146,8 @@ fun VaultScreen(
 ) {
     val snap = vm.snapshot ?: return
     val haptic = LocalHapticFeedback.current
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
 
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
     var editingAccount by remember { mutableStateOf<AccountSummary?>(null) }
@@ -227,6 +235,33 @@ fun VaultScreen(
         slots
     }
 
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = true,
+        drawerContent = {
+            ModalDrawerSheet(modifier = Modifier.width(280.dp)) {
+                VaultCategoryDrawer(
+                    categories = orderedDisplayCategories,
+                    accounts = snap.accounts,
+                    categoryFilter = vm.categoryFilter,
+                    onlyPinned = vm.onlyPinnedFilter,
+                    onSelectCategory = { key ->
+                        vm.categoryFilter = key
+                        scope.launch { drawerState.close() }
+                    },
+                    onTogglePinned = { vm.onlyPinnedFilter = !vm.onlyPinnedFilter },
+                    onAddCategory = {
+                        showCreateCatDialog = true
+                        scope.launch { drawerState.close() }
+                    },
+                    onManageCategories = {
+                        showCategoryManagerSheet = true
+                        scope.launch { drawerState.close() }
+                    },
+                )
+            }
+        },
+    ) {
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
             // 顶部搜索与功能控制区
@@ -277,113 +312,71 @@ fun VaultScreen(
                     }
                 }
 
-                // 分组标签栏（快捷过滤 / 排序 / 视图切换 / 分组管理合并为一行横滑，给内容留高度）
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                // 单行四控件：抽屉入口 + 收藏 / 排序 / 视图切换（分类与管理全部收进左侧抽屉）
+                Row(
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    item {
-                        FilterChip(
-                            selected = vm.onlyPinnedFilter,
-                            onClick = { vm.onlyPinnedFilter = !vm.onlyPinnedFilter },
-                            label = { Text("置顶") },
-                        )
+                    val curLabel = when (vm.categoryFilter) {
+                        "" -> "全部"
+                        "__uncat__" -> "未分类"
+                        else -> vm.categoryFilter
                     }
-                    item {
-                        FilterChip(
-                            selected = vm.categoryFilter == "",
-                            onClick = { vm.categoryFilter = "" },
-                            label = { Text("全部 (${snap.accounts.size})") },
-                        )
+                    val curCount = when (vm.categoryFilter) {
+                        "" -> snap.accounts.size
+                        "__uncat__" -> snap.accounts.count { it.category.isBlank() }
+                        else -> snap.accounts.count { it.category == vm.categoryFilter }
                     }
-                    items(orderedDisplayCategories, key = { it }) { catKey ->
-                        val isUncat = catKey == "__uncat__"
-                        val label = if (isUncat) "未分类" else catKey
-                        val count = if (isUncat) {
-                            snap.accounts.count { it.category.isBlank() }
-                        } else {
-                            snap.accounts.count { it.category == catKey }
-                        }
-                        val selected = vm.categoryFilter == catKey
-                        Surface(
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .combinedClickable(
-                                    onClick = { vm.categoryFilter = if (selected) "" else catKey },
-                                    onLongClick = {
-                                        if (!isUncat) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            sheetCategoryAction = catKey
-                                        }
-                                    },
-                                ),
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { scope.launch { drawerState.open() } },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (!isUncat) {
-                                    Box(
-                                        Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(categoryAccentColor(catKey)),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                }
-                                Text(
-                                    text = "$label ($count)",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
-                        }
-                    }
-                    item {
-                        AssistChip(
-                            onClick = {
-                                val next = when (vm.vaultSortMode) {
-                                    VaultSortMode.PLATFORM -> VaultSortMode.UPDATED
-                                    VaultSortMode.UPDATED -> VaultSortMode.RECENT
-                                    VaultSortMode.RECENT -> VaultSortMode.PLATFORM
-                                }
-                                vm.vaultSortMode = next
-                            },
-                            leadingIcon = { Icon(Icons.Default.Sort, null, Modifier.size(16.dp)) },
-                            label = { Text(vm.vaultSortMode.label) },
-                        )
-                    }
-                    item {
-                        AssistChip(
-                            onClick = { showCategoryManagerSheet = true },
-                            leadingIcon = { Icon(Icons.Default.Folder, null, Modifier.size(16.dp)) },
-                            label = { Text("管理分组/排序") },
-                        )
-                    }
-                    item {
-                        IconButton(
-                            onClick = {
-                                val next = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) {
-                                    VaultLayoutMode.MATRIX
-                                } else {
-                                    VaultLayoutMode.LIST
-                                }
-                                vm.setVaultLayout(next)
-                            },
-                        ) {
-                            Icon(
-                                imageVector = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) Icons.Default.GridView else Icons.Default.ViewList,
-                                contentDescription = "切换列表或卡片矩阵",
+                            Icon(Icons.Default.Menu, contentDescription = "打开分组抽屉", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "$curLabel ($curCount)",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
                         }
                     }
-                    item {
-                        AssistChip(
-                            onClick = { showCreateCatDialog = true },
-                            leadingIcon = { Icon(Icons.Default.CreateNewFolder, null, Modifier.size(16.dp)) },
-                            label = { Text("+ 分组") },
+                    IconButton(onClick = { vm.onlyPinnedFilter = !vm.onlyPinnedFilter }) {
+                        Icon(
+                            imageVector = if (vm.onlyPinnedFilter) Icons.Default.Star else Icons.Default.StarBorder,
+                            contentDescription = "只看置顶",
+                            tint = if (vm.onlyPinnedFilter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = {
+                        vm.vaultSortMode = when (vm.vaultSortMode) {
+                            VaultSortMode.PLATFORM -> VaultSortMode.UPDATED
+                            VaultSortMode.UPDATED -> VaultSortMode.RECENT
+                            VaultSortMode.RECENT -> VaultSortMode.PLATFORM
+                        }
+                    }) {
+                        Icon(Icons.Default.Sort, contentDescription = "排序：${vm.vaultSortMode.label}")
+                    }
+                    IconButton(onClick = {
+                        val next = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) {
+                            VaultLayoutMode.MATRIX
+                        } else {
+                            VaultLayoutMode.LIST
+                        }
+                        vm.setVaultLayout(next)
+                    }) {
+                        Icon(
+                            imageVector = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) Icons.Default.GridView else Icons.Default.ViewList,
+                            contentDescription = "切换列表或卡片矩阵",
                         )
                     }
                 }
@@ -513,6 +506,7 @@ fun VaultScreen(
                 }
             }
         }
+    }
     }
 
     // 账号详情 Bottom Sheet
@@ -690,6 +684,127 @@ fun VaultScreen(
                 vm.updatePreferences(privacyMaskConfig = cfg)
             },
         )
+    }
+}
+
+// 左侧抽屉：分组全集 + 计数，底部固定「添加分组 / 管理分组」，不再往顶部堆横向芯片
+@Composable
+private fun VaultCategoryDrawer(
+    categories: List<String>,
+    accounts: List<AccountSummary>,
+    categoryFilter: String,
+    onlyPinned: Boolean,
+    onSelectCategory: (String) -> Unit,
+    onTogglePinned: () -> Unit,
+    onAddCategory: () -> Unit,
+    onManageCategories: () -> Unit,
+) {
+    val pinnedCount = accounts.count { it.pinned }
+    Column(modifier = Modifier.fillMaxHeight().padding(vertical = 8.dp)) {
+        Text(
+            text = "分组",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+        )
+        DrawerEntry(label = "全部", count = accounts.size, selected = categoryFilter == "", accent = null) {
+            onSelectCategory("")
+        }
+        DrawerEntry(
+            label = "只看置顶",
+            count = pinnedCount,
+            selected = onlyPinned,
+            accent = null,
+            trailingIcon = {
+                Icon(
+                    imageVector = if (onlyPinned) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            },
+            onClick = onTogglePinned,
+        )
+        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+        LazyColumn(modifier = Modifier.weight(1f)) {
+            items(categories, key = { it }) { catKey ->
+                val isUncat = catKey == "__uncat__"
+                val label = if (isUncat) "未分类" else catKey
+                val count = if (isUncat) {
+                    accounts.count { it.category.isBlank() }
+                } else {
+                    accounts.count { it.category == catKey }
+                }
+                DrawerEntry(
+                    label = label,
+                    count = count,
+                    selected = categoryFilter == catKey,
+                    accent = if (isUncat) null else categoryAccentColor(catKey),
+                ) {
+                    onSelectCategory(catKey)
+                }
+            }
+        }
+        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+        DrawerEntry(
+            label = "添加分组",
+            count = null,
+            selected = false,
+            accent = null,
+            leadingIcon = { Icon(Icons.Default.CreateNewFolder, null, Modifier.size(18.dp)) },
+            onClick = onAddCategory,
+        )
+        DrawerEntry(
+            label = "管理分组",
+            count = null,
+            selected = false,
+            accent = null,
+            leadingIcon = { Icon(Icons.Default.Folder, null, Modifier.size(18.dp)) },
+            onClick = onManageCategories,
+        )
+    }
+}
+
+@Composable
+private fun DrawerEntry(
+    label: String,
+    count: Int?,
+    selected: Boolean,
+    accent: Color?,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        when {
+            leadingIcon != null -> leadingIcon()
+            accent != null -> Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
+            else -> Spacer(Modifier.width(8.dp))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (count != null) {
+            Text(
+                text = "$count",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        trailingIcon?.invoke()
     }
 }
 
