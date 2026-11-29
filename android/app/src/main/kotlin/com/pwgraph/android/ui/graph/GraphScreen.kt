@@ -71,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.pwgraph.android.core.graph.ForceGraphLayout
+import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
 import com.pwgraph.android.core.graph.GraphFilter
 import com.pwgraph.android.core.graph.GraphNode
 import com.pwgraph.android.core.graph.GraphNodeKind
@@ -123,6 +124,8 @@ fun GraphScreen(
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var sheetNode by remember { mutableStateOf<GraphNode?>(null) }
     var showFilterSheet by remember { mutableStateOf(false) }
+    // 图谱内直接弹账号详情，不跳回密码库首页
+    var detailAccountId by remember { mutableStateOf<Long?>(null) }
 
     fun fitToVisible() {
         val visibleNodes = if (focusSubgraphIds != null) {
@@ -490,7 +493,31 @@ fun GraphScreen(
             },
             onOpenAccount = { aid ->
                 sheetNode = null
-                onOpenAccountDetail(aid)
+                detailAccountId = aid
+            },
+        )
+    }
+
+    // 图谱页内的账号详情弹窗（不切 Tab，关掉就回到图）
+    val detailAcc = detailAccountId?.let { id -> snap.accounts.find { it.id == id } }
+    if (detailAcc != null) {
+        AccountDetailBottomSheet(
+            account = detailAcc,
+            snap = snap,
+            vm = vm,
+            onDismiss = { detailAccountId = null },
+            onEdit = {
+                detailAccountId = null
+                onOpenAccountDetail(detailAcc.id)
+            },
+            onLocateInGraph = {
+                vm.graphSelectedNodeId = "a${detailAcc.id}"
+                detailAccountId = null
+            },
+            onOpenOtherAccount = { target -> detailAccountId = target },
+            onDelete = {
+                detailAccountId = null
+                vm.deleteAccount(detailAcc.id)
             },
         )
     }

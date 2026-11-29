@@ -1159,7 +1159,7 @@ private fun MatrixClustersView(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AccountDetailBottomSheet(
+internal fun AccountDetailBottomSheet(
     account: AccountSummary,
     snap: VaultSnapshot,
     vm: PwGraphViewModel,
