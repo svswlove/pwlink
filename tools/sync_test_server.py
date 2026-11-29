@@ -36,6 +36,13 @@ from sync_server import MODE_PAIRING, MODE_SYNC, SyncServer  # noqa: E402
 from sync_state import SyncStateStore  # noqa: E402
 from vault_db import VaultRepository  # noqa: E402
 
+# 管道两端都是 UTF-8：CI 的 Windows runner 控制台默认 cp1252，不显式设会把中文输出写崩
+for _stream in (sys.stdout, sys.stdin, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def _out(*parts):
     print(" ".join(str(p) for p in parts), flush=True)

@@ -65,6 +65,9 @@ class PyServer(val workDir: File, val password: String, accounts: Int = 0) : Aut
             "--state-dir", stateDir.absolutePath,
             "--accounts", accounts.toString()))
         pb.directory(workDir)
+        // 管道用 UTF-8：CI 的 Windows runner 控制台默认 cp1252，Python 不显式设会把中文输出写崩
+        pb.environment()["PYTHONIOENCODING"] = "utf-8"
+        pb.environment()["PYTHONUTF8"] = "1"
         // 服务端崩了要看得见：stderr 落到文件，测试失败时能倒查
         pb.redirectError(File(System.getProperty("java.io.tmpdir"), "pwgraph_pc_stderr.log"))
         process = pb.start()
