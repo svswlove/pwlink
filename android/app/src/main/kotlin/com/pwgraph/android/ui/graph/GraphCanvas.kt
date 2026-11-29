@@ -364,11 +364,12 @@ private fun DrawScope.drawGraphScene(
             } else {
                 // 普通绑定线：身份侧主色 → 账号侧中性灰的走向渐变
                 val identitySide = if (p.to.kind == GraphNodeKind.IDENTITY) p.to else p.from
-                val fromAlpha = if (focused) 0.45f else 0.55f
+                val fromAlpha = if (focused) 0.45f else 0.62f
                 val fromColor = identityAccentColor(identitySide, pal).copy(alpha = fromAlpha * w)
                 val toColor = pal.edgeNeutral.copy(alpha = pal.edgeNeutralAlpha * w)
+                // 三色停靠：中段仍走身份色，避免与中性灰直接混成橄榄泥色
                 val brush = Brush.linearGradient(
-                    colors = listOf(fromColor, toColor),
+                    colors = listOf(fromColor, fromColor.copy(alpha = fromColor.alpha * 0.55f), toColor),
                     start = if (identitySide.id == p.to.id) sb else sa,
                     end = if (identitySide.id == p.to.id) sa else sb,
                 )
@@ -738,8 +739,9 @@ private fun DrawScope.drawLabels(
             }
         }
         if (placed == null) {
-            // 四方位都撞：低缩放直接不画；放大后仍强制放正下方
-            if (zoom < 1.05f) continue
+            // 四方位都撞：身份节点和当前选中必须露出（5 个邮箱长相一样，标签一没就分不出）；其余低缩放下宁可不画
+            val mustShow = n.kind == GraphNodeKind.IDENTITY || n.id == selectedId
+            if (!mustShow && zoom < 1.05f) continue
             val p = candidates[0]
             placed = Rect(p.x - w / 2f, p.y - h / 2f, p.x + w / 2f, p.y + h / 2f)
         }
@@ -757,6 +759,34 @@ private fun DrawScope.drawLabels(
         paint.isFakeBoldText = false
         val baseline = placed.center.y - (fm.ascent + fm.descent) / 2f
         drawContext.canvas.nativeCanvas.drawText(shown, placed.center.x, baseline, paint)
+
+        // 放大到 1.45x 以上补一行副标题（账号用户名 / 身份明文），线性淡入不硬跳
+        if (zoom > 1.45f && n.subtitle.isNotBlank()) {
+            val fade = ((zoom - 1.45f) / 0.15f).coerceIn(0f, 1f)
+            val mainSize = paint.textSize
+            paint.textSize = mainSize * 0.72f
+            val sub = ellipsize(paint, n.subtitle, maxW * 1.2f)
+            val sw = paint.measureText(sub)
+            val sfm = paint.fontMetrics
+            val sh = sfm.descent - sfm.ascent
+            val subRect = Rect(
+                placed.center.x - sw / 2f - padH,
+                placed.bottom + gap * 0.35f,
+                placed.center.x + sw / 2f + padH,
+                placed.bottom + gap * 0.35f + sh + padV * 2f,
+            )
+            drawRoundRect(
+                color = pal.labelBacking.copy(alpha = pal.labelBackingAlpha * alpha * fade),
+                topLeft = subRect.topLeft,
+                size = Size(subRect.width, subRect.height),
+                cornerRadius = CornerRadius(4f * zoom, 4f * zoom),
+            )
+            paint.color = pal.textSecondary.copy(alpha = alpha * fade).toArgb()
+            val subBaseline = subRect.center.y - (sfm.ascent + sfm.descent) / 2f
+            drawContext.canvas.nativeCanvas.drawText(sub, subRect.center.x, subBaseline, paint)
+            occupied.add(subRect)
+            paint.textSize = mainSize
+        }
         paint.isFakeBoldText = false
     }
 }
@@ -774,11 +804,9 @@ private fun DrawScope.drawBackdrop(pal: GraphPalette, center: Offset, pan: Offse
         ),
     )
 
-    val lod = when {
-        zoom >= 0.95f -> 1f
-        zoom <= 0.5f -> 0f
-        else -> (zoom - 0.5f) / 0.45f
-    }
+    // 点阵只在 0.95x→0.55x 之间平滑淡出（smoothstep），不在临界点硬闪
+    val fadeT = ((zoom - 0.55f) / 0.40f).coerceIn(0f, 1f)
+    val lod = fadeT * fadeT * (3f - 2f * fadeT)
     if (lod <= 0.02f) return
 
     var step = 32f
