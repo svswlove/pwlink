@@ -251,6 +251,41 @@ class TestSyncIdentityMigration(unittest.TestCase):
         finally:
             repo.close_vault()
 
+    # --- 7. 主密码变更进新世代，vault_id 不变 ---
+    def test_reencrypt_bumps_key_epoch_and_keeps_vault_id(self):
+        """主密码两端都能改，所以世代必须可判：号加一、key_id 换新、vault_id 不动。"""
+        repo = self._open()
+        try:
+            with repo.connect() as con:
+                before = {
+                    k: con.execute("SELECT value FROM meta WHERE key=?", (k,)).fetchone()["value"]
+                    for k in ("key_epoch", "key_id", "vault_id")
+                }
+            self.assertEqual(before["key_epoch"], "1")
+            self.assertTrue(before["key_id"])
+            self.assertTrue(before["vault_id"])
+
+            new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            new_key = security.derive("NewMaster#2026", new_salt, n=security.SCRYPT_N)
+            repo.reencrypt_all(self.key, new_key, {
+                "salt": new_salt,
+                "kdf_n": str(security.SCRYPT_N),
+                "check": security.encrypt(new_key, "vault-ok"),
+            })
+
+            with repo.connect() as con:
+                after = {
+                    k: con.execute("SELECT value FROM meta WHERE key=?", (k,)).fetchone()["value"]
+                    for k in ("key_epoch", "key_id", "vault_id")
+                }
+            self.assertEqual(after["key_epoch"], "2")
+            self.assertNotEqual(after["key_id"], before["key_id"])
+            self.assertEqual(after["vault_id"], before["vault_id"])
+            # 重加密后旧密码还能用新密钥解开
+            self.assertEqual(repo.reveal_password(new_key, 1), self.plain_pw)
+        finally:
+            repo.close_vault()
+
     # --- 6. 空库也能正常建 uid ---
     def test_fresh_vault_has_identity_columns(self):
         path = os.path.join(self.tmp.name, "fresh.db")
@@ -261,7 +296,12 @@ class TestSyncIdentityMigration(unittest.TestCase):
                 cols = {r[1] for r in con.execute("PRAGMA table_info(accounts)")}
                 self.assertIn("uid", cols)
                 self.assertIn("device_id", cols)
-                self.assertTrue(con.execute("SELECT value FROM meta WHERE key='vault_id'").fetchone())
+                meta = {r["key"]: r["value"] for r in con.execute(
+                    "SELECT key, value FROM meta WHERE key IN ('vault_id','device_id','key_epoch','key_id')")}
+                self.assertTrue(meta.get("vault_id"))
+                self.assertTrue(meta.get("device_id"))
+                self.assertEqual(meta.get("key_epoch"), "1")
+                self.assertTrue(meta.get("key_id"))
         finally:
             repo.close_vault()
 

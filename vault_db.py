@@ -309,6 +309,20 @@ class VaultRepository:
                 )
                 changed = True
 
+        # 密码库世代：主密码每重加密一次进一代（初始 1），key_id 每代唯一。
+        # 两端各自改密 → 世代号可能相同但 key_id 不同，这正是「世代分叉」的判定依据。
+        epoch_row = con.execute("SELECT value FROM meta WHERE key='key_epoch'").fetchone()
+        if not epoch_row or not (epoch_row[0] or "").strip():
+            con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('key_epoch', '1')")
+            changed = True
+        key_row = con.execute("SELECT value FROM meta WHERE key='key_id'").fetchone()
+        if not key_row or not (key_row[0] or "").strip():
+            con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('key_id', ?)",
+                (cls._new_uid(),),
+            )
+            changed = True
+
         # device_id 记「本库最后一次落盘由哪台设备写」，同样只补不改；NULL 表示来源未知
         device_row = con.execute("SELECT value FROM meta WHERE key='device_id'").fetchone()
         device_id = (device_row[0] or "").strip() if device_row else ""
@@ -1719,6 +1733,14 @@ class VaultRepository:
                 if delete_fwrap:
                     self.delete_meta(con, "fwrap")
                 self._bump_revision_con(con)
+                # 主密码/密钥重加密 = 库进入新的一代：世代号递增、换新 key_id。
+                # vault_id 不变——同一个库换了密码，仍然是同一个库。
+                try:
+                    epoch = int(self.get_meta(con, "key_epoch") or 1)
+                except (TypeError, ValueError):
+                    epoch = 1
+                self.set_meta(con, "key_epoch", str(epoch + 1))
+                self.set_meta(con, "key_id", self._new_uid())
                 con.commit()
                 self._key = new_key
                 self._flush_locked()
