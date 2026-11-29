@@ -271,18 +271,28 @@ def _apply_operations(con: sqlite3.Connection, plan: dict, device_id: str):
         _append_history(con, op, device_id)
 
     # ---- 第四波：删父表 + 墓碑 ----
+    # tombstone=False 用于「整库覆盖」（跨库初始化选覆盖）：那不是删除意图，
+    # 写墓碑会让下一轮同步把它当成「对方删了」而反复传播。
     rev = _rev(con)
     for op in by_op.get("delete_account", []):
         con.execute("DELETE FROM accounts WHERE uid=?", (op["uid"],))
-        _write_tombstone(con, "account", op["uid"], device_id, rev)
+        if op.get("tombstone", True):
+            _write_tombstone(con, "account", op["uid"], device_id, rev)
     for op in by_op.get("delete_identity", []):
         con.execute("DELETE FROM identities WHERE uid=?", (op["uid"],))
-        _write_tombstone(con, "identity", op["uid"], device_id, rev)
+        if op.get("tombstone", True):
+            _write_tombstone(con, "identity", op["uid"], device_id, rev)
     for op in by_op.get("delete_category", []):
-        _write_tombstone(con, "category", op["uid"], device_id, rev)
+        if op.get("tombstone", True):
+            _write_tombstone(con, "category", op["uid"], device_id, rev)
     for op in by_op.get("remove_tombstone", []):
         con.execute("DELETE FROM tombstones WHERE entity_type=? AND entity_uid=?",
                     (op["entity"], op["uid"]))
+
+    # 跨库覆盖会把整库身份也换掉：vault_id 跟着目标端走，否则下次连上又判成跨库
+    for mk, mv in (plan.get("meta_ops") or {}).items():
+        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+                    (str(mk), str(mv)))
 
     # 任何一次落地都推进修订号，供下一轮「本端是否改过」判断
     if ops:

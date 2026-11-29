@@ -1736,6 +1736,8 @@ class VaultRepository:
         meta_updates: dict[str, str],
         delete_fwrap: bool = False,
         delete_meta_keys: tuple[str, ...] = (),
+        key_epoch_override: str | None = None,
+        key_id_override: str | None = None,
     ) -> int:
         """
         原子重加密全部密文字段并切换容器外层主密钥（主密码变更或密钥文件重置时调用）。
@@ -1805,12 +1807,14 @@ class VaultRepository:
                 self._bump_revision_con(con)
                 # 主密码/密钥重加密 = 库进入新的一代：世代号递增、换新 key_id。
                 # vault_id 不变——同一个库换了密码，仍然是同一个库。
+                # 跨世代同步采纳对方那一代时（高世代胜出），必须沿用对方的 epoch/key_id，
+                # 所以留两个覆盖口；不传时行为与原先完全一致。
                 try:
                     epoch = int(self.get_meta(con, "key_epoch") or 1)
                 except (TypeError, ValueError):
                     epoch = 1
-                self.set_meta(con, "key_epoch", str(epoch + 1))
-                self.set_meta(con, "key_id", self._new_uid())
+                self.set_meta(con, "key_epoch", key_epoch_override or str(epoch + 1))
+                self.set_meta(con, "key_id", key_id_override or self._new_uid())
                 con.commit()
                 self._key = new_key
                 self._flush_locked()
