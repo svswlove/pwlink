@@ -72,6 +72,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.pwgraph.android.core.graph.ForceGraphLayout
 import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
+import com.pwgraph.android.ui.vault.AccountEditorDialog
+import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.core.graph.GraphFilter
 import com.pwgraph.android.core.graph.GraphNode
 import com.pwgraph.android.core.graph.GraphNodeKind
@@ -126,6 +128,8 @@ fun GraphScreen(
     var showFilterSheet by remember { mutableStateOf(false) }
     // 图谱内直接弹账号详情，不跳回密码库首页
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
+    var editingAcc by remember { mutableStateOf<AccountSummary?>(null) }
+    var showEditor by remember { mutableStateOf(false) }
 
     fun fitToVisible() {
         val visibleNodes = if (focusSubgraphIds != null) {
@@ -508,7 +512,8 @@ fun GraphScreen(
             onDismiss = { detailAccountId = null },
             onEdit = {
                 detailAccountId = null
-                onOpenAccountDetail(detailAcc.id)
+                editingAcc = detailAcc
+                showEditor = true
             },
             onLocateInGraph = {
                 vm.graphSelectedNodeId = "a${detailAcc.id}"
@@ -518,6 +523,20 @@ fun GraphScreen(
             onDelete = {
                 detailAccountId = null
                 vm.deleteAccount(detailAcc.id)
+            },
+        )
+    }
+
+    if (showEditor && editingAcc != null) {
+        AccountEditorDialog(
+            editing = editingAcc,
+            defaultCategory = editingAcc?.category.orEmpty(),
+            snap = snap,
+            vm = vm,
+            onDismiss = { showEditor = false },
+            onSaved = { newId ->
+                showEditor = false
+                detailAccountId = newId
             },
         )
     }

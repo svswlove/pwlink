@@ -1532,7 +1532,7 @@ private fun DetailCopyRow(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AccountEditorDialog(
+internal fun AccountEditorDialog(
     editing: AccountSummary?,
     defaultCategory: String,
     snap: VaultSnapshot,

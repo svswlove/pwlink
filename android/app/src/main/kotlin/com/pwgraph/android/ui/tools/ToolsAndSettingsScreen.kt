@@ -94,6 +94,7 @@ import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.theme.ColoredPasswordText
 import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
+import com.pwgraph.android.ui.vault.AccountEditorDialog
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.util.concurrent.Executors
@@ -107,6 +108,8 @@ fun ToolsAndSettingsScreen(
     val tabs = listOf("2FA 验证器", "密码生成", "同步与备份", "安全设置")
     // 工具页内直接弹账号详情，不跳首页
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
+    var editingAcc by remember { mutableStateOf<com.pwgraph.android.core.model.AccountSummary?>(null) }
+    var showEditor2 by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = subTab) {
@@ -139,7 +142,8 @@ fun ToolsAndSettingsScreen(
             onDismiss = { detailAccountId = null },
             onEdit = {
                 detailAccountId = null
-                onOpenAccountDetail(detailAcc.id)
+                editingAcc = detailAcc
+                showEditor2 = true
             },
             onLocateInGraph = {
                 vm.graphSelectedNodeId = "a${detailAcc.id}"
@@ -150,6 +154,20 @@ fun ToolsAndSettingsScreen(
             onDelete = {
                 detailAccountId = null
                 vm.deleteAccount(detailAcc.id)
+            },
+        )
+    }
+
+    if (showEditor2 && editingAcc != null && snap != null) {
+        AccountEditorDialog(
+            editing = editingAcc,
+            defaultCategory = editingAcc?.category.orEmpty(),
+            snap = snap,
+            vm = vm,
+            onDismiss = { showEditor2 = false },
+            onSaved = { newId ->
+                showEditor2 = false
+                detailAccountId = newId
             },
         )
     }

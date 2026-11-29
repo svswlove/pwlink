@@ -72,6 +72,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.core.model.IdentityDraft
 import com.pwgraph.android.core.model.IdentityItem
 import com.pwgraph.android.core.storage.VaultRepository
@@ -80,6 +81,7 @@ import com.pwgraph.android.ui.IdentityFilterMode
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.theme.MaskedSensitiveText
 import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
+import com.pwgraph.android.ui.vault.AccountEditorDialog
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -96,6 +98,8 @@ fun IdentitiesScreen(
     var showEditor by remember { mutableStateOf(false) }
     // 身份页内直接弹账号详情，不跳回首页
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
+    var editingAcc by remember { mutableStateOf<AccountSummary?>(null) }
+    var showEditor2 by remember { mutableStateOf(false) }
 
     val linksByIdent = remember(snap.links) {
         snap.links.groupBy { it.identityId }.mapValues { (_, list) -> list.map { it.accountId }.toSet() }
@@ -445,7 +449,8 @@ fun IdentitiesScreen(
             onDismiss = { detailAccountId = null },
             onEdit = {
                 detailAccountId = null
-                onOpenAccountDetail(detailAcc.id)
+                editingAcc = detailAcc
+                showEditor = true
             },
             onLocateInGraph = {
                 vm.graphSelectedNodeId = "a${detailAcc.id}"
@@ -456,6 +461,20 @@ fun IdentitiesScreen(
             onDelete = {
                 detailAccountId = null
                 vm.deleteAccount(detailAcc.id)
+            },
+        )
+    }
+
+    if (showEditor2 && editingAcc != null) {
+        AccountEditorDialog(
+            editing = editingAcc,
+            defaultCategory = editingAcc?.category.orEmpty(),
+            snap = snap,
+            vm = vm,
+            onDismiss = { showEditor2 = false },
+            onSaved = { newId ->
+                showEditor2 = false
+                detailAccountId = newId
             },
         )
     }

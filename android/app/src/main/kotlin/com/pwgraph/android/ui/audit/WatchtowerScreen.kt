@@ -52,6 +52,7 @@ import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
+import com.pwgraph.android.ui.vault.AccountEditorDialog
 
 @Composable
 fun WatchtowerScreen(
@@ -61,6 +62,8 @@ fun WatchtowerScreen(
 ) {
     val snap = vm.snapshot ?: return
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
+    var editingAcc by remember { mutableStateOf<AccountSummary?>(null) }
+    var showEditor2 by remember { mutableStateOf(false) }
     val audit = snap.audit
     val summary = audit.summary
     val accMap = remember(snap.accounts) { snap.accounts.associateBy { it.id } }
@@ -269,7 +272,8 @@ fun WatchtowerScreen(
             onDismiss = { detailAccountId = null },
             onEdit = {
                 detailAccountId = null
-                onOpenAccountDetail(detailAcc.id)
+                editingAcc = detailAcc
+                showEditor2 = true
             },
             onLocateInGraph = {
                 vm.graphSelectedNodeId = "a${detailAcc.id}"
@@ -280,6 +284,20 @@ fun WatchtowerScreen(
             onDelete = {
                 detailAccountId = null
                 vm.deleteAccount(detailAcc.id)
+            },
+        )
+    }
+
+    if (showEditor2 && editingAcc != null) {
+        AccountEditorDialog(
+            editing = editingAcc,
+            defaultCategory = editingAcc?.category.orEmpty(),
+            snap = snap,
+            vm = vm,
+            onDismiss = { showEditor2 = false },
+            onSaved = { newId ->
+                showEditor2 = false
+                detailAccountId = newId
             },
         )
     }
