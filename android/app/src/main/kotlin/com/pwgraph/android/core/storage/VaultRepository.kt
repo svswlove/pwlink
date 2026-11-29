@@ -28,6 +28,7 @@ import com.pwgraph.android.core.model.SyncRelation
 import com.pwgraph.android.core.model.VaultPublicStatus
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.core.model.VaultSummaryInfo
+import com.pwgraph.android.core.sync.SyncProtocol
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -57,6 +58,8 @@ import kotlin.math.roundToInt
 class VaultRepository(
     private val dbFile: File,
     private val sqlEngine: SqlEngine,
+    // 本机标识由库外状态目录提供（绝不存 meta：整库下发会把它覆盖成对方的）
+    private val deviceIdProvider: () -> String = { "" },
 ) {
     private val ioLock = Any()
     private var keyBytes: ByteArray? = null
@@ -349,6 +352,16 @@ class VaultRepository(
     }
 
     fun isUnlocked(): Boolean = synchronized(ioLock) { keyBytes != null && memSession != null }
+
+    /**
+     * 仅供测试与排障：在锁内直接跑一段 SQL。
+     *
+     * 生产代码一律走上面的业务方法；这里单独开口，是为了让「uid / 外键 / 墓碑真的落盘了」
+     * 这类断言能直接查库，而不是靠业务方法反推。
+     */
+    internal fun <T> inspectSession(block: (SqlSession) -> T): T = synchronized(ioLock) {
+        block(requireSession())
+    }
 
     fun currentKeyCopy(): ByteArray? = synchronized(ioLock) { keyBytes?.copyOf() }
 
@@ -1158,10 +1171,15 @@ class VaultRepository(
     fun deleteAccount(accountId: Long) = synchronized(ioLock) {
         val s = requireSession()
         withWriteTransaction(s) {
+            val uid = s.queryOne("SELECT uid FROM accounts WHERE id=?", listOf(accountId))
+                ?.getStringOrNull("uid")
             val c1 = s.execute("DELETE FROM password_history WHERE account_id=?", listOf(accountId))
             val c2 = s.execute("DELETE FROM links WHERE account_id=?", listOf(accountId))
             val c3 = s.execute("DELETE FROM accounts WHERE id=?", listOf(accountId))
-            if (c1 + c2 + c3 > 0) bumpRevisionCon(s)
+            if (c1 + c2 + c3 > 0) {
+                writeTombstone(s, "account", uid)
+                bumpRevisionCon(s)
+            }
         }
     }
 
@@ -1199,9 +1217,14 @@ class VaultRepository(
     fun deleteIdentity(identityId: Long) = synchronized(ioLock) {
         val s = requireSession()
         withWriteTransaction(s) {
+            val uid = s.queryOne("SELECT uid FROM identities WHERE id=?", listOf(identityId))
+                ?.getStringOrNull("uid")
             val c1 = s.execute("DELETE FROM links WHERE identity_id=?", listOf(identityId))
             val c2 = s.execute("DELETE FROM identities WHERE id=?", listOf(identityId))
-            if (c1 + c2 > 0) bumpRevisionCon(s)
+            if (c1 + c2 > 0) {
+                writeTombstone(s, "identity", uid)
+                bumpRevisionCon(s)
+            }
         }
     }
 
@@ -1311,11 +1334,14 @@ class VaultRepository(
         var moved = 0
         withWriteTransaction(s) {
             materializeCategoriesCon(s, now)
+            val catUid = s.queryOne("SELECT uid FROM categories WHERE name=?", listOf(clean))
+                ?.getStringOrNull("uid")
             val delCnt = s.execute("DELETE FROM categories WHERE name=?", listOf(clean))
             moved = s.execute("UPDATE accounts SET category='', updated_at=? WHERE category=?", listOf(now, clean))
             if (delCnt == 0 && moved == 0) {
                 throw NoSuchElementException("分组不存在")
             }
+            if (delCnt > 0) writeTombstone(s, "category", catUid)
             val rows = s.query("SELECT name FROM categories ORDER BY sort_order ASC, rowid ASC")
             rows.forEachIndexed { idx, r ->
                 s.execute("UPDATE categories SET sort_order=? WHERE name=?", listOf(idx, r.getString("name")))
@@ -2008,6 +2034,14 @@ class VaultRepository(
     private fun flushLocked() {
         val s = memSession ?: return
         val k = keyBytes ?: return
+        // 写盘前兜底补齐跨端标识：任何插入路径（新建、导入、同步落地）都不会遗漏
+        s.beginTransaction()
+        try {
+            ensureSyncIdentity(s)
+            s.setTransactionSuccessful()
+        } finally {
+            s.endTransaction()
+        }
         s.execute("DELETE FROM meta WHERE key IN ('hint', 'hint_positions')")
         val extractedHeader = extractHeaderMeta(s)
         val sqliteBytes = s.serializeBytes()
@@ -2134,6 +2168,117 @@ class VaultRepository(
                 session.exec("ALTER TABLE identities ADD COLUMN $col $def")
             }
         }
+        ensureSyncIdentity(session)
+    }
+
+    /**
+     * 把库补齐到「能参与跨端同步」的形态：稳定 uid、跨端外键、墓碑表、库级身份。
+     *
+     * 设计取舍：
+     * - 挂在每次写盘前（flushLocked）而不是逐个 INSERT 改，任何写入路径（新建/导入/同步落地）
+     *   都不会漏出无 uid 的行；迁移与重跑都幂等。
+     * - uid 用 SecureRandom 逐行生成，不用 SQL 的 randomblob——安卓 JVM 单测与真机行为必须一致。
+     * - 只补不改：已有 uid 一律保留。
+     * - 不把 device_id 写进 meta：整库下发会把手机的身份覆盖成电脑的。
+     */
+    private fun ensureSyncIdentity(session: SqlSession): Boolean {
+        var changed = false
+        for (table in listOf("accounts", "identities", "links", "categories")) {
+            val cols = session.query("PRAGMA table_info($table)").map { it.getString("name") }.toSet()
+            if ("uid" !in cols) {
+                session.exec("ALTER TABLE $table ADD COLUMN uid TEXT")
+                changed = true
+            }
+            if ("device_id" !in cols) {
+                session.exec("ALTER TABLE $table ADD COLUMN device_id TEXT")
+                changed = true
+            }
+            if (table == "links" && "updated_at" !in cols) {
+                session.exec("ALTER TABLE links ADD COLUMN updated_at TEXT")
+                changed = true
+            }
+        }
+        val phCols = session.query("PRAGMA table_info(password_history)").map { it.getString("name") }.toSet()
+        if ("uid" !in phCols) {
+            session.exec("ALTER TABLE password_history ADD COLUMN uid TEXT")
+            changed = true
+        }
+        if ("account_uid" !in phCols) {
+            session.exec("ALTER TABLE password_history ADD COLUMN account_uid TEXT")
+            changed = true
+        }
+        val linkCols = session.query("PRAGMA table_info(links)").map { it.getString("name") }.toSet()
+        for (col in listOf("account_uid", "identity_uid")) {
+            if (col !in linkCols) {
+                session.exec("ALTER TABLE links ADD COLUMN $col TEXT")
+                changed = true
+            }
+        }
+
+        session.exec(
+            """
+            CREATE TABLE IF NOT EXISTS tombstones(
+              entity_type TEXT NOT NULL,
+              entity_uid TEXT NOT NULL,
+              deleted_by TEXT,
+              deleted_rev INTEGER NOT NULL DEFAULT 0,
+              acked_sync_id TEXT,
+              acked_at TEXT,
+              PRIMARY KEY(entity_type, entity_uid)
+            );
+            """.trimIndent(),
+        )
+
+        for (table in listOf("accounts", "identities", "links", "categories", "password_history")) {
+            val rows = session.query("SELECT rowid AS rid FROM $table WHERE uid IS NULL OR uid = ''")
+            for (r in rows) {
+                session.execute(
+                    "UPDATE $table SET uid=? WHERE rowid=?",
+                    listOf(SyncProtocol.newUid(), r.getLong("rid")),
+                )
+                changed = true
+            }
+            session.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_${table}_uid ON $table(uid)")
+        }
+
+        // 跨端外键：整数 id 各端自增、含义不同，一律只认父表的 uid
+        for ((child, col, parent, fk) in listOf(
+            listOf("links", "account_uid", "accounts", "account_id"),
+            listOf("links", "identity_uid", "identities", "identity_id"),
+            listOf("password_history", "account_uid", "accounts", "account_id"),
+        )) {
+            val c = session.execute(
+                "UPDATE $child SET $col = (SELECT uid FROM $parent WHERE $parent.id = $child.$fk) " +
+                    "WHERE ($col IS NULL OR $col = '') " +
+                    "AND EXISTS (SELECT 1 FROM $parent WHERE $parent.id = $child.$fk)",
+            )
+            if (c > 0) changed = true
+        }
+
+        if (getMeta(session, "vault_id").isNullOrBlank()) {
+            setMeta(session, "vault_id", SyncProtocol.newUid())
+            changed = true
+        }
+        if (getMeta(session, "key_epoch").isNullOrBlank()) {
+            setMeta(session, "key_epoch", "1")
+            changed = true
+        }
+        if (getMeta(session, "key_id").isNullOrBlank()) {
+            setMeta(session, "key_id", SyncProtocol.newUid())
+            changed = true
+        }
+        return changed
+    }
+
+    /** 删除即写墓碑：记录「哪台设备、哪一版删的」，供下一轮同步传播删除用。 */
+    private fun writeTombstone(session: SqlSession, entityType: String, entityUid: String?) {
+        if (entityUid.isNullOrEmpty()) return
+        val rev = getMeta(session, "vault_rev")?.toIntOrNull() ?: 0
+        session.execute(
+            "INSERT OR REPLACE INTO tombstones(entity_type, entity_uid, deleted_by, deleted_rev, " +
+                "acked_sync_id, acked_at) VALUES(?,?,?,?,NULL,NULL)",
+            listOf(entityType, entityUid, deviceIdProvider(), rev),
+        )
     }
 
     private fun recordPasswordHistory(session: SqlSession, accountId: Long, oldEnc: String?) {

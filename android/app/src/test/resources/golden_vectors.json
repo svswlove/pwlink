@@ -1,0 +1,201 @@
+{
+  "version": 1,
+  "generated_by": "tools/export_golden_vectors.py",
+  "note": "两端必须逐字节一致；改了协议就重跑本工具，不许手改本文件",
+  "sas": [
+    {
+      "label": "sas-0",
+      "pc_cert_der_hex": "3082013a3081e1a00302010202",
+      "phone_cert_der_hex": "3082012b3081d2a00302010202",
+      "pair_token": "pair-token-golden-001",
+      "expected": "970728"
+    },
+    {
+      "label": "sas-1",
+      "pc_cert_der_hex": "3082012b3081d2a00302010202",
+      "phone_cert_der_hex": "3082013a3081e1a00302010202",
+      "pair_token": "pair-token-golden-001",
+      "expected": "105631"
+    },
+    {
+      "label": "sas-2",
+      "pc_cert_der_hex": "3082013a3081e1a00302010202",
+      "phone_cert_der_hex": "3082012b3081d2a00302010202",
+      "pair_token": "另一个配对码-带中文",
+      "expected": "515752"
+    }
+  ],
+  "pair_key": [
+    {
+      "label": "pairkey-0",
+      "phone_entropy_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "server_entropy_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "pair_token": "pair-token-golden-001",
+      "expected_hex": "9b2274bb03e55a8a8b0bf9eb19c8c60e3e468ac06ba05eb9c6d27960739f1ea7"
+    },
+    {
+      "label": "pairkey-1",
+      "phone_entropy_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "server_entropy_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "pair_token": "tok-2",
+      "expected_hex": "b0400902112e418d4206a1a7cb0be5bc4b657ee549f7b80223051f8eff4af2b7"
+    }
+  ],
+  "pair_key_wrap": [
+    {
+      "label": "wrap-0",
+      "master_key_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283",
+      "pair_key_hex": "c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7",
+      "nonce_hex": "32333435363738393a3b3c3d",
+      "expected_wrap_key_hex": "55702a526e5ee7b0bf500ea6c5ddd634636b04d41116bc8467a7493526f11748",
+      "expected_blob_b64": "MjM0NTY3ODk6Ozw99kqki4zCCbL/3F6S2Myat2RLf3yDMDre52iuavUOjIbQfkRZGfamGU04w9wAk/4a"
+    }
+  ],
+  "unlock_mac": [
+    {
+      "label": "unlock-0",
+      "pair_key_hex": "c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7",
+      "pc_cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "phone_cert_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "nonce_pc": "nonce-pc-1",
+      "nonce_phone": "nonce-phone-2",
+      "vault_id": "0011223344556677",
+      "expected": "621dbe8f02dffa2c68c8cff76948a173f47045a2276839665517a698515a3760"
+    },
+    {
+      "label": "unlock-1",
+      "pair_key_hex": "c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7",
+      "pc_cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "phone_cert_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "nonce_pc": "nonce-pc-1",
+      "nonce_phone": "nonce-phone-2",
+      "vault_id": "f0e1d2c3b4a59687",
+      "expected": "78932b6327172122600aedd3d307c640c4e3e9ea36ea5aac8d1cb68e489adb58"
+    }
+  ],
+  "epoch_mac": [
+    {
+      "label": "epoch-0",
+      "master_key_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283",
+      "pc_cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "phone_cert_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "nonce_pc": "nonce-pc-1",
+      "nonce_phone": "nonce-phone-2",
+      "vault_id": "0011223344556677",
+      "key_epoch": "1",
+      "key_id": "1111222233334444",
+      "expected_subkey_hex": "ef95712a735c8a63eff4649bb5191464ba421db50ad7a7dd9533f4c1f25f18e9",
+      "expected": "bc76ad5741ac5883d0a96e56d42d7af6eb969119c61995cd088fe6ad637c6f23"
+    },
+    {
+      "label": "epoch-1",
+      "master_key_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283",
+      "pc_cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "phone_cert_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "nonce_pc": "nonce-pc-1",
+      "nonce_phone": "nonce-phone-2",
+      "vault_id": "0011223344556677",
+      "key_epoch": "2",
+      "key_id": "8899aabbccddeeff",
+      "expected_subkey_hex": "ef95712a735c8a63eff4649bb5191464ba421db50ad7a7dd9533f4c1f25f18e9",
+      "expected": "10c99604403fdd5bd817f269da3fa6856ddde3f9bedbe365fb1d559e57bc1e48"
+    }
+  ],
+  "logical_digest": [
+    {
+      "label": "digest-empty",
+      "view": {
+        "format": 1,
+        "vault_id": "0000000000000000",
+        "key_epoch": "",
+        "key_id": "",
+        "vault_rev": 0,
+        "accounts": [],
+        "identities": [],
+        "links": [],
+        "categories": [],
+        "history": []
+      },
+      "canonical_json": "{\"accounts\":[],\"identities\":[],\"links\":[],\"categories\":[],\"history\":[]}",
+      "expected": "db43afdeb4c6f38cbd40bdefb8b9cc0b7f25e9dd5bedf2251c5da39e95b7a166"
+    },
+    {
+      "label": "digest-sample",
+      "view": {
+        "format": 1,
+        "vault_id": "0011223344556677",
+        "key_epoch": "2",
+        "key_id": "8899aabbccddeeff",
+        "vault_rev": 7,
+        "accounts": [
+          {
+            "uid": "a1b2c3d4e5f60718",
+            "platform": "微信",
+            "username": "wx-user",
+            "url": "https://weixin.qq.com/",
+            "category": "社交",
+            "note": "备注里有\"引号\"与\\反斜杠",
+            "pinned": "1",
+            "created_at": "2026-11-01T10:00:00",
+            "updated_at": "2026-11-02T11:00:00",
+            "password_fp": "edb31158f0c0301d",
+            "totp_fp": "",
+            "custom_fields_fp": ""
+          },
+          {
+            "uid": "ff00ff00ff00ff00",
+            "platform": "GitHub",
+            "username": "alice",
+            "url": "",
+            "category": "",
+            "note": "",
+            "pinned": "0",
+            "created_at": "",
+            "updated_at": "",
+            "password_fp": "c70ebadc0890c54b",
+            "totp_fp": "8be5d113c0871ce1",
+            "custom_fields_fp": "c94e3203d178fa18"
+          }
+        ],
+        "identities": [
+          {
+            "uid": "1111222233334444",
+            "kind": "email",
+            "value": "alice@example.com",
+            "label": "主邮箱",
+            "ownership": "self",
+            "owner_note": "",
+            "note": "",
+            "created_at": "2026-11-01T10:00:00",
+            "updated_at": ""
+          }
+        ],
+        "links": [
+          {
+            "uid": "5555666677778888",
+            "account_uid": "a1b2c3d4e5f60718",
+            "identity_uid": "1111222233334444",
+            "relation": "bound"
+          }
+        ],
+        "categories": [
+          {
+            "uid": "9999aaaabbbbcccc",
+            "name": "社交",
+            "sort_order": "3"
+          }
+        ],
+        "history": [
+          {
+            "uid": "ddddeeeeffff0000",
+            "account_uid": "a1b2c3d4e5f60718",
+            "password_fp": "da75f14528c809ee",
+            "changed_at": "2026-10-30T09:00:00"
+          }
+        ]
+      },
+      "canonical_json": "{\"accounts\":[[\"a1b2c3d4e5f60718\",\"微信\",\"wx-user\",\"https://weixin.qq.com/\",\"社交\",\"备注里有\\\"引号\\\"与\\\\反斜杠\",\"1\",\"edb31158f0c0301d\",\"\",\"\"],[\"ff00ff00ff00ff00\",\"GitHub\",\"alice\",\"\",\"\",\"\",\"0\",\"c70ebadc0890c54b\",\"8be5d113c0871ce1\",\"c94e3203d178fa18\"]],\"identities\":[[\"1111222233334444\",\"email\",\"alice@example.com\",\"主邮箱\",\"self\",\"\",\"\"]],\"links\":[[\"5555666677778888\",\"a1b2c3d4e5f60718\",\"1111222233334444\",\"bound\"]],\"categories\":[[\"9999aaaabbbbcccc\",\"社交\",\"3\"]],\"history\":[[\"ddddeeeeffff0000\",\"a1b2c3d4e5f60718\",\"da75f14528c809ee\"]]}",
+      "expected": "8c771b11b25303c597a01c288c2747fd0a5d342bfdfd3a3bbd72dab9bbd69211"
+    }
+  ]
+}

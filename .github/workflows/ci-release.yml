@@ -46,7 +46,7 @@ jobs:
           Write-Host "构建版本：$v"
 
       - name: 桌面端单元测试（pytest）
-        run: python -m pytest tests/test_pwgraph.py tests/test_vault_diff.py tests/test_sync_identity.py tests/test_sync_merge.py tests/test_sync_apply.py tests/test_sync_m4.py -q
+        run: python -m pytest tests/test_pwgraph.py tests/test_vault_diff.py tests/test_sync_identity.py tests/test_sync_merge.py tests/test_sync_apply.py tests/test_sync_m4.py tests/test_golden_vectors.py -q
 
       - name: 打包 Windows 单文件 exe
         run: pwsh -NoProfile -File packaging/build.ps1 -Version "${{ steps.ver.outputs.value }}"

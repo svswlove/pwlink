@@ -82,6 +82,12 @@ object VaultCrypto {
         "vault_edit_history",
         "cat_uncat_index",
         "privacy_mask_config",
+        // 跨端同步：库级身份与同步游标，随库走但不进公开头
+        "vault_id",
+        "key_epoch",
+        "key_id",
+        "last_sync_id",
+        "last_applied_plan_id",
     )
 
     val DEPRECATED_META_KEYS: Set<String> = linkedSetOf("hint", "hint_positions")
