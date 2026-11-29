@@ -157,6 +157,28 @@ jobs:
           PWGRAPH_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: pwsh -NoProfile -File packaging/build_android.ps1 -Version "${{ steps.ver.outputs.value }}"
 
+      - name: 失败时打印单测报告（排障用）
+        if: failure()
+        shell: pwsh
+        run: |
+          # Gradle 控制台只印异常类名，看不到 message；把 XML 报告里的失败原文倒出来
+          $root = Join-Path $env:LOCALAPPDATA "pwgraph-android-build/app/test-results/testDebugUnitTest"
+          if (-not (Test-Path $root)) { Write-Host "没有测试报告目录：$root"; exit 0 }
+          Get-ChildItem $root -Filter *.xml | ForEach-Object {
+            [xml]$x = Get-Content $_.FullName
+            foreach ($case in $x.testsuite.testcase) {
+              if ($case.failure) {
+                Write-Host "===== $($case.classname).$($case.name) ====="
+                Write-Host $case.failure.'#text'
+              }
+            }
+          }
+          $stderr = Join-Path $env:TEMP "pwgraph_pc_stderr.log"
+          if (Test-Path $stderr) {
+            Write-Host "===== 桌面测试服务 stderr ====="
+            Get-Content $stderr -Tail 60
+          }
+
       - name: 跨端双向互通测试（Python ↔ Kotlin）
         run: python -m pytest tests/test_android_interop.py -q
 
