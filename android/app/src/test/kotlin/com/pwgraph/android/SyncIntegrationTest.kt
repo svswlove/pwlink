@@ -15,6 +15,7 @@ import com.pwgraph.android.core.sync.QrPayload
 import com.pwgraph.android.core.sync.SyncApply
 import com.pwgraph.android.core.sync.SyncCallbacks
 import com.pwgraph.android.core.sync.SyncClient
+import com.pwgraph.android.core.sync.SyncEndpoint
 import com.pwgraph.android.core.sync.SyncRemoteException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -308,6 +309,28 @@ class SyncIntegrationTest {
     }
 
     // ---------------- 1. 配对与安全闸门 ----------------
+
+    @Test
+    fun recoveredEndpointIsPersisted() {
+        assumeTrue("环境里没有 Python 或 cryptography，跳过跨语言联调", PyServer.pythonAvailable())
+        PyServer(tmp.newFolder("pc_m5c"), pcPassword, accounts = 1).use { pc ->
+            val phone = newPhone("phone_m5c")
+            pairPhone(pc, phone)
+            initPhone(pc, phone)
+
+            // 模拟「记忆里的地址已经失效、靠 mDNS 找回来」：先存一个死端口，
+            // 再把真实地址当成候选传进来（与 PwGraphViewModel 传 extra 的方式一致）
+            val goodPort = pc.port
+            phone.state.saveState(phone.state.loadState().copy(lastIp = "127.0.0.1", lastPort = 1))
+            val r = phone.client.sync(Recorder(),
+                endpoints = listOf(SyncEndpoint("127.0.0.1", goodPort)))
+            assertTrue("应该靠候选地址同步成功：${r.route}", r.route == "in_sync" || r.route == "done")
+
+            val st = phone.state.loadState()
+            assertEquals("同步成功后要把实际用上的端口记下来", goodPort, st.lastPort)
+            assertEquals("127.0.0.1", st.lastIp)
+        }
+    }
 
     @Test
     fun pairThenInitThenRegularSync() {

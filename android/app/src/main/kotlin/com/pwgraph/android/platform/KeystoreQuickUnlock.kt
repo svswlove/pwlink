@@ -60,7 +60,11 @@ class KeystoreQuickUnlock(private val context: Context) {
         private const val PIN_ALIAS_PREFIX = "pwgraph_pin_"
         private const val PIN_SCRYPT_N = 16384
         /** 连续 7 天没有用主密码验证过，就强制回退手输一次。 */
-        private const val MAX_VERIFY_AGE_MS = 7L * 24 * 60 * 60 * 1000
+        internal const val MAX_VERIFY_AGE_MS = 7L * 24 * 60 * 60 * 1000
+
+        /** 验证时效判定（纯函数，便于单元测试）：从未验过也算过期。 */
+        internal fun isVerifyStale(lastVerifiedAt: Long, nowMs: Long): Boolean =
+            lastVerifiedAt <= 0L || (nowMs - lastVerifiedAt) > MAX_VERIFY_AGE_MS
     }
 
     fun vaultFingerprint(salt: String, check: String): String {
@@ -78,8 +82,7 @@ class KeystoreQuickUnlock(private val context: Context) {
         val pinReady = !rec?.pinOuterCipherB64.isNullOrEmpty() && !rec?.pinOuterIvB64.isNullOrEmpty() &&
             !rec?.pinSaltB64.isNullOrEmpty() && hasKeystoreKey(PIN_ALIAS_PREFIX + vaultFp)
         val lastVerified = rec?.lastVerifiedAt ?: 0L
-        val stale = lastVerified <= 0L ||
-            (System.currentTimeMillis() - lastVerified) > MAX_VERIFY_AGE_MS
+        val stale = isVerifyStale(lastVerified, System.currentTimeMillis())
         return QuickUnlockCapabilities(
             biometricHardwareAvailable = hwOk,
             biometricEnrolledForVault = bioReady && !stale,

@@ -96,6 +96,14 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
 
     LaunchedEffect(Unit) { vm.refreshSyncInfo() }
 
+    // 6 位核对码与「输入电脑主密码」弹窗都属于敏感界面：即使主人关掉防截屏总开关，
+    // 这两处也强制 FLAG_SECURE（系统截屏与多任务缩略图都拿不到明文）
+    val sensitiveVisible = st.sas.length == 6 || vm.syncPasswordPrompt != null
+    DisposableEffect(sensitiveVisible) {
+        if (sensitiveVisible) vm.beginSensitiveSurface()
+        onDispose { if (sensitiveVisible) vm.endSensitiveSurface() }
+    }
+
     // 同步进行中屏幕常亮：读到一半黑屏会把连接一起弄断
     DisposableEffect(st.running) {
         val window = (context as? android.app.Activity)?.window

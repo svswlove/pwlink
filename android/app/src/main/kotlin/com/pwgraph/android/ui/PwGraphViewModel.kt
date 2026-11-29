@@ -113,6 +113,19 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     var suppressShieldOnce by mutableStateOf(false)
         private set
 
+    /** 正在展示敏感内容（密码明文、新主密码输入、6 位核对码）的界面计数。
+     *  只要大于 0，主 Activity 就强制开 FLAG_SECURE，不受「防截屏」总开关影响。 */
+    var sensitiveSurfaceCount by mutableStateOf(0)
+        private set
+
+    fun beginSensitiveSurface() {
+        sensitiveSurfaceCount += 1
+    }
+
+    fun endSensitiveSurface() {
+        if (sensitiveSurfaceCount > 0) sensitiveSurfaceCount -= 1
+    }
+
     var isUnlocked by mutableStateOf(false)
         private set
     var isBusy by mutableStateOf(false)

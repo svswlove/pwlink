@@ -48,6 +48,9 @@ MODE_SYNC = "sync"
 MAX_BODY = 32 * 1024 * 1024      # 一份逻辑快照最多 32MB，够几千条账号
 MAX_FAILURES = 5
 DEFAULT_IDLE = 300.0
+# 单条连接的空闲读超时：单会话设计下，一条挂着不动的 keep-alive 会永久占住唯一会话位，
+# 后面对端只能收到 409 busy。测试会把这个值调小来验证回收。
+SOCKET_IDLE_TIMEOUT = 60.0
 _TLS_HANDSHAKE_TIMEOUT = 15.0
 
 # 固定高位端口：端口一变，手机的 adb reverse 映射与旧地址全部作废。
@@ -182,7 +185,7 @@ class _SyncHTTPServer(ThreadingHTTPServer):
             except OSError:
                 pass
             raise OSError(f"tls handshake failed: {exc}") from exc
-        tls_sock.settimeout(60)   # 单会话设计下，空闲长连接必须死：否则一条祽掉的 keep-alive
+        tls_sock.settimeout(SOCKET_IDLE_TIMEOUT)   # 单会话设计下，空闲长连接必须死：否则一条祽掉的 keep-alive
         # 会永久占着唯一会话位，后面对端永远收到 409 busy（真机上手机被系统杀掉就是这个场景）
         return tls_sock, addr
 

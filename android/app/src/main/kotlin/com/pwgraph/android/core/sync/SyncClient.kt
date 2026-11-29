@@ -121,6 +121,16 @@ class SyncClient(
              timeoutMs: Long = 120_000): PairResult {
         resetCancel()
         val masterKey = requireKey()
+        try {
+            return pairWithKey(qr, callbacks, masterKey, timeoutMs)
+        } finally {
+            // 主密钥是 currentKeyCopy() 的副本，用完立即抹掉，不等 GC
+            masterKey.fill(0)
+        }
+    }
+
+    private fun pairWithKey(qr: QrPayload, callbacks: SyncCallbacks,
+                            masterKey: ByteArray, timeoutMs: Long): PairResult {
         val ident = state.ensureTlsIdentity()
         val ctx = SyncTls.buildContext(qr.pcCertSha256)          // 配对是单向 TLS
 
@@ -192,8 +202,21 @@ class SyncClient(
              endpoints: List<SyncEndpoint>? = null): SyncResult {
         resetCancel()
         val masterKey = requireKey()
-        val pairKey = state.unwrapPairKey(masterKey)
-            ?: throw SyncRemoteException("no_pair_key", "本机配对密钥解不开，重新配对一次")
+        var pairKeyRef: ByteArray? = null
+        try {
+            val pairKey = state.unwrapPairKey(masterKey)
+                ?: throw SyncRemoteException("no_pair_key", "本机配对密钥解不开，重新配对一次")
+            pairKeyRef = pairKey
+            return syncWithKeys(callbacks, masterKey, pairKey, maxWaitMs, endpoints)
+        } finally {
+            // 两个密钥都是内存里的副本：无论成功失败，退出前都抹掉
+            masterKey.fill(0)
+            pairKeyRef?.fill(0)
+        }
+    }
+
+    private fun syncWithKeys(callbacks: SyncCallbacks, masterKey: ByteArray, pairKey: ByteArray,
+                             maxWaitMs: Long, endpoints: List<SyncEndpoint>?): SyncResult {
         val peerSha = state.peerCertSha256()
             ?: throw SyncRemoteException("not_paired", "还没有配对过电脑")
         val ident = state.ensureTlsIdentity()

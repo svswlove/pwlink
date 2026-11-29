@@ -24,9 +24,13 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val flagSecure = viewModel.flagSecureEnabled
+            // 敏感界面（密码/身份明文、新主密码输入、6 位核对码）不受用户关掉总开关的影响
+            val sensitiveActive = viewModel.sensitiveSurfaceCount > 0 ||
+                viewModel.revealedAccountIds.isNotEmpty() ||
+                viewModel.revealedIdentityIds.isNotEmpty()
             val darkTheme = viewModel.darkTheme
-            LaunchedEffect(flagSecure) {
-                applyFlagSecure(flagSecure)
+            LaunchedEffect(flagSecure, sensitiveActive) {
+                applyFlagSecure(flagSecure || sensitiveActive)
             }
             // 状态栏/导航栏图标随主题反色：浅色主题画深色图标，深色主题画浅色图标，
             // 避免白底上看不见状态栏（targetSdk 35 起强制 edge-to-edge，不手动设就会错配）
