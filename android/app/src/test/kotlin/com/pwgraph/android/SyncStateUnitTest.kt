@@ -148,4 +148,17 @@ class SyncStateUnitTest {
         assertEquals("", state.peerDeviceId())
         assertNotEquals("", state.ensureDeviceId())
     }
+
+    @Test
+    fun exportCertificateForCrossLanguageCheck() {
+        // 手写 DER 到底能不能被 OpenSSL（Python cryptography）吃下去，靠桌面端那份测试验。
+        // 这里把一份真实生成的证书与私钥落到 build/ 下，供人工取一份提交为固定样本。
+        val state = newState()
+        val ident = state.ensureTlsIdentity()
+        val outDir = File("build/cross-check").apply { mkdirs() }
+        File(outDir, "android_self_signed_cert.pem").writeText(ident.certPem, Charsets.US_ASCII)
+        File(outDir, "android_self_signed_key.pem").writeText(ident.keyPem, Charsets.US_ASCII)
+        println("导出证书到 ${outDir.absolutePath}，SHA-256=${ident.certSha256}")
+        assertTrue(File(outDir, "android_self_signed_cert.pem").length() > 200)
+    }
 }

@@ -3189,6 +3189,7 @@ function openModal(title, bodyHtml, onSave, opts = {}) {
 function closeModal() {
   $("#modal").hidden = true;
   $("#modal-body").innerHTML = "";
+  stopSyncPanelPolling();
   if (_modalCancelCb) {
     const cb = _modalCancelCb;
     _modalCancelCb = null;
@@ -3570,6 +3571,7 @@ function openSettingsModal(initialTab = "sec") {
       <button type="button" data-tab="sec" class="${initialTab === "sec" ? "on" : ""}">安全与锁屏</button>
       <button type="button" data-tab="key" class="${initialTab === "key" ? "on" : ""}">U 盘救援密钥</button>
       <button type="button" data-tab="data" class="${initialTab === "data" ? "on" : ""}">备份与同步</button>
+      <button type="button" data-tab="sync" class="${initialTab === "sync" ? "on" : ""}">设备同步</button>
     </div>
 
     <div id="tab-sec" class="gate-section" ${initialTab === "sec" ? "" : "hidden"}>
@@ -3708,6 +3710,10 @@ function openSettingsModal(initialTab = "sec") {
         </div>
       </div>
     </div>
+
+    <div id="tab-sync" class="gate-section" ${initialTab === "sync" ? "" : "hidden"}>
+      <div id="sync-panel"><p class="muted small">载入中…</p></div>
+    </div>
   `, null, { hideSave: true, wide: true });
 
   const body = $("#modal-body");
@@ -3720,8 +3726,12 @@ function openSettingsModal(initialTab = "sec") {
       $("#tab-sec", body).hidden = tab !== "sec";
       $("#tab-key", body).hidden = tab !== "key";
       $("#tab-data", body).hidden = tab !== "data";
+      const syncPane = body.querySelector("#tab-sync");
+      if (syncPane) syncPane.hidden = tab !== "sync";
+      if (tab === "sync") startSyncPanelPolling(); else stopSyncPanelPolling();
     };
   });
+  if (initialTab === "sync") startSyncPanelPolling();
 
   // 本机绑定状态与开机校验
   paintEnvState(st);
@@ -4574,3 +4584,428 @@ if (syncChan) {
 }
 
 boot().then(() => sendHeartbeat());
+
+// ---------- 设备同步控制台（四个面板共用一份后端状态） ----------
+// 设计要点：页面不存任何会话状态。每次轮询都从 /api/sync/console 现取，
+// 用户刷新页面等于重新拉一次，自然回到当前步骤（二维码 / 核对码 / 裁决 / 进度）。
+const SYNC_POLL = { timer: null, busy: false };
+
+function stopSyncPanelPolling() {
+  if (SYNC_POLL.timer) {
+    clearInterval(SYNC_POLL.timer);
+    SYNC_POLL.timer = null;
+  }
+}
+
+function startSyncPanelPolling() {
+  stopSyncPanelPolling();
+  refreshSyncPanel();
+  SYNC_POLL.timer = setInterval(refreshSyncPanel, 600);
+}
+
+async function refreshSyncPanel() {
+  const box = document.getElementById("sync-panel");
+  if (!box) {
+    stopSyncPanelPolling();
+    return;
+  }
+  if (SYNC_POLL.busy) return;
+  SYNC_POLL.busy = true;
+  try {
+    const st = await api("/api/sync/console");
+    if (st && !st.error) renderSyncPanel(box, st);
+  } catch (_) {
+    // 页面关掉或服务停了就自己停轮询，不刷错误
+  } finally {
+    SYNC_POLL.busy = false;
+  }
+}
+
+const SYNC_STAGE_TEXT = {
+  idle: "未启动",
+  listening: "监听中",
+  pairing_pending: "等待核对",
+  paired: "配对完成",
+  connected: "已连接",
+  receiving: "接收手机数据",
+  waiting_conflicts: "等待裁决",
+  waiting_decision: "等待裁决",
+  resolved_waiting_phone: "等手机确认",
+  waiting_ack: "等待手机落盘",
+  decision_done: "裁决已提交",
+  done: "已完成",
+};
+
+const SYNC_SECRET_FIELDS = new Set(["password", "totp", "custom_fields"]);
+
+function syncMask(value) {
+  return value ? "••••••（已隐藏）" : "（空）";
+}
+
+function syncFieldLabel(field) {
+  return {
+    platform: "平台", username: "账号", url: "网址", category: "分组",
+    note: "备注", pinned: "置顶", password: "密码", totp: "2FA 密钥",
+    custom_fields: "自定义字段", name: "名称", sort_order: "排序", relation: "关系",
+  }[field] || field;
+}
+
+function syncStageBar(st) {
+  const order = ["listening", "connected", "receiving", "waiting_conflicts",
+                 "waiting_decision", "waiting_ack", "done"];
+  const idx = order.indexOf(st.stage);
+  return `<div class="sync-stage-bar">${
+    ["监听", "握手", "传数据", "裁决", "下发", "完成"].map((label, i) => {
+      const on = idx >= 0 && i <= Math.min(idx, 5);
+      return `<span class="sync-stage${on ? " on" : ""}">${label}</span>`;
+    }).join("")
+  }</div>`;
+}
+
+function buildSyncHtml(st) {
+  if (!st.unlocked) {
+    return `<div class="note-box">密码库处于锁定状态，先解锁才能开启同步。</div>`;
+  }
+  if (!st.running) {
+    return `
+      <div class="note-box" style="line-height:1.7">
+        ${st.paired
+          ? "这台手机已经配对过，启动后进入同步模式（双向证书校验）。"
+          : "还没有配对的手机，启动后进入配对模式，用手机扫二维码。"}
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button type="button" class="primary" id="sync-start">启动同步</button>
+        ${st.paired ? `<button type="button" class="sm danger" id="sync-unpair">解除配对</button>` : ""}
+      </div>
+      <p class="muted small" style="margin-top:10px">
+        只在打开期间监听，空闲 5 分钟自动关闭。库身份 ${escapeHtml(st.vault_id || "—")}。
+      </p>`;
+  }
+
+  const parts = [];
+  parts.push(`<div class="sync-head">
+      <span class="sync-dot"></span>
+      <b>${escapeHtml(SYNC_STAGE_TEXT[st.stage] || st.stage)}</b>
+      <span class="muted small">${escapeHtml(st.stage_detail || "")}</span>
+      <span class="muted small" id="sync-countdown"></span>
+    </div>`);
+  parts.push(syncStageBar(st));
+
+  if (st.pairing) {
+    parts.push(`
+      <div class="sync-sas">
+        <div class="muted small">手机上显示的六位数字应该和这里一样</div>
+        <div class="sync-sas-code">${escapeHtml(st.pairing.sas)}</div>
+        <div class="muted small">对端设备 ${escapeHtml(st.pairing.phone_device_id)}</div>
+        <div style="display:flex;gap:8px;justify-content:center;margin-top:10px">
+          <button type="button" class="primary" id="sync-approve">确认一致，允许配对</button>
+          <button type="button" class="sm danger" id="sync-reject">拒绝</button>
+        </div>
+      </div>`);
+  }
+
+  if (st.decision) {
+    parts.push(buildDecisionHtml(st));
+  } else if ((st.conflicts || []).length) {
+    parts.push(buildConflictsHtml(st));
+  } else {
+    if (st.qr_svg) {
+      parts.push(`<div class="sync-qr">${st.qr_svg}</div>`);
+      parts.push(`<div class="muted small" style="text-align:center">
+        用手机扫这张码${st.mode === "sync" ? "（重连用，不含配对码）" : ""}</div>`);
+    } else if (st.qr_error) {
+      parts.push(`<div class="note-box">二维码生成失败：${escapeHtml(st.qr_error)}</div>`);
+    }
+    const ips = (st.qr && st.qr.ips) || [];
+    parts.push(`<div class="sync-hint">
+      <div>局域网地址：${ips.length ? ips.map(ip => `${escapeHtml(ip)}:${st.port}`).join(" · ") : "没找到可用网卡"}</div>
+      ${st.adb_command ? `<div>USB 备用：<code>${escapeHtml(st.adb_command)}</code>
+        <button type="button" class="sm" id="sync-copy-adb">复制</button></div>` : ""}
+    </div>`);
+  }
+
+  parts.push(`<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+      <button type="button" class="sm" id="sync-stop">停止监听</button>
+      ${st.paired ? `<button type="button" class="sm" id="sync-reconnect-qr">亮出重连二维码</button>` : ""}
+    </div>`);
+
+  return parts.join("");
+}
+
+function buildDecisionHtml(st) {
+  const d = st.decision;
+  if (d.kind === "generation") {
+    const pc = d.pc || {};
+    const ph = d.phone || {};
+    return `
+      <div class="sync-conflict-card">
+        <div class="sync-conflict-title">两端主密码不在同一代</div>
+        <div class="muted small">电脑第 ${escapeHtml(pc.key_epoch || "?")} 代 · 手机第 ${escapeHtml(ph.key_epoch || "?")} 代。
+          选哪一边，另一边就要改成它的密码。程序不会自己去试哪边对。</div>
+        <label class="check-row" style="margin-top:8px">
+          <input type="radio" name="sync-gen" value="pc" checked>
+          <span>保留电脑主密码（电脑已解锁，直接确认）</span>
+        </label>
+        <label class="check-row">
+          <input type="radio" name="sync-gen" value="phone">
+          <span>保留手机主密码（需在下面输入手机当前密码）</span>
+        </label>
+        <input type="password" id="sync-gen-pw" placeholder="手机当前主密码" autocomplete="new-password" hidden>
+        <div id="sync-gen-err" class="err"></div>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button type="button" class="primary" id="sync-gen-submit">确认并继续</button>
+        </div>
+      </div>`;
+  }
+  const pcv = d.pc_vault_id || "";
+  const phv = d.phone_vault_id || "";
+  return `
+    <div class="sync-conflict-card">
+      <div class="sync-conflict-title">两台机器上不是同一个密码库</div>
+      <div class="muted small">电脑库 ${escapeHtml(pcv.slice(0, 8))} · 手机库 ${escapeHtml(phv.slice(0, 8))}。
+        合并只在这一次初始化时做，之后都走正常的增量同步。</div>
+      <div class="sync-stats">
+        <span>电脑：${st.accounts} 个账号 / ${st.identities} 个身份 / ${st.categories} 个分组</span>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button type="button" class="sm" data-cross="pc">以电脑覆盖手机</button>
+        <button type="button" class="sm" data-cross="phone">以手机覆盖电脑</button>
+        <button type="button" class="primary" data-cross="merge">合并两份密码库</button>
+      </div>
+    </div>`;
+}
+
+function buildConflictsHtml(st) {
+  const rows = (st.conflicts || []).map((c, i) => {
+    const head = `<div class="sync-conflict-title">第 ${i + 1} 条 · ${
+      { account_field: "账号字段被两端各改了一次", identity_field: "身份字段被两端各改了一次",
+        field: "字段被两端各改了一次", presence: "一边有一边没有",
+        delete_modify: "一边删了、另一边改了", dangling_link: "绑定指向了不存在的对象",
+        orphan_category: "账号挂着的分组不见了" }[c.kind] || c.kind
+    }</div>`;
+
+    if (c.kind === "presence") {
+      const side = c.only_in === "local" ? "电脑" : "手机";
+      return `<div class="sync-conflict-card">${head}
+        <div class="muted small">「${escapeHtml(c.platform || c.name || c.uid)}」只在${side}上存在。</div>
+        <label class="check-row"><input type="radio" name="cf-${i}" value="keep" checked>
+          <span>保留它</span></label>
+        <label class="check-row"><input type="radio" name="cf-${i}" value="drop">
+          <span>丢弃它</span></label>
+      </div>`;
+    }
+
+    if (c.kind === "delete_modify") {
+      return `<div class="sync-conflict-card">${head}
+        <div class="muted small">${c.deleted_by === "local" ? "电脑" : "手机"}删了它，
+          ${c.modified_by === "local" ? "电脑" : "手机"}又改过它。</div>
+        <label class="check-row"><input type="radio" name="cf-${i}" value="confirm_delete" checked>
+          <span>确认删除（会记一条删除记录）</span></label>
+        <label class="check-row"><input type="radio" name="cf-${i}" value="keep_modified">
+          <span>保留修改版（撤销删除记录）</span></label>
+      </div>`;
+    }
+
+    if (c.kind === "dangling_link") {
+      return `<div class="sync-conflict-card">${head}
+        <div class="muted small">这条绑定指向的账号或身份已经不存在了。</div>
+        <label class="check-row"><input type="radio" name="cf-${i}" value="drop_link" checked>
+          <span>删掉这条绑定</span></label>
+      </div>`;
+    }
+
+    if (c.kind === "orphan_category") {
+      return `<div class="sync-conflict-card">${head}
+        <div class="muted small">账号「${escapeHtml(c.platform || "")} ${escapeHtml(c.username || "")}」
+          原来挂在「${escapeHtml(c.category || "")}」，这个分组现在没了。</div>
+        <label class="check-row"><input type="radio" name="cf-${i}" value="clear" checked>
+          <span>移回「未分类」</span></label>
+        <label class="check-row"><input type="radio" name="cf-${i}" value="map">
+          <span>改挂到 <input type="text" id="cf-map-${i}" placeholder="分组名" style="width:120px"></span></label>
+      </div>`;
+    }
+
+    const fields = c.fields || [c];
+    const fieldRows = fields.map((f, j) => {
+      const isSecret = SYNC_SECRET_FIELDS.has(f.field);
+      const showLocal = isSecret ? syncMask(f.local) : (f.local || "（空）");
+      const showRemote = isSecret ? syncMask(f.remote) : (f.remote || "（空）");
+      const showBase = isSecret ? "—" : (f.base || "（空）");
+      return `<div class="sync-field-row">
+        <div class="sync-field-name">${escapeHtml(syncFieldLabel(f.field))}</div>
+        <div class="sync-field-choices">
+          <label><input type="radio" name="cf-${i}" value="local" checked>
+            <span class="sync-val">电脑：${escapeHtml(String(showLocal))}</span></label>
+          <label><input type="radio" name="cf-${i}" value="remote">
+            <span class="sync-val">手机：${escapeHtml(String(showRemote))}</span></label>
+        </div>
+        <div class="muted small">上次同步时是：${escapeHtml(String(showBase))}</div>
+        ${isSecret && (f.local || f.remote) ? `<button type="button" class="sm" data-reveal="${i}-${j}">显示明文</button>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="sync-conflict-card">${head}<div class="muted small">
+      「${escapeHtml(c.platform || "")} ${escapeHtml(c.username || c.uid)}」</div>${fieldRows}</div>`;
+  }).join("");
+
+  return `
+    <div class="note-box" style="margin-bottom:8px">
+      还有 ${(st.conflicts || []).length} 条没裁决，裁决完才能继续。此刻电脑端密码库只读。
+    </div>
+    ${rows}
+    <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+      <button type="button" class="primary" id="sync-resolve-submit">确认并继续同步</button>
+      <button type="button" class="sm danger" id="sync-cancel">取消本次同步</button>
+    </div>`;
+}
+
+function collectSyncChoices(box, st) {
+  const choices = {};
+  (st.conflicts || []).forEach((c, i) => {
+    const picked = box.querySelector(`input[name="cf-${i}"]:checked`);
+    if (!picked) return;
+    if (c.kind === "orphan_category" && picked.value === "map") {
+      const nameEl = box.querySelector(`#cf-map-${i}`);
+      choices[String(i)] = { choice: "map_to_existing", category: (nameEl?.value || "").trim() };
+    } else {
+      choices[String(i)] = picked.value;
+    }
+  });
+  return choices;
+}
+
+function bindSyncActions(box, st) {
+  const on = (sel, fn) => {
+    const el = box.querySelector(sel);
+    if (el) el.onclick = fn;
+  };
+
+  on("#sync-start", async () => {
+    await api("/api/sync/start", {});
+    refreshSyncPanel();
+  });
+  on("#sync-stop", async () => {
+    await api("/api/sync/stop", {});
+    refreshSyncPanel();
+  });
+  on("#sync-approve", async () => {
+    await api("/api/sync/pair_approve", {});
+    refreshSyncPanel();
+  });
+  on("#sync-reject", async () => {
+    await api("/api/sync/pair_reject", {});
+    refreshSyncPanel();
+  });
+  on("#sync-cancel", async () => {
+    await api("/api/sync/cancel", {});
+    refreshSyncPanel();
+  });
+  on("#sync-unpair", async () => {
+    if (!confirm("解除配对后，这台手机要重新扫码才能同步。确定？")) return;
+    await api("/api/sync/stop", {});
+    toast("解除配对需要重新启动一次配对流程；当前先停了监听。", "warn");
+    refreshSyncPanel();
+  });
+  on("#sync-copy-adb", async () => {
+    try {
+      await navigator.clipboard.writeText(st.adb_command);
+      toast("adb 命令已复制");
+    } catch (_) {
+      toast("复制失败，请手动选中复制", "warn");
+    }
+  });
+  on("#sync-reconnect-qr", () => refreshSyncPanel());
+
+  on("#sync-resolve-submit", async () => {
+    const choices = collectSyncChoices(box, st);
+    const missing = (st.conflicts || []).length - Object.keys(choices).length;
+    if (missing > 0) {
+      toast(`还有 ${missing} 条没选`, "warn");
+      return;
+    }
+    await api("/api/sync/resolve", { choices });
+    refreshSyncPanel();
+  });
+
+  box.querySelectorAll("[data-cross]").forEach(btn => {
+    btn.onclick = async () => {
+      const choice = btn.dataset.cross;
+      if (choice !== "merge") {
+        const target = choice === "pc" ? "手机" : "电脑";
+        if (!confirm(`确定用另一边的库整个覆盖${target}吗？覆盖后原数据只能在滚动快照里找回。`)) return;
+      }
+      await api("/api/sync/decide", { kind: "cross_vault", choice });
+      refreshSyncPanel();
+    };
+  });
+
+  box.querySelectorAll('input[name="sync-gen"]').forEach(radio => {
+    radio.onchange = () => {
+      const pw = box.querySelector("#sync-gen-pw");
+      if (pw) pw.hidden = radio.value !== "phone" || !radio.checked;
+    };
+  });
+  on("#sync-gen-submit", async () => {
+    const picked = box.querySelector('input[name="sync-gen"]:checked');
+    const choice = picked ? picked.value : "pc";
+    const pwEl = box.querySelector("#sync-gen-pw");
+    const password = choice === "phone" ? (pwEl?.value || "") : "";
+    const errEl = box.querySelector("#sync-gen-err");
+    if (choice === "phone" && !password) {
+      if (errEl) errEl.textContent = "请输入手机当前的主密码";
+      return;
+    }
+    const res = await api("/api/sync/decide", { kind: "generation", choice, password });
+    if (res && res.error) {
+      if (errEl) errEl.textContent = res.error;
+      return;
+    }
+    if (errEl) errEl.textContent = "";
+    if (res && res.keyfile_reset_hint) {
+      toast("旧 Windows 密钥文件已作废，请到「U 盘救援密钥」重新生成", "warn");
+    }
+    refreshSyncPanel();
+  });
+
+  box.querySelectorAll("[data-reveal]").forEach(btn => {
+    btn.onclick = () => {
+      const [i, j] = btn.dataset.reveal.split("-").map(Number);
+      const c = (st.conflicts || [])[i];
+      if (!c) return;
+      const f = (c.fields || [c])[j];
+      const card = btn.closest(".sync-conflict-card");
+      const spans = card.querySelectorAll(".sync-val");
+      if (btn.textContent === "显示明文") {
+        if (spans[0]) spans[0].textContent = "电脑：" + (f.local || "（空）");
+        if (spans[1]) spans[1].textContent = "手机：" + (f.remote || "（空）");
+        btn.textContent = "隐藏";
+      } else {
+        if (spans[0]) spans[0].textContent = "电脑：" + syncMask(f.local);
+        if (spans[1]) spans[1].textContent = "手机：" + syncMask(f.remote);
+        btn.textContent = "显示明文";
+      }
+    };
+  });
+}
+
+function renderSyncPanel(box, st) {
+  const sig = [st.running, st.stage, st.port, (st.conflicts || []).length,
+               st.decision ? st.decision.kind : "", st.paired,
+               st.pairing ? st.pairing.sas : "", st.unlocked].join("|");
+  if (box.dataset.sig === sig && box.dataset.rendered === "1") {
+    const t = box.querySelector("#sync-countdown");
+    if (t && st.idle_deadline) {
+      const left = Math.max(0, Math.round(st.idle_deadline - Date.now() / 1000));
+      t.textContent = `（空闲 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} 后自动关闭）`;
+    }
+    return;
+  }
+  box.dataset.sig = sig;
+  box.dataset.rendered = "1";
+  box.innerHTML = buildSyncHtml(st);
+  bindSyncActions(box, st);
+  const t = box.querySelector("#sync-countdown");
+  if (t && st.idle_deadline) {
+    const left = Math.max(0, Math.round(st.idle_deadline - Date.now() / 1000));
+    t.textContent = `（空闲 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} 后自动关闭）`;
+  }
+}

@@ -312,6 +312,92 @@ class SyncServer:
         self._sess: dict | None = None
         self._lock = threading.RLock()
 
+        # 给界面看的状态机：阶段 + 失败原因 + 空闲截止时间
+        self._stage = "idle"
+        self._stage_detail = ""
+        self._ui_choices: dict = {}
+
+    # ------------------------------------------------------------------
+    # 阶段状态（界面轮询用）
+    # ------------------------------------------------------------------
+
+    def _set_stage(self, stage: str, detail: str = ""):
+        self._stage = stage
+        self._stage_detail = detail
+
+    def idle_deadline(self) -> float:
+        return self._last_activity + self._idle_timeout
+
+    def console_state(self) -> dict:
+        """一次性把界面要的东西全给出来：不存会话状态在页面里，刷新也能回来。"""
+        with self._lock:
+            view = None
+            try:
+                view = self._local_view()
+            except Exception:
+                view = None
+            pairing = None
+            if self._pair:
+                pairing = {
+                    "sas": self._pair["sas"],
+                    "phone_device_id": self._pair["phone_device_id"],
+                    "phone_cert_sha256": self._pair["phone_cert_sha256"],
+                    "approved": self._pair["approved"],
+                }
+            decision = (self._sess or {}).get("decision")
+            conflicts = ((self._sess or {}).get("plan") or {}).get("conflicts") or []
+            state = {
+                "running": self.is_running(),
+                "mode": self._mode,
+                "port": self._port,
+                "stage": self._stage,
+                "stage_detail": self._stage_detail,
+                "idle_deadline": self.idle_deadline() if self.is_running() else 0,
+                "failure": self.failure_state(),
+                "paired": bool(self._store.peer()),
+                "peer_device_id": (self._store.peer() or {}).get("device_id", ""),
+                "pairing": pairing,
+                "decision": decision,
+                "conflicts": conflicts,
+                "ui_choices": dict(self._ui_choices),
+                "unlocked": view is not None,
+                "vault_id": (view.vault_id if view else ""),
+                "key_epoch": (view.key_epoch if view else ""),
+                "accounts": len(view.accounts) if view else 0,
+                "identities": len(view.identities) if view else 0,
+                "categories": len(view.categories) if view else 0,
+                "staged": self._staged_summary(),
+                "plan_stats": ((self._sess or {}).get("plan") or {}).get("stats") or {},
+            }
+            if self.is_running():
+                state["qr"] = self.qr_payload()
+            return state
+
+    def submit_resolutions(self, choices: dict) -> bool:
+        """电脑端 UI 把裁决结果交进来；手机端轮询到它会自己去提交。"""
+        with self._lock:
+            if not self._sess or not (self._sess.get("plan") or {}).get("conflicts"):
+                return False
+            self._ui_choices = dict(choices)
+            self._set_stage("resolved_waiting_phone", "裁决已提交，等手机确认")
+            return True
+
+    def submit_decision(self, kind: str, choice: str, password: str = "") -> dict:
+        """电脑端 UI 的世代/跨库裁决入口（与 HTTP 路径同一套逻辑）。"""
+        sess = self._sess
+        if not sess:
+            raise ProtocolError("还没开始同步", "no_session")
+        key = self._master_key()
+        body = {"kind": kind, "choice": choice, "password": password}
+        if kind == "generation":
+            status, payload = self._decide_generation(body, sess, key)
+        elif kind == "cross_vault":
+            status, payload = self._decide_cross_vault(body, sess, key)
+        else:
+            raise ProtocolError(f"未知的裁决类型：{kind}", "bad_choice")
+        self._set_stage("decision_done", "裁决已提交，等手机上传数据")
+        return payload
+
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
@@ -341,6 +427,7 @@ class SyncServer:
         self._httpd = httpd
         self._port = httpd.server_address[1]
         self._last_activity = time.time()
+        self._set_stage("listening", "等待手机连接" if mode == MODE_SYNC else "等待手机扫码")
 
         self._thread = threading.Thread(target=httpd.serve_forever,
                                         kwargs={"poll_interval": 0.2}, daemon=True)
@@ -354,6 +441,7 @@ class SyncServer:
         httpd = self._httpd
         self._httpd = None
         self._sess = None
+        self._set_stage("idle", "")
         if httpd is not None:
             try:
                 httpd.shutdown()
@@ -539,6 +627,8 @@ class SyncServer:
             ("POST", "/sync/resolve"): self._sync_resolve,
             ("POST", "/sync/ack"): self._sync_ack,
             ("POST", "/sync/discard"): self._sync_discard,
+            ("GET", "/sync/pending"): self._sync_pending,
+            ("POST", "/sync/pending"): self._sync_pending,
             ("GET", "/sync/container"): self._sync_container,
             ("GET", "/sync/init_container"): self._sync_init_container,
             ("GET", "/sync/ping"): lambda body, sock: (200, {"ok": True,
@@ -591,6 +681,7 @@ class SyncServer:
                 "approved": False,
                 "rejected": False,
             }
+        self._set_stage("pairing_pending", "等电脑端核对 6 位数字")
         return 200, {
             "ok": True,
             "sas": sas,
@@ -624,6 +715,7 @@ class SyncServer:
             self._store.set_peer(pair["phone_device_id"], pair["phone_cert_pem"])
             self._pair = None
         self._reset_failures()
+        self._set_stage("paired", "配对完成")
         return 200, {"ok": True, "pc_device_id": self._store.ensure_device_id()}
 
     # ------------------------------------------------------------------
@@ -654,6 +746,7 @@ class SyncServer:
             raise ProtocolError("这台手机的证书和配对时记录的不一致", "peer_mismatch")
 
         nonce_pc = proto.new_nonce()
+        self._set_stage("connected", "已连接，正在校验解锁状态")
         with self._lock:
             self._sess = {
                 "nonce_pc": nonce_pc,
@@ -738,15 +831,22 @@ class SyncServer:
                                            "key_id": pc_state["key_id"]},
                                     "phone": {"key_epoch": phone_state.get("key_epoch"),
                                               "key_id": phone_state.get("key_id")}}
+            self._set_stage("waiting_decision", "两端主密码不在同一代，等电脑端选定")
         elif route == proto.ROUTE_CROSS_VAULT:
             with self._lock:
                 sess["decision"] = {"kind": "cross_vault",
                                     "pc_vault_id": pc_state["vault_id"],
                                     "phone_vault_id": phone_state.get("vault_id")}
+            self._set_stage("waiting_decision", "两端不是同一个库，等电脑端三选一")
         elif route == proto.ROUTE_INIT_FROM_PC:
             # 手机是空库：直接走「电脑库下发」，不需要用户再点一次
             with self._lock:
                 sess["intent"] = "override_pc"
+            self._set_stage("receiving", "手机是空库，准备下发电脑主库")
+        elif route == proto.ROUTE_IN_SYNC:
+            self._set_stage("done", "两端已一致")
+        else:
+            self._set_stage("receiving", reason)
         self._reset_failures()
         return 200, reply
 
@@ -921,6 +1021,7 @@ class SyncServer:
         with self._lock:
             sess["plan"] = plan
         if not plan.get("ready"):
+            self._set_stage("waiting_conflicts", f"{len(plan['conflicts'])} 条冲突待裁决")
             return 200, {"ok": True, "route": "conflict",
                          "plan_id": plan["plan_id"],
                          "conflicts": plan["conflicts"],
@@ -991,6 +1092,8 @@ class SyncServer:
             sess["plan"] = plan
             sess["route"] = "apply"
             sess["target_sync_id"] = target_sync_id
+            self._ui_choices = {}
+        self._set_stage("waiting_ack", "已下发，等手机落盘回执")
         return 200, {
             "ok": True,
             "route": "apply",
@@ -1089,9 +1192,25 @@ class SyncServer:
             sess["route"] = proto.ROUTE_IN_SYNC
             sess["intent"] = None
             sess["require_peer_rekey"] = False
+            self._ui_choices = {}
         self._reset_failures()
+        self._set_stage("done", "同步完成")
         return 200, {"ok": True, "sync_id": meta["target_sync_id"],
                      "snapshot": commit.get("snapshot", "")}
+
+    def _sync_pending(self, body: dict, sock):
+        """手机轮询这里：拿电脑端是否已裁决、裁决结果是什么。"""
+        sess = self._sess_or_fail()
+        with self._lock:
+            return 200, {
+                "ok": True,
+                "stage": self._stage,
+                "route": sess.get("route"),
+                "decision": sess.get("decision"),
+                "conflicts": ((sess.get("plan") or {}).get("conflicts") or []),
+                "choices": dict(self._ui_choices),
+                "require_peer_rekey": bool(sess.get("require_peer_rekey")),
+            }
 
     def _sync_discard(self, body: dict, sock):
         """放弃本次暂存：用户取消冲突裁决或换一台手机时用。"""

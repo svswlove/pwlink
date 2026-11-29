@@ -488,6 +488,95 @@ class TestInitAndColdRestore(_Base):
 # 六、无明文残留
 # ===========================================================================
 
+# ===========================================================================
+# 七、电脑端界面驱动（页面点选 → 手机继续）
+# ===========================================================================
+
+class TestDesktopUiDriven(PairedBase):
+    """验证「人在浏览器上裁决、手机只管等」这条路径——页面不存状态，全靠后端。"""
+
+    def test_conflict_resolved_from_console(self):
+        import threading
+        import time as _t
+
+        self.phone.add_account("知乎", "zhihu-user", "v1")
+        self.phone.sync("127.0.0.1", self.port)
+        _set_pc_password(self.pc_repo, self.pc_key_now(), "zhihu-user", "pc-v2")
+        self.phone.set_account_password("zhihu-user", "phone-v2")
+
+        result = {}
+
+        def run():
+            try:
+                result["r"] = self.phone.sync("127.0.0.1", self.port, wait_for_pc=True)
+            except Exception as exc:      # noqa: BLE001
+                result["err"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+
+        conflicts = []
+        for _ in range(400):
+            state = self.server.console_state()
+            if state["conflicts"]:
+                conflicts = state["conflicts"]
+                self.assertEqual(state["stage"], "waiting_conflicts")
+                break
+            _t.sleep(0.05)
+        self.assertTrue(conflicts, "电脑端应该能看到待裁决项")
+
+        choices = {str(i): "local" for i in range(len(conflicts))}
+        self.assertTrue(self.server.submit_resolutions(choices))
+        worker.join(30)
+        self.assertNotIn("err", result, result.get("err"))
+        self.assertEqual(result["r"]["route"], "done", result["r"])
+        self.assertEqual(self.server.console_state()["stage"], "done")
+
+    def test_generation_decided_from_console(self):
+        import threading
+        import time as _t
+
+        self.phone.change_password("ui-phone-pass")
+        self.phone.add_account("知乎", "zhihu-user", "zh-pass")
+        result = {}
+
+        def run():
+            try:
+                result["r"] = self.phone.sync("127.0.0.1", self.port, wait_for_pc=True)
+            except Exception as exc:      # noqa: BLE001
+                result["err"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+
+        decision = None
+        for _ in range(400):
+            state = self.server.console_state()
+            if state["decision"]:
+                decision = state["decision"]
+                break
+            _t.sleep(0.05)
+        self.assertTrue(decision, "电脑端应该看到世代裁决请求")
+        self.assertEqual(decision["kind"], "generation")
+
+        self.server.submit_decision("generation", "phone", "ui-phone-pass")
+        worker.join(40)
+        self.assertNotIn("err", result, result.get("err"))
+        self.assertEqual(result["r"]["route"], "done", result["r"])
+        self.assertEqual(self.phone.account_count(), 3)
+
+    def test_console_state_survives_refresh(self):
+        """页面刷新 = 重新拉一次 console；只要后端状态在，就能回到同一步。"""
+        self.phone.add_account("知乎", "zhihu-user", "zh-pass")
+        self.phone.sync("127.0.0.1", self.port)
+        state = self.server.console_state()
+        for key in ("running", "stage", "paired", "vault_id", "accounts",
+                    "key_epoch", "staged", "conflicts", "decision"):
+            self.assertIn(key, state)
+        self.assertNotIn("pair_key", state)        # 密钥材料绝不出网
+        self.assertNotIn("master", str(state).lower())
+
+
 class TestNoPlaintextResidue(PairedBase):
 
     PLAIN = "ZZZPLAINMARKER9f2a"

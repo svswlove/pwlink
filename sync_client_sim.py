@@ -307,11 +307,22 @@ class PhoneSimulator:
             raise RemoteError("auth_failed", "电脑的解锁证明不匹配，可能连到了伪装的服务")
         return conn, ctx, pair_key, auth
 
+    def _poll_pc(self, conn, predicate, timeout: float = 90.0, interval: float = 0.15):
+        """电脑端可能由人在界面上裁决：手机这边等着就行，不靠猜。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            st = self._post(conn, "/sync/pending", {})
+            if predicate(st):
+                return st
+            time.sleep(interval)
+        raise RemoteError("pc_timeout", "电脑端迟迟没有完成裁决")
+
     def sync(self, host: str, port: int, choices: dict | None = None,
              generation_choice: str | None = None,
              generation_password: str | None = None,
              cross_vault_choice: str | None = None,
              new_password: str | None = None,
+             wait_for_pc: bool = False,
              on_conflicts=None, on_decision=None) -> dict:
         """跑完一次同步：握手 → 按分支走 → 需要时上传快照 → 落盘 → 回执。"""
         conn, ctx, pair_key, auth = self.open_session(host, port)
@@ -326,27 +337,36 @@ class PhoneSimulator:
                 result["decision"] = auth.get("pc_state", {})
                 if on_decision:
                     on_decision("key_generation", auth)
-                if not generation_choice:
+                if generation_choice:
+                    decided = self._post(conn, "/sync/decide", {
+                        "kind": "generation", "choice": generation_choice,
+                        "password": generation_password or "",
+                    })
+                    result["generation"] = decided.get("generation")
+                    route = decided["route"]
+                elif wait_for_pc:
+                    st = self._poll_pc(conn, lambda s: not s.get("decision"))
+                    route = st.get("route") or proto.ROUTE_MERGE
+                    result["generation"] = st.get("decision_result")
+                else:
                     result["needs"] = "generation_decision"
                     return result
-                decided = self._post(conn, "/sync/decide", {
-                    "kind": "generation", "choice": generation_choice,
-                    "password": generation_password or "",
-                })
-                result["generation"] = decided.get("generation")
-                route = decided["route"]
 
             if route == proto.ROUTE_CROSS_VAULT:
                 if on_decision:
                     on_decision("cross_vault", auth)
-                if not cross_vault_choice:
+                if cross_vault_choice:
+                    decided = self._post(conn, "/sync/decide", {
+                        "kind": "cross_vault", "choice": cross_vault_choice})
+                    route = decided["route"]
+                    result["intent"] = decided.get("intent")
+                elif wait_for_pc:
+                    st = self._poll_pc(conn, lambda s: not s.get("decision"))
+                    route = st.get("route") or proto.ROUTE_MERGE
+                else:
                     result["needs"] = "cross_vault_decision"
                     result["decision"] = auth.get("pc_state", {})
                     return result
-                decided = self._post(conn, "/sync/decide", {
-                    "kind": "cross_vault", "choice": cross_vault_choice})
-                route = decided["route"]
-                result["intent"] = decided.get("intent")
 
             if route == proto.ROUTE_COMMIT_PENDING:
                 # 手机已经落过盘，只是回执丢了：直接把现在的摘要交上去让电脑补交。
@@ -384,6 +404,10 @@ class PhoneSimulator:
             if plan.get("route") == "conflict":
                 if on_conflicts:
                     on_conflicts(plan["conflicts"])
+                if not choices and wait_for_pc:
+                    # 电脑端界面上裁决：手机这边等它把人做出的选择送过来
+                    st = self._poll_pc(conn, lambda s: bool(s.get("choices")))
+                    choices = st.get("choices") or {}
                 if not choices:
                     result.update({"route": "conflict", "conflicts": plan["conflicts"],
                                    "needs": "conflict_choices"})

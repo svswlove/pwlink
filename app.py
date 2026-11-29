@@ -88,6 +88,8 @@ CSRF_TOKEN = secrets.token_urlsafe(32)
 RATE_LIMITER = AuthRateLimiter()
 REPO = VaultRepository(DB_PATH)
 SERVER_PORT = PORT
+# 局域网同步服务：一个进程一个，状态全在它身上；页面只轮询、不存状态
+_SYNC_SERVER = {"srv": None}
 
 # 浏览器会话 Cookie：解锁成功后下发，只存在浏览器里。
 # 本机其它程序（包括 Agent 脚本）拿不到这个 Cookie，因此即使服务处于解锁态也调不动敏感接口。
@@ -694,6 +696,45 @@ def _public_summary(summary: dict | None) -> dict | None:
     }
 
 
+def _sync_server():
+    """同步服务单例。控据目录放在库文件旁边，与库物理隔离。"""
+    if _SYNC_SERVER["srv"] is None:
+        from sync_server import SyncServer
+        from sync_state import SyncStateStore
+        state_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "sync_state")
+        _SYNC_SERVER["srv"] = SyncServer(SyncStateStore(state_dir), REPO, DB_PATH)
+    return _SYNC_SERVER["srv"]
+
+
+def _sync_qr_text(qr: dict) -> str:
+    """二维码内容：紧凑串，手机扫到就能找到电脑。用短键名与 base64 指纹，把长度压在 v8 以内。"""
+    raw = bytes.fromhex(qr["pc_cert_sha256"])
+    fp = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    payload = {"i": list(qr.get("ips") or [])[:2], "p": qr["port"], "f": fp}
+    if qr.get("pair_token"):
+        payload["t"] = qr["pair_token"]
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _sync_console() -> dict:
+    """界面唯一数据源：页面不存任何会话状态，全部现取现画，刷新也能回到当前步骤。"""
+    from qr_code import QRCode
+    srv = _sync_server()
+    st = srv.console_state()
+    st["adb_command"] = (f"adb reverse tcp:{st['port']} tcp:{st['port']}"
+                         if st["running"] else "")
+    st["qr_svg"] = ""
+    st["qr_text"] = ""
+    if st["running"] and st.get("qr"):
+        text = _sync_qr_text(st["qr"])
+        st["qr_text"] = text
+        try:
+            st["qr_svg"] = QRCode(text).svg(scale=6, border=3)
+        except Exception as exc:   # 内容超长时界面要能看到原因，而不是空白
+            st["qr_error"] = str(exc)
+    return st
+
+
 def _build_sync_status(key: bytes) -> dict:
     local = REPO.inspect_local_summary(key)
     sync_dir = _load_sync_dir()
@@ -1218,6 +1259,12 @@ class Handler(SimpleHTTPRequestHandler):
             raw = REPO.backup_sqlite_bytes()
             stamp = datetime.date.today().isoformat()
             return self._bytes(raw, "application/octet-stream", filename=f"pwgraph-vault-{stamp}.db")
+
+        if path == "/api/sync/console":
+            key = self._require_key()
+            if key is None:
+                return
+            return self._json(_sync_console())
 
         if path == "/api/sync/status":
             key = self._require_key()
@@ -1775,6 +1822,71 @@ class Handler(SimpleHTTPRequestHandler):
                 "reencrypted": changed,
                 "pending_committed": committed,
             }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
+
+        if path == "/api/sync/start":
+            key = self._require_key()
+            if key is None:
+                return
+            srv = _sync_server()
+            if not srv.is_running():
+                # 没配对过就走配对；配对过就直接开同步模式（mTLS）
+                mode = "sync" if srv._store.peer() else "pairing"
+                try:
+                    srv.start(mode, port=0)
+                except Exception as exc:
+                    return self._json({"error": str(exc)}, 500)
+            return self._json(_sync_console())
+
+        if path == "/api/sync/stop":
+            if self._require_key() is None:
+                return
+            _sync_server().stop()
+            return self._json(_sync_console())
+
+        if path == "/api/sync/pair_approve":
+            if self._require_key() is None:
+                return
+            ok = _sync_server().approve_pairing()
+            return self._json({"ok": ok, **_sync_console()})
+
+        if path == "/api/sync/pair_reject":
+            if self._require_key() is None:
+                return
+            _sync_server().reject_pairing()
+            return self._json(_sync_console())
+
+        if path == "/api/sync/decide":
+            if self._require_key() is None:
+                return
+            from sync_protocol import ProtocolError
+            try:
+                _sync_server().submit_decision(
+                    str(body.get("kind") or ""),
+                    str(body.get("choice") or ""),
+                    str(body.get("password") or ""),
+                )
+            except ProtocolError as exc:
+                return self._json({"error": str(exc), "code": exc.code}, 400)
+            except Exception as exc:
+                return self._json({"error": str(exc)}, 500)
+            return self._json(_sync_console())
+
+        if path == "/api/sync/resolve":
+            if self._require_key() is None:
+                return
+            ok = _sync_server().submit_resolutions(body.get("choices") or {})
+            return self._json({"ok": ok, **_sync_console()})
+
+        if path == "/api/sync/cancel":
+            if self._require_key() is None:
+                return
+            srv = _sync_server()
+            try:
+                srv._sync_discard({}, None)   # 作废暂存，双端零改动
+            except Exception:
+                pass
+            srv.stop()
+            return self._json(_sync_console())
 
         if path == "/api/shutdown":
             with _LOCK:
