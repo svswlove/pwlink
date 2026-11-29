@@ -12,6 +12,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -59,7 +62,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -73,6 +78,7 @@ import com.pwgraph.android.core.graph.GraphNodeKind
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.ui.PwGraphViewModel
 import kotlin.math.hypot
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -122,8 +128,23 @@ fun GraphScreen(
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
-    var sheetNode by remember { mutableStateOf<GraphNode?>(null) }
-    var showFilterSheet by remember { mutableStateOf(false) }
+    // 初始适配倍率：副标题、点阵等阈值都以它为基准，避免绝对 zoom 在不同屏幕密度上跑偏
+    var fitZoom by remember { mutableFloatStateOf(1f) }
+    // 详情卡：cardNode 非空即显示；progress 驱动 graphicsLayer，closing 决定收回方向
+    var cardNode by remember { mutableStateOf<GraphNode?>(null) }
+    var cardClick by remember { mutableStateOf(Offset.Zero) }
+    var cardClosing by remember { mutableStateOf(false) }
+    var cardBounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    val cardProgress = remember { androidx.compose.animation.core.Animatable(0f) }
+    // 顶栏筛选面板：锚在筛选按钮正下方
+    var filterOpen by remember { mutableStateOf(false) }
+    var filterClosing by remember { mutableStateOf(false) }
+    var filterAnchor by remember { mutableStateOf(Offset.Zero) }
+    val filterProgress = remember { androidx.compose.animation.core.Animatable(0f) }
+    var canvasOrigin by remember { mutableStateOf(Offset.Zero) }
+    // 根容器在 window 里的原点：面板/卡片定位一律用「相对根」的坐标，消掉状态栏偏移
+    var rootPos by remember { mutableStateOf(Offset.Zero) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     // 图谱内直接弹账号详情，不跳回密码库首页
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
     var editingAcc by remember { mutableStateOf<AccountSummary?>(null) }
@@ -138,6 +159,7 @@ fun GraphScreen(
         if (visibleNodes.isEmpty() || canvasSize.width <= 0 || canvasSize.height <= 0) {
             panOffset = Offset.Zero
             zoomScale = 1f
+            fitZoom = 1f
             return
         }
         var minX = Float.POSITIVE_INFINITY
@@ -160,6 +182,7 @@ fun GraphScreen(
         val cx = (minX + maxX) / 2f
         val cy = (minY + maxY) / 2f
         zoomScale = fitScale
+        fitZoom = fitScale
         panOffset = Offset(-cx * fitScale, -cy * fitScale)
     }
 
@@ -167,8 +190,103 @@ fun GraphScreen(
         fitToVisible()
     }
 
+    /** 弹详情卡：先记录点击位置（根坐标），首次弹出走全段动画，A→B 直接换内容不重播。 */
+    fun openCard(node: GraphNode, tapRoot: Offset) {
+        cardClick = tapRoot
+        cardClosing = false
+        if (cardNode == null) {
+            cardNode = node
+            scope.launch {
+                cardProgress.snapTo(0f)
+                cardProgress.animateTo(
+                    1f,
+                    androidx.compose.animation.core.tween(
+                        260,
+                        easing = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0f, 1f),
+                    ),
+                )
+            }
+        } else {
+            cardNode = node
+        }
+    }
+
+    fun closeCard() {
+        val cur = cardNode ?: return
+        cardClosing = true
+        scope.launch {
+            cardProgress.animateTo(
+                0f,
+                androidx.compose.animation.core.tween(
+                    190,
+                    easing = androidx.compose.animation.core.CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f),
+                ),
+            )
+            if (cardNode === cur) cardNode = null
+            cardClosing = false
+        }
+    }
+
+    fun openFilter() {
+        filterClosing = false
+        filterOpen = true
+        scope.launch {
+            filterProgress.snapTo(0f)
+            filterProgress.animateTo(
+                1f,
+                androidx.compose.animation.core.tween(
+                    220,
+                    easing = androidx.compose.animation.core.CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f),
+                ),
+            )
+        }
+    }
+
+    fun closeFilter() {
+        if (!filterOpen) return
+        filterClosing = true
+        scope.launch {
+            filterProgress.animateTo(
+                0f,
+                androidx.compose.animation.core.tween(
+                    160,
+                    easing = androidx.compose.animation.core.CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f),
+                ),
+            )
+            filterOpen = false
+            filterClosing = false
+        }
+    }
+
+    /** 把被点节点平移到上半屏 30% 处，避开底部详情卡；已经在附近就不动。 */
+    fun panNodeIntoView(nodeId: String) {
+        val pt = positions[nodeId] ?: return
+        if (canvasSize.width <= 0 || canvasSize.height <= 0) return
+        val centerScreen = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
+        // 目标：水平居中、竖向落在上半屏 30% 处
+        val targetScreen = Offset(canvasSize.width / 2f, canvasSize.height * 0.25f)
+        val target = targetScreen - centerScreen - Offset(pt.x, pt.y) * zoomScale
+        val start = panOffset
+        if ((target - start).getDistance() < 12f) return
+        scope.launch {
+            androidx.compose.animation.core.animate(
+                0f,
+                1f,
+                animationSpec = androidx.compose.animation.core.tween(
+                    260,
+                    easing = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0f, 1f),
+                ),
+            ) { t, _ ->
+                panOffset = start + (target - start) * t
+            }
+        }
+    }
+
     val isDark = vm.darkTheme
 
+    Box(modifier = Modifier
+        .fillMaxSize()
+        .onGloballyPositioned { rootPos = it.positionInRoot() }) {
     Column(modifier = Modifier.fillMaxSize()) {
         // 顶部单行：筛选 / 跳数 / 重置视角 / 隐私（给画布让出高度）
         Row(
@@ -179,7 +297,13 @@ fun GraphScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            IconButton(onClick = { showFilterSheet = true }) {
+            IconButton(
+                onClick = { if (filterOpen) closeFilter() else openFilter() },
+                modifier = Modifier.onGloballyPositioned { coords ->
+                    val pos = coords.positionInRoot()
+                    filterAnchor = Offset(pos.x, pos.y + coords.size.height + 2f) - rootPos
+                },
+            ) {
                 Icon(Icons.Default.FilterList, contentDescription = "筛选图层")
             }
             Surface(
@@ -243,6 +367,7 @@ fun GraphScreen(
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.background)
                 .onSizeChanged { canvasSize = it }
+                .onGloballyPositioned { canvasOrigin = it.positionInRoot() }
                 .pointerInput(Unit) {
                     detectTransformGestures { centroid, pan, zoom, _ ->
                         vm.touchActivity()
@@ -270,9 +395,11 @@ fun GraphScreen(
                             )
                             if (hit != null) {
                                 vm.graphSelectedNodeId = hit.id
-                                sheetNode = hit
+                                openCard(hit, canvasOrigin + tap)
+                                panNodeIntoView(hit.id)
                             } else {
                                 vm.graphSelectedNodeId = null
+                                if (cardNode != null) closeCard()
                             }
                         },
                         onDoubleTap = { tap ->
@@ -311,6 +438,7 @@ fun GraphScreen(
                     selectedId = vm.graphSelectedNodeId,
                     pan = panOffset,
                     zoom = zoomScale,
+                    fitZoom = fitZoom,
                     dark = isDark,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -319,56 +447,62 @@ fun GraphScreen(
         }
     }
 
-    // 图层筛选：从顶部单行点开，不再常驻一排芯片
-    if (showFilterSheet) {
-        ModalBottomSheet(onDismissRequest = { showFilterSheet = false }) {
-            Column(
+    // 筛选面板：以筛选按钮为锚点就地展开（透明点击层兼做收起）
+        if (filterOpen) {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("显示哪些节点", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                GraphFilter.entries.forEach { gf ->
-                    val selected = vm.graphFilter == gf
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                            .clickable {
-                                vm.graphFilter = gf
-                                showFilterSheet = false
-                            }
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(gf.label, modifier = Modifier.weight(1f))
-                        if (selected) Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
+                    .matchParentSize()
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    ) { closeFilter() },
+            )
+            FilterPanel(
+                anchor = filterAnchor,
+                progress = filterProgress.value,
+                closing = filterClosing,
+                current = vm.graphFilter,
+                onPick = { gf ->
+                    vm.graphFilter = gf
+                    closeFilter()
+                },
+            )
+        }
+
+        // 节点详情卡：底部悬浮，按点击方向展开；A→B 时原地换内容不重播
+        val node = cardNode
+        if (node != null) {
+            val maxDx = with(androidx.compose.ui.platform.LocalDensity.current) { 64.dp.toPx() }
+            val maxUp = with(androidx.compose.ui.platform.LocalDensity.current) { 72.dp.toPx() }
+            val maxDown = with(androidx.compose.ui.platform.LocalDensity.current) { 48.dp.toPx() }
+            val origin = remember(node, cardClick, cardBounds, maxDx, maxUp, maxDown) {
+                computeCardOrigin(cardClick.x, cardClick.y, cardBounds, maxDx, maxUp, maxDown)
+            }
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val maxCardH = maxHeight * 0.58f
+                NodeDetailCard(
+                    node = node,
+                    snap = snap,
+                    vm = vm,
+                    progress = cardProgress.value,
+                    closing = cardClosing,
+                    origin = origin,
+                    onBoundsChanged = { cardBounds = it },
+                    onToggleFocus = {
+                        vm.graphFocusNodeId = if (vm.graphFocusNodeId == node.id) null else node.id
+                        closeCard()
+                    },
+                    onOpenAccount = { aid ->
+                        closeCard()
+                        detailAccountId = aid
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(start = 12.dp, end = 12.dp, bottom = 20.dp)
+                        .heightIn(max = maxCardH),
+                )
             }
         }
-    }
-
-    // 单击节点 Bottom Sheet：直出换绑清单 / 下游平台 / 共用密码连坐列表
-    if (sheetNode != null) {
-        val node = sheetNode!!
-        GraphNodeInspectorSheet(
-            node = node,
-            snap = snap,
-            vm = vm,
-            onDismiss = { sheetNode = null },
-            onToggleFocus = {
-                vm.graphFocusNodeId = if (vm.graphFocusNodeId == node.id) null else node.id
-                sheetNode = null
-            },
-            onOpenAccount = { aid ->
-                sheetNode = null
-                detailAccountId = aid
-            },
-        )
     }
 
     // 图谱页内的账号详情弹窗（不切 Tab，关掉就回到图）
@@ -492,138 +626,3 @@ private fun hitTestNode(
     return null
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun GraphNodeInspectorSheet(
-    node: GraphNode,
-    snap: VaultSnapshot,
-    vm: PwGraphViewModel,
-    onDismiss: () -> Unit,
-    onToggleFocus: () -> Unit,
-    onOpenAccount: (Long) -> Unit,
-) {
-    val (_, accToIdent) = remember(snap.accounts, snap.identities) {
-        com.pwgraph.android.core.storage.VaultRepository.computeMergedEmailMap(snap.accounts, snap.identities)
-    }
-
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(node.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    if (node.subtitle.isNotEmpty()) {
-                        Text(node.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                OutlinedButton(onClick = onToggleFocus) {
-                    Text(if (vm.graphFocusNodeId == node.id) "退出聚焦" else "聚焦子图")
-                }
-            }
-
-            if (node.kind == GraphNodeKind.IDENTITY) {
-                val ident = snap.identities.find { it.id == node.entityId }
-                val linkedAccIds = snap.links.filter { it.identityId == node.entityId }.map { it.accountId }.toSet()
-                val linkedAccs = snap.accounts.filter { it.id in linkedAccIds }
-                if (ident?.ownership == "other") {
-                    Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(10.dp)) {
-                        Text(
-                            text = "⚠ 此身份标记为「他人所有」（${ident.ownerNote.ifEmpty { "代绑" }}），建议逐步换绑为本人手机/邮箱。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(10.dp),
-                        )
-                    }
-                }
-                Text(
-                    "已绑定的平台（${linkedAccs.size} 个）",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                if (linkedAccs.isEmpty()) {
-                    Text("该身份当前未绑定任何平台（闲置状态）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    linkedAccs.forEach { acc ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onOpenAccount(acc.id) },
-                        ) {
-                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(acc.platform, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                Text(
-                                    if (vm.privacyMask && snap.privacyMaskConfig.fields.username) "••••••" else acc.username,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                val acc = snap.accounts.find { it.id == node.entityId }
-                val boundIdentIds = snap.links.filter { it.accountId == node.entityId }.map { it.identityId }.toSet()
-                val boundIdents = snap.identities.filter { it.id in boundIdentIds }
-                val mirroredIdent = accToIdent[node.entityId]
-                val downstreamAccs = if (mirroredIdent != null) {
-                    val dIds = snap.links.filter { it.identityId == mirroredIdent.id }.map { it.accountId }.toSet()
-                    snap.accounts.filter { it.id in dIds && it.id != node.entityId }
-                } else emptyList()
-
-                if (boundIdents.isNotEmpty()) {
-                    Text("绑定的手机 / 邮箱 (${boundIdents.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    boundIdents.forEach { ident ->
-                        Surface(
-                            color = if (ident.ownership == "other") MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = "${if (ident.kind == "phone") "手机" else "邮箱"}：${if (vm.privacyMask && snap.privacyMaskConfig.fields.identities) "••••••" else ident.value}",
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
-                    }
-                }
-
-                if (downstreamAccs.isNotEmpty()) {
-                    Text(
-                        "原生主邮箱合一 · 下游绑定平台 (${downstreamAccs.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    downstreamAccs.forEach { da ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onOpenAccount(da.id) },
-                        ) {
-                            Row(modifier = Modifier.padding(10.dp)) {
-                                Text(da.platform, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                Text(da.username, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-
-                if (acc != null) {
-                    Button(
-                        onClick = { onOpenAccount(acc.id) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("查看/编辑账号详情与改密") }
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-        }
-    }
-}

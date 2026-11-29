@@ -80,6 +80,7 @@ private data class GraphPalette(
     val dotAlpha: Float,
     val edgeNeutral: Color,
     val edgeNeutralAlpha: Float,
+    val edgeMidAlpha: Float,
     val edgeActive: Color,
     val edgeActiveGlow: Color,
     val edgeActiveGlowAlpha: Float,
@@ -107,7 +108,8 @@ private fun buildPalette(dark: Boolean): GraphPalette = if (dark) {
         dot = Color(0xFF94A3B8),
         dotAlpha = 0.11f,
         edgeNeutral = Color(0xFF475569),
-        edgeNeutralAlpha = 0.30f,
+        edgeNeutralAlpha = 0.38f,
+        edgeMidAlpha = 0.30f,
         edgeActive = Color(0xFF60A5FA),
         edgeActiveGlow = Color(0xFF3B82F6),
         edgeActiveGlowAlpha = 0.22f,
@@ -120,8 +122,8 @@ private fun buildPalette(dark: Boolean): GraphPalette = if (dark) {
         accountShadowAlpha = 0f,
         textPrimary = Color(0xFFE2E8F0),
         textSecondary = Color(0xFF94A3B8),
-        labelBacking = Color(0xFF0F1624),
-        labelBackingAlpha = 0.62f,
+        labelBacking = Color(0xFF0B111E),
+        labelBackingAlpha = 0.85f,
         socketCut = Color(0xFF0B1220),
         dimNodeAlpha = 0.36f,
         dimEdgeAlpha = 0.10f,
@@ -134,7 +136,8 @@ private fun buildPalette(dark: Boolean): GraphPalette = if (dark) {
         dot = Color(0xFF64748B),
         dotAlpha = 0.16f,
         edgeNeutral = Color(0xFF94A3B8),
-        edgeNeutralAlpha = 0.45f,
+        edgeNeutralAlpha = 0.59f,
+        edgeMidAlpha = 0.50f,
         edgeActive = Color(0xFF2563EB),
         edgeActiveGlow = Color(0xFF2563EB),
         edgeActiveGlowAlpha = 0.15f,
@@ -147,8 +150,8 @@ private fun buildPalette(dark: Boolean): GraphPalette = if (dark) {
         accountShadowAlpha = 0.15f,
         textPrimary = Color(0xFF1E293B),
         textSecondary = Color(0xFF64748B),
-        labelBacking = Color(0xFFF8FAFC),
-        labelBackingAlpha = 0.86f,
+        labelBacking = Color(0xFFF4F7FB),
+        labelBackingAlpha = 0.88f,
         socketCut = Color(0xFFF4F7FC),
         dimNodeAlpha = 0.40f,
         dimEdgeAlpha = 0.12f,
@@ -170,6 +173,7 @@ internal fun GraphCanvas(
     selectedId: String?,
     pan: Offset,
     zoom: Float,
+    fitZoom: Float,
     dark: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -189,6 +193,7 @@ internal fun GraphCanvas(
             selectedId = selectedId,
             pan = pan,
             zoom = zoom,
+            fitZoom = fitZoom,
             pal = palette,
             labelPaint = labelPaint,
             innerPaint = innerPaint,
@@ -247,6 +252,7 @@ private fun DrawScope.drawGraphScene(
     selectedId: String?,
     pan: Offset,
     zoom: Float,
+    fitZoom: Float,
     pal: GraphPalette,
     labelPaint: Paint,
     innerPaint: Paint,
@@ -367,9 +373,10 @@ private fun DrawScope.drawGraphScene(
                 val fromAlpha = if (focused) 0.45f else 0.62f
                 val fromColor = identityAccentColor(identitySide, pal).copy(alpha = fromAlpha * w)
                 val toColor = pal.edgeNeutral.copy(alpha = pal.edgeNeutralAlpha * w)
-                // 三色停靠：中段仍走身份色，避免与中性灰直接混成橄榄泥色
+                // 三色停靠：中段仍走中性灰但更实，避免与身份色直接混成橄榄泥色
+                val midColor = pal.edgeNeutral.copy(alpha = pal.edgeMidAlpha * w)
                 val brush = Brush.linearGradient(
-                    colors = listOf(fromColor, fromColor.copy(alpha = fromColor.alpha * 0.55f), toColor),
+                    colors = listOf(fromColor, midColor, toColor),
                     start = if (identitySide.id == p.to.id) sb else sa,
                     end = if (identitySide.id == p.to.id) sa else sb,
                 )
@@ -540,8 +547,10 @@ private fun DrawScope.drawGraphScene(
             // 孤立账号：外圈极细点虚线，一眼看出"没绑身份的孤岛"
             if (n.kind == GraphNodeKind.ACCOUNT && n.degree == 0) {
                 drawCircle(
-                    color = pal.edgeNeutral.copy(alpha = (if (pal.dark) 0.45f else 0.55f) * alpha),
-                    radius = halfW + 4.5f * zoom,
+                    color = (if (pal.dark) Color(0xFF64748B) else Color(0xFF94A3B8)).copy(
+                        alpha = (if (pal.dark) 0.45f else 0.55f) * alpha,
+                    ),
+                    radius = halfW + 3.5f * zoom,
                     center = c,
                     style = Stroke(
                         width = 1f * comp,
@@ -615,12 +624,11 @@ private fun DrawScope.drawGraphScene(
             }
         } else {
             val iconColor = style.contentTint.copy(alpha = alpha)
-            val iconLeft = c.x - halfW + 7f * zoom * grow
-            val iconCy = c.y
+            // 图标水平垂直双居中，不再靠左留一大片空白
             if (n.identKind == "phone") {
-                drawPhoneGlyph(iconLeft, iconCy, zoom * grow, iconColor)
+                drawPhoneGlyph(c.x, c.y, zoom * grow * 1.18f, iconColor)
             } else {
-                drawMailGlyph(iconLeft, iconCy, zoom * grow, iconColor)
+                drawMailGlyph(c.x, c.y, zoom * grow * 1.18f, iconColor)
             }
 
             // 枢纽计数角标：右上角挂绑定的账号数
@@ -643,8 +651,10 @@ private fun DrawScope.drawGraphScene(
     drawLabels(
         nodes = ordered,
         weights = weights,
+        focused = focused,
         selectedId = selectedId,
         zoom = zoom,
+        fitZoom = fitZoom,
         comp = comp,
         textDamp = textDamp,
         pal = pal,
@@ -660,8 +670,10 @@ private fun DrawScope.drawGraphScene(
 private fun DrawScope.drawLabels(
     nodes: List<GraphNode>,
     weights: Map<String, Float>,
+    focused: Boolean,
     selectedId: String?,
     zoom: Float,
+    fitZoom: Float,
     comp: Float,
     textDamp: Float,
     pal: GraphPalette,
@@ -760,9 +772,11 @@ private fun DrawScope.drawLabels(
         val baseline = placed.center.y - (fm.ascent + fm.descent) / 2f
         drawContext.canvas.nativeCanvas.drawText(shown, placed.center.x, baseline, paint)
 
-        // 放大到 1.45x 以上补一行副标题（账号用户名 / 身份明文），线性淡入不硬跳
-        if (zoom > 1.45f && n.subtitle.isNotBlank()) {
-            val fade = ((zoom - 1.45f) / 0.15f).coerceIn(0f, 1f)
+        // 副标题按适配倍率的相对阈值触发：默认全图不显示，放大到 1.45 倍适配才出
+        val subThreshold = fitZoom * 1.45f
+        val forced = focused && wt > 0.99f
+        if ((forced || zoom > subThreshold) && n.subtitle.isNotBlank()) {
+            val fade = if (forced) 1f else ((zoom - subThreshold) / (subThreshold * 0.15f)).coerceIn(0f, 1f)
             val mainSize = paint.textSize
             paint.textSize = mainSize * 0.72f
             val sub = ellipsize(paint, n.subtitle, maxW * 1.2f)
@@ -850,9 +864,9 @@ private fun nodeBox(node: GraphNode): NodeBox = when (node.kind) {
     }
     // 手机=横胶囊、邮箱=锐角矩形：形状本身就是一级编码，灰度下也能分辨
     GraphNodeKind.IDENTITY -> if (node.identKind == "phone") {
-        NodeBox(70f, 38f, 19f, false)
+        NodeBox(56f, 34f, 17f, false)
     } else {
-        NodeBox(64f, 40f, 8f, false)
+        NodeBox(50f, 36f, 7f, false)
     }
 }
 
@@ -904,7 +918,7 @@ private fun styleOf(node: GraphNode, pal: GraphPalette): NodeStyle {
             borderAlpha = 1f,
             innerHighlight = if (pal.dark) Color(0x1FFFE4E6) else Color(0xCCFFFFFF),
             glow = Color(0xFFF43F5E),
-            glowAlpha = if (pal.dark) 0.18f else 0f,
+            glowAlpha = if (pal.dark) 0.13f else 0f,
             shadow = Color(0xFF9F1239),
             shadowAlpha = if (pal.dark) 0f else 0.13f,
             contentTint = if (pal.dark) Color(0xFFFDA4AF) else Color(0xFFBE123C),
@@ -916,7 +930,7 @@ private fun styleOf(node: GraphNode, pal: GraphPalette): NodeStyle {
             borderAlpha = 1f,
             innerHighlight = if (pal.dark) Color(0x1FFFEFC0) else Color(0xCCFFFFFF),
             glow = Color(0xFFF59E0B),
-            glowAlpha = if (pal.dark) 0.16f else 0f,
+            glowAlpha = if (pal.dark) 0.11f else 0f,
             shadow = Color(0xFF78350F),
             shadowAlpha = if (pal.dark) 0f else 0.13f,
             contentTint = if (pal.dark) Color(0xFFFCD34D) else Color(0xFFB45309),
@@ -928,7 +942,7 @@ private fun styleOf(node: GraphNode, pal: GraphPalette): NodeStyle {
             borderAlpha = 1f,
             innerHighlight = if (pal.dark) Color(0x1FECFDF5) else Color(0xCCFFFFFF),
             glow = Color(0xFF10B981),
-            glowAlpha = if (pal.dark) 0.16f else 0f,
+            glowAlpha = if (pal.dark) 0.11f else 0f,
             shadow = Color(0xFF064E3B),
             shadowAlpha = if (pal.dark) 0f else 0.13f,
             contentTint = if (pal.dark) Color(0xFF6EE7B7) else Color(0xFF047857),
@@ -936,10 +950,11 @@ private fun styleOf(node: GraphNode, pal: GraphPalette): NodeStyle {
     }
 }
 
-/** 手机图标：圆角外框 + 底部横条，12×16 世界单位。 */
-private fun DrawScope.drawPhoneGlyph(left: Float, cy: Float, s: Float, color: Color) {
+/** 手机图标：圆角外框 + 底部横条，13×17 世界单位，以 (cx, cy) 为中心。 */
+private fun DrawScope.drawPhoneGlyph(cx: Float, cy: Float, s: Float, color: Color) {
     val w = 13f * s
     val h = 17f * s
+    val left = cx - w / 2f
     val r = 2.6f * s
     drawRoundRect(
         color = color,
@@ -957,10 +972,11 @@ private fun DrawScope.drawPhoneGlyph(left: Float, cy: Float, s: Float, color: Co
     )
 }
 
-/** 邮箱图标：矩形外框 + 顶部 V 形折盖，15×11 世界单位。 */
-private fun DrawScope.drawMailGlyph(left: Float, cy: Float, s: Float, color: Color) {
+/** 邮箱图标：矩形外框 + 顶部 V 形折盖，16×12 世界单位，以 (cx, cy) 为中心。 */
+private fun DrawScope.drawMailGlyph(cx: Float, cy: Float, s: Float, color: Color) {
     val w = 16f * s
     val h = 12f * s
+    val left = cx - w / 2f
     drawRoundRect(
         color = color,
         topLeft = Offset(left, cy - h / 2f),
