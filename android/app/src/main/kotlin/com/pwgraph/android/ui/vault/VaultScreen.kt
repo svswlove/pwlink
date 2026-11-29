@@ -8,6 +8,7 @@ package com.pwgraph.android.ui.vault
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -103,13 +104,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.pwgraph.android.core.crypto.PasswordTools
 import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.model.AccountDraft
@@ -161,6 +168,7 @@ fun VaultScreen(
     var renamingCatTarget by remember { mutableStateOf<String?>(null) }
     var deletingCatTarget by remember { mutableStateOf<String?>(null) }
     var showBatchMoveSheet by remember { mutableStateOf(false) }
+    var searchExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialDetailAccountId) {
         if (initialDetailAccountId != null) {
@@ -250,6 +258,16 @@ fun VaultScreen(
                         scope.launch { drawerState.close() }
                     },
                     onTogglePinned = { vm.onlyPinnedFilter = !vm.onlyPinnedFilter },
+                    layoutIsList = vm.vaultLayoutMode == VaultLayoutMode.LIST,
+                    onToggleLayout = {
+                        val next = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) {
+                            VaultLayoutMode.MATRIX
+                        } else {
+                            VaultLayoutMode.LIST
+                        }
+                        vm.setVaultLayout(next)
+                        scope.launch { drawerState.close() }
+                    },
                     onAddCategory = {
                         showCreateCatDialog = true
                         scope.launch { drawerState.close() }
@@ -272,42 +290,25 @@ fun VaultScreen(
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = vm.searchQuery,
-                        onValueChange = {
-                            vm.touchActivity()
-                            vm.searchQuery = it
-                        },
-                        placeholder = null,
-                        leadingIcon = { Icon(Icons.Default.Search, null, Modifier.size(18.dp)) },
-                        trailingIcon = {
-                            if (vm.searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { vm.searchQuery = "" }) {
-                                    Icon(Icons.Default.Close, null, Modifier.size(18.dp))
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f).height(48.dp),
-                    )
-                    // 隐私小眼睛 + 长按或设置进入自定义字段
-                    Surface(
-                        color = if (vm.privacyMask) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { vm.togglePrivacyMask() }) {
-                                Icon(
-                                    imageVector = if (vm.privacyMask) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = "隐私小眼睛遮罩",
-                                    tint = if (vm.privacyMask) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            IconButton(onClick = { showPrivacyConfigSheet = true }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Default.Tune, contentDescription = "自定义遮蔽字段", modifier = Modifier.size(16.dp))
-                            }
+                if (searchExpanded) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedTextField(
+                            value = vm.searchQuery,
+                            onValueChange = {
+                                vm.touchActivity()
+                                vm.searchQuery = it
+                            },
+                            placeholder = { Text("搜索平台 / 账号 / 备注") },
+                            leadingIcon = { Icon(Icons.Default.Search, null, Modifier.size(18.dp)) },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f).height(48.dp),
+                        )
+                        IconButton(onClick = {
+                            vm.searchQuery = ""
+                            searchExpanded = false
+                        }) {
+                            Icon(Icons.Default.Close, contentDescription = "关闭搜索")
                         }
                     }
                 }
@@ -317,6 +318,10 @@ fun VaultScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
+                    // 搜索：平时只是一个按钮，点开才展开输入框
+                    IconButton(onClick = { searchExpanded = true }) {
+                        Icon(Icons.Default.Search, contentDescription = "搜索")
+                    }
                     val curLabel = when (vm.categoryFilter) {
                         "" -> "全部"
                         "__uncat__" -> "未分类"
@@ -357,26 +362,39 @@ fun VaultScreen(
                             tint = if (vm.onlyPinnedFilter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton(onClick = {
-                        vm.vaultSortMode = when (vm.vaultSortMode) {
-                            VaultSortMode.PLATFORM -> VaultSortMode.UPDATED
-                            VaultSortMode.UPDATED -> VaultSortMode.RECENT
-                            VaultSortMode.RECENT -> VaultSortMode.PLATFORM
+                    // 排序：两态胶囊（按平台 / 按更新时间）
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            SortHalf("平台", selected = vm.vaultSortMode == VaultSortMode.PLATFORM) {
+                                vm.vaultSortMode = VaultSortMode.PLATFORM
+                            }
+                            SortHalf("时间", selected = vm.vaultSortMode != VaultSortMode.PLATFORM) {
+                                vm.vaultSortMode = VaultSortMode.UPDATED
+                            }
                         }
-                    }) {
-                        Icon(Icons.Default.Sort, contentDescription = "排序：${vm.vaultSortMode.label}")
                     }
-                    IconButton(onClick = {
-                        val next = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) {
-                            VaultLayoutMode.MATRIX
-                        } else {
-                            VaultLayoutMode.LIST
-                        }
-                        vm.setVaultLayout(next)
-                    }) {
+                    // 隐私：短按切换遮罩，长按进自定义遮蔽字段
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(if (vm.privacyMask) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .combinedClickable(
+                                onClick = { vm.togglePrivacyMask() },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showPrivacyConfigSheet = true
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(
-                            imageVector = if (vm.vaultLayoutMode == VaultLayoutMode.LIST) Icons.Default.GridView else Icons.Default.ViewList,
-                            contentDescription = "切换列表或卡片矩阵",
+                            imageVector = if (vm.privacyMask) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = "隐私遮罩（长按设置）",
+                            tint = if (vm.privacyMask) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -694,8 +712,10 @@ private fun VaultCategoryDrawer(
     accounts: List<AccountSummary>,
     categoryFilter: String,
     onlyPinned: Boolean,
+    layoutIsList: Boolean,
     onSelectCategory: (String) -> Unit,
     onTogglePinned: () -> Unit,
+    onToggleLayout: () -> Unit,
     onAddCategory: () -> Unit,
     onManageCategories: () -> Unit,
 ) {
@@ -746,6 +766,20 @@ private fun VaultCategoryDrawer(
         }
         HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
         DrawerEntry(
+            label = if (layoutIsList) "切换为卡片视图" else "切换为列表视图",
+            count = null,
+            selected = false,
+            accent = null,
+            leadingIcon = {
+                Icon(
+                    imageVector = if (layoutIsList) Icons.Default.GridView else Icons.Default.ViewList,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            },
+            onClick = onToggleLayout,
+        )
+        DrawerEntry(
             label = "添加分组",
             count = null,
             selected = false,
@@ -760,6 +794,23 @@ private fun VaultCategoryDrawer(
             accent = null,
             leadingIcon = { Icon(Icons.Default.Folder, null, Modifier.size(18.dp)) },
             onClick = onManageCategories,
+        )
+    }
+}
+
+@Composable
+private fun SortHalf(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+            .clickable { onClick() }
+            .padding(horizontal = 9.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
@@ -1717,8 +1768,20 @@ private fun CategoryManagerBottomSheet(
     onSaveOrder: (List<String>, Int?) -> Unit,
 ) {
     val slots = remember(orderedSlots) { mutableStateListOf<String>().apply { addAll(orderedSlots) } }
+    var draggingKey by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableFloatStateOf(0f) }
+    val rowHeightPx = with(LocalDensity.current) { 52.dp.toPx() }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1729,39 +1792,61 @@ private fun CategoryManagerBottomSheet(
                 Text("分组管理与排序", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 TextButton(onClick = onCreateCategory) { Text("+ 新建分组") }
             }
-            Text("调整顺序（含「未分类」锚点）后将加密持久化保存；删除分组绝不删除任何账号。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("长按任意一行上下拖动即可换位；含「未分类」锚点；删除分组绝不删除任何账号。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
             slots.forEachIndexed { idx, key ->
                 val isUncat = key == "__uncat__"
                 val label = if (isUncat) "未分类（系统兜底）" else key
+                val dragging = draggingKey == key
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    color = if (dragging) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    shadowElevation = if (dragging) 8.dp else 0.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer { translationY = if (dragging) dragOffset else 0f },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(key, slots.size) {
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = {
+                                        draggingKey = key
+                                        dragOffset = 0f
+                                    },
+                                    onDragEnd = {
+                                        draggingKey = null
+                                        dragOffset = 0f
+                                    },
+                                    onDragCancel = {
+                                        draggingKey = null
+                                        dragOffset = 0f
+                                    },
+                                    onDrag = { change, amount ->
+                                        change.consume()
+                                        dragOffset += amount.y
+                                        val cur = slots.indexOf(key)
+                                        if (cur >= 0) {
+                                            if (dragOffset > rowHeightPx * 0.6f && cur < slots.lastIndex) {
+                                                val item = slots.removeAt(cur)
+                                                slots.add(cur + 1, item)
+                                                dragOffset -= rowHeightPx
+                                            } else if (dragOffset < -rowHeightPx * 0.6f && cur > 0) {
+                                                val item = slots.removeAt(cur)
+                                                slots.add(cur - 1, item)
+                                                dragOffset += rowHeightPx
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Text("≡", fontSize = 20.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.width(10.dp))
                         Text(label, modifier = Modifier.weight(1f), fontWeight = if (isUncat) FontWeight.Normal else FontWeight.Medium)
-                        IconButton(
-                            onClick = {
-                                if (idx > 0) {
-                                    val item = slots.removeAt(idx)
-                                    slots.add(idx - 1, item)
-                                }
-                            },
-                            enabled = idx > 0,
-                        ) { Icon(Icons.Default.ArrowUpward, null, Modifier.size(18.dp)) }
-                        IconButton(
-                            onClick = {
-                                if (idx < slots.lastIndex) {
-                                    val item = slots.removeAt(idx)
-                                    slots.add(idx + 1, item)
-                                }
-                            },
-                            enabled = idx < slots.lastIndex,
-                        ) { Icon(Icons.Default.ArrowDownward, null, Modifier.size(18.dp)) }
                         if (!isUncat) {
                             IconButton(onClick = { onRenameCategory(key) }) {
                                 Icon(Icons.Default.Edit, null, Modifier.size(18.dp))
@@ -1784,6 +1869,8 @@ private fun CategoryManagerBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("保存分组顺序") }
             Spacer(Modifier.height(16.dp))
+        }
+            }
         }
     }
 }
