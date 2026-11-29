@@ -391,6 +391,7 @@ class VaultRepository:
         return changed
 
     def _ensure_schema(self, con: sqlite3.Connection) -> bool:
+        tables_before = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         con.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -433,7 +434,20 @@ class VaultRepository:
             CREATE INDEX IF NOT EXISTS idx_pw_hist_acc ON password_history(account_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_links_acc ON links(account_id);
             CREATE INDEX IF NOT EXISTS idx_links_ident ON links(identity_id);
+            CREATE TABLE IF NOT EXISTS tombstones(
+              entity_type TEXT NOT NULL,
+              entity_uid TEXT NOT NULL,
+              deleted_by TEXT,
+              deleted_rev INTEGER,
+              acked_sync_id TEXT,
+              acked_at TEXT,
+              PRIMARY KEY(entity_type, entity_uid)
+            );
             """
+        )
+        # 墓碑表本身不算「同步标识变更」，但它被创建时也要落盘一次
+        schema_changed = bool(
+            {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")} - tables_before
         )
         acc_cols = {r[1] for r in con.execute("PRAGMA table_info(accounts)")}
         for col, col_def in (
@@ -454,7 +468,8 @@ class VaultRepository:
             if col not in id_cols:
                 con.execute(f"ALTER TABLE identities ADD COLUMN {col} {col_def}")
 
-        return self._ensure_sync_identity(con)
+        sync_changed = self._ensure_sync_identity(con)
+        return sync_changed or schema_changed
 
     @staticmethod
     def _serialize_mem_con(mem_con: sqlite3.Connection) -> bytes:
