@@ -246,12 +246,13 @@ def load_view(path: str, password: str, label: str = "") -> View:
     try:
         con.deserialize(VaultRepository._normalize_sqlite_bytes(sqlite_bytes))
         con.row_factory = sqlite3.Row
-        return _read_view(con, key, label or os.path.basename(path))
+        return read_view_con(con, key, label or os.path.basename(path))
     finally:
         con.close()
 
 
-def _read_view(con: sqlite3.Connection, key: bytes, label: str) -> View:
+def read_view_con(con: sqlite3.Connection, key: bytes, label: str) -> View:
+    """从一个已解锁的内存 SQLite 连接读成逻辑视图；M3 校验暂存结果时复用这个入口。"""
     def meta(name: str) -> str:
         row = con.execute("SELECT value FROM meta WHERE key=?", (name,)).fetchone()
         return (row[0] or "") if row else ""
