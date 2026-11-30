@@ -12,6 +12,7 @@ import base64
 import os
 import ssl
 import tempfile
+import time
 import unittest
 
 import security
@@ -219,8 +220,15 @@ class TestPairingSecurity(BareBase):
         except Exception:
             rejected = True
         self.assertTrue(rejected, "陌生手机不该能用上同步服务")
-        self.assertGreater(self.server.failure_state()["count"], before,
-                           "服务端应该在 TLS 握手阶段就把这次连接计为失败")
+        # 失败计数由 accept 线程写入，客户端这边报错时服务端可能还在收尾；
+        # 给它一个短窗口再断言，避免在慢机器上把「晚到几毫秒」误判成「没记」。
+        deadline = time.time() + 5.0
+        while time.time() < deadline and self.server.failure_state()["count"] <= before:
+            time.sleep(0.05)
+        st = self.server.failure_state()
+        self.assertGreater(st["count"], before,
+                           "服务端应该在 TLS 握手阶段就把这次连接计为失败；实际记录："
+                           + repr(st.get("last")))
 
     def test_locked_vault_rejects_handshake(self):
         self.pair()
