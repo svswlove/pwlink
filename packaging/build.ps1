@@ -35,14 +35,21 @@ $AppVersion = Get-AppVersion (Join-Path $ProjectRoot "version.py")
 $VersionRaw = $Version.Trim()
 if (-not $VersionRaw) {
     $Version = "v$AppVersion"
-} else {
-    $VersionNorm = $VersionRaw -replace '^[vV]', ''
+    Write-Host "版本：$Version（取自 version.py）"
+} elseif ($VersionRaw -match '^[vV]?(\d+(?:\.\d+)*)$') {
+    # 版本号形态：必须与 version.py 一致，避免包里包外两个版本号
+    $VersionNorm = $Matches[1]
     if ($VersionNorm -ne $AppVersion) {
         throw "版本号不一致：version.py 是 $AppVersion，这次打 $VersionNorm，请先改 version.py"
     }
     $Version = "v$VersionNorm"
+    Write-Host "版本：$Version（version.py = $AppVersion）"
+} else {
+    # 非版本号形态（CI 分支构建的 ci-63 这类构建标识）：只当产物目录名用，
+    # 不参与一致性核对——它本来就不是发布版本号。程序内显示的版本仍来自 version.py。
+    $Version = $VersionRaw
+    Write-Host "构建标识：$VersionRaw（非版本号，跳过一致性核对；程序内版本 = $AppVersion）"
 }
-Write-Host "版本：$Version（version.py = $AppVersion）"
 
 function Resolve-PythonExecutable {
     param([string]$Explicit)
