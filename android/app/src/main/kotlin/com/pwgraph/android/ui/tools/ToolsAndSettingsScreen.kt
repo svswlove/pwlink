@@ -6,7 +6,9 @@
 package com.pwgraph.android.ui.tools
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -85,16 +87,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.pwgraph.android.BuildConfig
 import com.pwgraph.android.core.crypto.PasswordTools
 import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.model.AccountDraft
+import com.pwgraph.android.core.update.UpdateResult
+import com.pwgraph.android.core.update.fetchLatestRelease
 import com.pwgraph.android.platform.QrCodeScanner
 import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.theme.ColoredPasswordText
 import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
 import com.pwgraph.android.ui.vault.AccountEditorDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -701,6 +708,10 @@ private fun SecuritySettingsTab(vm: PwGraphViewModel) {
 
     var showPinDialog by remember { mutableStateOf(false) }
     var showChangeMasterDialog by remember { mutableStateOf(false) }
+    // 关于卡片：检查更新是手动动作，结果只留在这个页面，不落库、不自动跑
+    var checking by remember { mutableStateOf(false) }
+    var updateResult by remember { mutableStateOf<UpdateResult?>(null) }
+    val scope = rememberCoroutineScope()
     LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -870,6 +881,78 @@ private fun SecuritySettingsTab(vm: PwGraphViewModel) {
                         Spacer(Modifier.width(6.dp))
                         Text("立即锁库并清零内存密钥")
                     }
+                }
+            }
+        }
+
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("关于", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("当前版本")
+                            Text(
+                                "v${BuildConfig.VERSION_NAME}（构建 ${BuildConfig.VERSION_CODE}）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Button(onClick = {
+                            if (checking) return@Button
+                            checking = true
+                            updateResult = null
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    fetchLatestRelease(BuildConfig.VERSION_NAME)
+                                }
+                                updateResult = res
+                                checking = false
+                            }
+                        }, enabled = !checking) {
+                            Text(if (checking) "检查中…" else "检查更新")
+                        }
+                    }
+                    val r = updateResult
+                    if (r != null) {
+                        when {
+                            r.error.isNotEmpty() -> Text(
+                                r.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            r.hasUpdate -> {
+                                Text(
+                                    "发现新版本 v${r.latest}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                if (r.url.isNotEmpty()) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            try {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.url)))
+                                            } catch (_: Exception) {
+                                                vm.showToast("没有可用的浏览器", isError = true)
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("打开发布页（自己下载安装）") }
+                                }
+                            }
+                            else -> Text(
+                                "已是最新版本（v${r.current}）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Text(
+                        "检查更新只向 GitHub 查一个版本号，不上传任何库内数据；本软件不会自动下载或安装更新，" +
+                            "看到新版本由你自己去发布页下载。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

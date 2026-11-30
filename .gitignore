@@ -17,9 +17,7 @@ android/build/
 android/app/build/
 
 # 发布产物不进版本控制：统一走 GitHub Releases 下载（本地 releases/ 目录照常保留构建结果）
-releases/*.zip
-releases/*.apk
-releases/*.exe
+releases/
 
 # 签名证书与救援密钥严禁入库（签名库只放 CI Secrets / 本机离线保管）
 *.jks
