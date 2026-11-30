@@ -66,6 +66,16 @@ object VaultCrypto {
         "qver",
         "qenv",
         "fwrap",
+        // 这把密钥包的是第几代钥匙（key_epoch）。与当前世代不同 = 它打不开现在的库，只对旧备份有效。
+        // 库不记历史、密钥文件保留在原位永不删除，换过钥匙之后靠这个世代号把「它只对旧备份有效」标出来。
+        "fwrap_key_epoch",
+        // 当前这把主钥匙的出生时间（毫秒字符串）：手上有多个旧备份时，不输密码就能比对出该用哪把 U 盘密钥。
+        "key_created_at",
+        // 密钥文件自己的生成时间（毫秒字符串），同样需要跨端保留：手机保存容器时不能把它抹掉。
+        "fwrap_created_at",
+        // 新版（X25519）救援密钥清单。明文头只投影 pub/wrap/created_at，备注名只留加密区。
+        // 放公开头是为了锁定态就能确认「手上这份 .key 是不是本库登记的」，不用先输主密码。
+        "kf_entries",
         "boot_lock",
         "last_boot",
         "pw_mode",
@@ -319,6 +329,12 @@ object VaultCrypto {
         return null
     }
 
+    /**
+     * 用密钥文件解出它包裹的那把主钥匙：fwrap 包的就是它生成时那一代钥匙。
+     *
+     * 库不记历史、不沿链解密：改过主密码后密钥文件自然只对旧备份有效，
+     * 用它对 check 校验必然失败，由调用方按「密钥不对或已作废」处理。
+     */
     fun verifyKeyfileForHeader(
         headerMeta: Map<String, String>,
         keyfileB64: String,
@@ -331,10 +347,14 @@ object VaultCrypto {
             return null
         }
         if (kfBytes.size != KEY_LEN) return null
+        val mk = try {
+            Base64.getDecoder().decode(decryptField(kfBytes, fwrap))
+        } catch (_: Exception) {
+            return null
+        }
+        if (mk.size != KEY_LEN) return null
         return try {
-            val mkB64 = decryptField(kfBytes, fwrap)
-            val mk = Base64.getDecoder().decode(mkB64)
-            if (mk.size == KEY_LEN && decryptField(mk, check) == "vault-ok") mk else null
+            if (decryptField(mk, check) == "vault-ok") mk else null
         } catch (_: Exception) {
             null
         }

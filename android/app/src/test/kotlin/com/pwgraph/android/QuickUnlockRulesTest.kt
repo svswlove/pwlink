@@ -6,6 +6,7 @@
 
 package com.pwgraph.android
 
+import com.pwgraph.android.core.crypto.KeyChangeRules
 import com.pwgraph.android.core.crypto.VaultCrypto
 import com.pwgraph.android.platform.KeystoreQuickUnlock
 import org.junit.Assert.assertEquals
@@ -49,5 +50,49 @@ class QuickUnlockRulesTest {
         val after = VaultCrypto.sha256Hex("salt-B:check-B").take(24)
         assertNotEquals(before, after)
         assertEquals(24, before.length)
+    }
+
+    // ---------------------------------------------------------------- 落盘后钥匙身份变了
+
+    @Test
+    fun saltChangeInvalidatesBinding() {
+        // 电脑删救援密钥时会换盐：Keystore 里那旧 master_key 已解不开新库，绑定必须作废
+        assertTrue(
+            KeyChangeRules.biometricBindingInvalidated(
+                oldSalt = "c2FsdC1B", oldEpoch = "3",
+                newSalt = "c2FsdC1C", newEpoch = "3",
+                enrolled = true,
+            ))
+    }
+
+    @Test
+    fun epochChangeInvalidatesBinding() {
+        // 盐可以不变而只换一代钥匙（跨世代采纳）：同样解不开，不能只盯 salt
+        assertTrue(
+            KeyChangeRules.biometricBindingInvalidated(
+                oldSalt = "c2FsdC1B", oldEpoch = "3",
+                newSalt = "c2FsdC1B", newEpoch = "4",
+                enrolled = true,
+            ))
+    }
+
+    @Test
+    fun unchangedIdentityKeepsBinding() {
+        // 常态合并（不限代、不换钥）：什么都没变就不该动用户的指纹绑定
+        assertFalse(
+            KeyChangeRules.biometricBindingInvalidated(
+                oldSalt = "c2FsdC1B", oldEpoch = "3",
+                newSalt = "c2FsdC1B", newEpoch = "3",
+                enrolled = true,
+            ))
+    }
+
+    @Test
+    fun noEnrollmentNeverInvalidates() {
+        // 本机没开指纹/PIN：即使换了钥匙也不该弹「已失效」提示
+        assertFalse(
+            KeyChangeRules.biometricBindingInvalidated(
+                oldSalt = "a", oldEpoch = "1", newSalt = "b", newEpoch = "2", enrolled = false,
+            ))
     }
 }

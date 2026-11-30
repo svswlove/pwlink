@@ -18,6 +18,8 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pwgraph.android.core.crypto.AuthRateLimiter
+import com.pwgraph.android.core.crypto.KeyChangeRules
+import com.pwgraph.android.core.crypto.KfEntry
 import com.pwgraph.android.core.crypto.PasswordTools
 import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.crypto.VaultCrypto
@@ -200,6 +202,10 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     var autoLockMinutes by mutableIntStateOf(VaultRepository.DEFAULT_AUTO_LOCK_MINUTES)
         private set
     var vaultPreferences by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+
+    /** 已登记的救援密钥（含备注名）：只给设置页只读展示，锁定后立刻清掉。 */
+    var kfEntries by mutableStateOf<List<KfEntry>>(emptyList())
         private set
 
     // 免解锁内存速记暂存区
@@ -489,6 +495,45 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * 用 .key 文件解锁。新版文件是 "pwlink-kf-v2:" + X25519 私钥，旧版是裸 Base64 对称钥匙；
+     * 两种都交给仓储层解析，界面只管把文件内容读出来。
+     */
+    fun unlockWithKeyfileUri(uri: Uri) {
+        val wait = rateLimiter.check()
+        if (wait > 0) {
+            gateError = "尝试次数过多，请 $wait 秒后再试"
+            return
+        }
+        gateError = null
+        runBusy("正在验证救援密钥...") {
+            try {
+                val bytes = withContext(Dispatchers.IO) { coldBackup.readBytesFromUri(uri) }
+                try {
+                    // 选错文件（比如把库本体选进来）时不要先解析再报「Base64 不对」
+                    if (bytes.size > 4096) throw SecurityException("这不是密钥文件（内容过大）")
+                    val text = String(bytes, Charsets.UTF_8)
+                    val key = withContext(Dispatchers.Default) { repo.unlockWithKeyfile(text) }
+                    key.fill(0)
+                    rateLimiter.recordSuccess()
+                    // 密钥验过一次：7 天计时重新起算，快捷解锁重新可用
+                    quickUnlock.markVerified(currentVaultFingerprint())
+                    refreshPublicStatus()
+                    onUnlockedSuccess(isFreshUnlock = true)
+                } finally {
+                    // 文件内容含私钥：读完立即抹掉字节；文本只在局部作用域，不存字段、不进日志
+                    bytes.fill(0)
+                }
+            } catch (e: SecurityException) {
+                val cd = rateLimiter.recordFailure()
+                val msg = e.message ?: "救援密钥不对"
+                gateError = if (cd > 0) "$msg，请 $cd 秒后再试" else msg
+            } catch (e: Exception) {
+                gateError = e.message ?: "解锁失败"
+            }
+        }
+    }
+
     fun unlockWithBiometric(activity: FragmentActivity) {
         val fp = currentVaultFingerprint()
         gateError = null
@@ -496,8 +541,18 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             result.onSuccess { mk ->
                 runBusy("正在解锁密码库...") {
                     try {
-                        if (VaultCrypto.decryptField(mk, publicStatus.check) != "vault-ok") {
-                            throw SecurityException("生物识别密钥与当前库不匹配")
+                        val checkOk = try {
+                            VaultCrypto.decryptField(mk, publicStatus.check) == "vault-ok"
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!checkOk) {
+                            // 指纹验过了却解不开：同步/冷备很可能把库换成了新钥匙，Keystore 里还是旧那把。
+                            // 不清掉绑定就会陷入「验指纹 → 失败 → 再验」的死循环，所以这里主动解绑。
+                            quickUnlock.clearVaultBindings(fp)
+                            gateError = "密码库已更换钥匙，请用主密码解锁后重新开启指纹"
+                            refreshPublicStatus()
+                            return@runBusy
                         }
                         withContext(Dispatchers.IO) { repo.openVault(mk) }
                         rateLimiter.recordSuccess()
@@ -575,6 +630,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         clipboardRemainingSec = 0
         isUnlocked = false
         snapshot = null
+        kfEntries = emptyList()
         totpAccounts = emptyList()
         totpPreviewSecret = ""
         totpPreviewResult = null
@@ -608,9 +664,11 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun reloadAllUnlockedData() {
         val snap = withContext(Dispatchers.Default) { repo.buildGraphAndAudit() }
         val prefsMap = withContext(Dispatchers.IO) { repo.getPreferences() }
+        val kfList = withContext(Dispatchers.IO) { repo.listKfEntries() }
         val autoMins = withContext(Dispatchers.IO) { repo.getAutoLockMinutes() }
         snapshot = snap
         vaultPreferences = prefsMap
+        kfEntries = kfList
         autoLockMinutes = autoMins
         refreshTotpLive()
     }
@@ -939,14 +997,25 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         runBusy("正在全库原子重加密...") {
             try {
                 val oldFp = currentVaultFingerprint()
+                var pairKeyBroken = false
                 val changed = withContext(Dispatchers.Default) {
-                    repo.changeMasterPassword(oldPassword, newPassword, hintText, pwMode, pwGroups)
+                    // 回调在「新库已落盘」之后跑：本机改密会把配对密钥的旧封装一起废掉，
+                    // 必须用新主钥匙重封，否则下次同步直接报「本机配对密钥解不开」。
+                    repo.changeMasterPassword(oldPassword, newPassword, hintText, pwMode, pwGroups) { oldKey, newKey ->
+                        val ok = syncState.rewrapPairKeyAfterRekey(oldKey, newKey)
+                        if (!ok) pairKeyBroken = true
+                        ok
+                    }
                 }
                 if (oldFp.isNotEmpty()) quickUnlock.clearVaultBindings(oldFp)
                 refreshPublicStatus()
                 reloadAllUnlockedData()
                 refreshSyncHistory()
-                showToast("主密码已更新，重加密 $changed 条密码（手机快捷解锁需重新绑定）")
+                if (pairKeyBroken) {
+                    showToast("主密码已更新，但同步配对已失效，下次同步需重新扫码", isError = true)
+                } else {
+                    showToast("主密码已更新，重加密 $changed 条密码（手机快捷解锁需重新绑定）")
+                }
             } catch (e: Exception) {
                 showToast(e.message ?: "修改主密码失败", isError = true)
             }
@@ -974,13 +1043,28 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         touchActivity()
         runBusy("正在导入加密库...") {
             try {
+                // 导入会把整库换成另一个 salt：旧指纹/PIN 绑定随之作废，先记下身份再比
+                val before = repo.currentKeyIdentity()
+                val fpBefore = currentVaultFingerprint()
+                val enrolledBefore = quickCaps.biometricEnrolledForVault || quickCaps.pinEnrolledForVault
                 val res = withContext(Dispatchers.IO) {
                     coldBackup.importFromUri(uri, repo, syncState)
                 }
                 refreshPublicStatus()
                 refreshSyncHistory()
                 lockVault("已导入加密库，请用这份库的主密码解锁一次")
-                showToast("导入完成（${res.bytes / 1024} KB），已保留一份导入前快照")
+                val after = repo.currentKeyIdentity()
+                val invalidated = KeyChangeRules.biometricBindingInvalidated(
+                    before.first, before.second, after.first, after.second, enrolledBefore)
+                if (invalidated) {
+                    quickUnlock.clearVaultBindings(fpBefore)
+                    refreshPublicStatus()
+                }
+                showToast(
+                    "导入完成（${res.bytes / 1024} KB）" +
+                        if (invalidated) "；密码库已更换钥匙，旧指纹/PIN 已失效，请用主密码解锁后重新开启"
+                        else "，已保留一份导入前快照"
+                )
             } catch (e: Exception) {
                 gateError = e.message ?: "导入加密库失败"
                 showToast(e.message ?: "导入加密库失败", isError = true)
@@ -997,12 +1081,39 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         val key = repo.currentKeyCopy() ?: return
         runBusy("正在从快照恢复...") {
             try {
+                val before = repo.currentKeyIdentity()
+                val fpBefore = currentVaultFingerprint()
+                val enrolledBefore = quickCaps.biometricEnrolledForVault || quickCaps.pinEnrolledForVault
                 val newKey = withContext(Dispatchers.IO) { coldBackup.restoreHistorySnapshot(repo, key, file) }
-                newKey.fill(0)
+                // 回滚可能把库换回旧一代钥匙：配对密钥得用恢复后的钥匙重封，
+                // 否则旧封装解不开，下次同步只能重扫。
+                var pairKeyBroken = false
+                try {
+                    if (!newKey.contentEquals(key) &&
+                        !syncState.rewrapPairKeyAfterRekey(key, newKey)) {
+                        pairKeyBroken = true
+                    }
+                } finally {
+                    newKey.fill(0)
+                }
                 refreshPublicStatus()
                 reloadAllUnlockedData()
                 refreshSyncHistory()
-                showToast("已回滚到历史快照 ${file.name}")
+                val after = repo.currentKeyIdentity()
+                val invalidated = KeyChangeRules.biometricBindingInvalidated(
+                    before.first, before.second, after.first, after.second, enrolledBefore)
+                if (invalidated) {
+                    quickUnlock.clearVaultBindings(fpBefore)
+                    refreshPublicStatus()
+                }
+                val suffix = buildString {
+                    if (invalidated) append("；密码库已更换钥匙，旧指纹/PIN 已失效，请用主密码解锁后重新开启")
+                    if (pairKeyBroken) append("；同步配对已失效，下次同步需重新扫码")
+                }
+                showToast(
+                    "已回滚到历史快照 ${file.name}$suffix",
+                    isError = invalidated || pairKeyBroken,
+                )
             } catch (e: Exception) {
                 showToast(e.message ?: "快照恢复失败", isError = true)
             } finally {
@@ -1016,6 +1127,10 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     private val syncClient = SyncClient(
         repo, syncState, coldBackup.getVaultFile(),
         java.io.File(application.filesDir, "sync_snapshots"),
+        // 核心层不碰 Keystore：只问一句「本机现在有没有指纹/PIN 绑定」，决定要不要标失效
+        biometricEnrolledProvider = {
+            quickCaps.biometricEnrolledForVault || quickCaps.pinEnrolledForVault
+        },
     )
     val mdns = MdnsDiscovery(application)
 
@@ -1138,6 +1253,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         lanSync = lanSync.copy(running = true, stage = "connecting", stageDetail = "准备连接",
             sas = "", error = null)
         syncPasswordQueue.clear()
+        val fpBefore = currentVaultFingerprint()
         viewModelScope.launch {
             try {
                 val extra = mutableListOf<SyncEndpoint>()
@@ -1162,6 +1278,12 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 refreshSyncInfo()
                 refreshPublicStatus()
                 reloadAllUnlockedData()
+                if (res.biometricInvalidated) {
+                    // 电脑删钥匙时换了盐和主钥匙：旧绑定已解不开新库，主动清掉并告知下一步
+                    quickUnlock.clearVaultBindings(fpBefore)
+                    refreshPublicStatus()
+                    showToast("密码库已更换钥匙，旧指纹/PIN 已失效，请用主密码解锁后重新开启")
+                }
             } catch (e: Exception) {
                 lanSync = lanSync.copy(running = false, stage = "error",
                     error = describeError(e, "同步失败"))
@@ -1171,6 +1293,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
 
     private fun startLanSyncInternal() {
         viewModelScope.launch {
+            val fpBefore = currentVaultFingerprint()
             try {
                 val res = withContext(Dispatchers.IO) { syncClient.sync(syncCallbacks, 180_000) }
                 lanSync = lanSync.copy(running = false, stage = "done",
@@ -1178,6 +1301,11 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 refreshSyncInfo()
                 refreshPublicStatus()
                 reloadAllUnlockedData()
+                if (res.biometricInvalidated) {
+                    quickUnlock.clearVaultBindings(fpBefore)
+                    refreshPublicStatus()
+                    showToast("密码库已更换钥匙，旧指纹/PIN 已失效，请用主密码解锁后重新开启")
+                }
             } catch (e: Exception) {
                 lanSync = lanSync.copy(running = false, stage = "error",
                     error = describeError(e, "首次同步失败"))

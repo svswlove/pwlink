@@ -196,6 +196,20 @@ class AndroidSyncState(private val rootDir: File) {
         return true
     }
 
+    /**
+     * 本地换钥匙后的统一联动：重封库外配对密钥；旧封装已解不开就清掉。
+     *
+     * 留一个打不开的 pair_key.enc 只会让下一次同步报「本机配对密钥解不开」这种含糊错误，
+     * 不如当场清掉并返回 false，由调用方明确提示「下次同步需重新扫码」。
+     * 未配对（没有 pair_key.enc）直接当真：不产生空文件，也不打扰用户。
+     */
+    fun rewrapPairKeyAfterRekey(oldMasterKey: ByteArray, newMasterKey: ByteArray): Boolean {
+        if (!hasPairKey()) return true
+        if (onMasterPasswordChanged(oldMasterKey, newMasterKey)) return true
+        clearPairKey()
+        return false
+    }
+
     // ------------------------------------------------------------------
     // 同步游标
     // ------------------------------------------------------------------

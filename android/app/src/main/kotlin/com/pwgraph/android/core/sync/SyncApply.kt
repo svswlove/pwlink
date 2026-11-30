@@ -8,6 +8,7 @@
 
 package com.pwgraph.android.core.sync
 
+import com.pwgraph.android.core.crypto.KeyChangeRules
 import com.pwgraph.android.core.crypto.VaultCrypto
 import com.pwgraph.android.core.storage.SqlEngine
 import com.pwgraph.android.core.storage.VaultRepository
@@ -19,6 +20,9 @@ import java.util.Date
 import java.util.Locale
 
 class SyncApplyError(message: String) : IOException(message)
+
+/** 一次落盘的结果：校验后的摘要 + 本库钥匙是否换了（salt / key_epoch 任一变）。 */
+data class InstallOutcome(val digest: String, val keyChanged: Boolean)
 
 object SyncApply {
 
@@ -47,14 +51,17 @@ object SyncApply {
     }
 
     /**
-     * 把容器装进正式库。返回实际落地摘要。
+     * 把容器装进正式库。返回实际落地摘要与「钥匙是否变了」。
      *
      * 调用前必须已完成：① 密文 SHA-256 校验；② 若需要 rekey，用户已输对密码并算好 newKey。
      * 本函数负责 ③~⑤，⑥⑦ 由调用方在返回后做（它们不属「替换库」这件事）。
      */
     fun install(repo: VaultRepository, dbFile: File, blob: ByteArray,
                 expectedDigest: String, newKey: ByteArray,
-                snapshotDir: File, keepSnapshots: Int = 5): String {
+                snapshotDir: File, keepSnapshots: Int = 5): InstallOutcome {
+        // 落盘前先记钥匙身份：电脑删掉一把救援密钥时会换盐、派生全新主钥匙，
+        // 手机 Keystore 里那条旧绑定必须因此失效，否则用户验过指纹却解不开新库。
+        val before = repo.currentKeyIdentity()
         val digest = verifyContainer(blob, newKey, repo.sqlEngineRef())
         if (expectedDigest.isNotEmpty() && digest != expectedDigest) {
             throw SyncApplyError(
@@ -87,7 +94,10 @@ object SyncApply {
         }
         fsyncDir(dbFile.parentFile)
         repo.openVault(newKey)
-        return digest
+        val after = repo.currentKeyIdentity()
+        val keyChanged = KeyChangeRules.keyIdentityChanged(
+            before.first, before.second, after.first, after.second)
+        return InstallOutcome(digest = digest, keyChanged = keyChanged)
     }
 
     /**

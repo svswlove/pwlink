@@ -539,10 +539,18 @@ class SyncServer:
 
         这一步不是「优化」而是必需品：手机记的是配对时那个端口，桌面重启换端口的话，
         首次同步直接失联；USB 降级的 adb reverse 映射也会一起作废。
+
+        测试里另说：固定端口会让两轮测试（尤其 Python 与安卓 JVM 并行跑时）
+        互相撞车——后启的那个会连到前一个残留的监听上，证书对不上，好端端报
+        「电脑证书指纹不符」。所以测试环境用 PWGRAPH_SYNC_RANDOM_PORT 关掉固定端口偏好。
         """
         candidates: list[int] = []
         if requested:
             candidates.append(requested)
+        pinned = os.environ.get("PWGRAPH_SYNC_RANDOM_PORT", "").strip() in ("1", "true", "yes")
+        if pinned:
+            # 测试里一律随机：连「上次那个端口」也不复用，避免上一轮的残留监听还在
+            return candidates[0] if candidates else 0
         if self._port and self._port not in candidates:
             candidates.append(self._port)
         if DEFAULT_PORT not in candidates:
@@ -911,6 +919,16 @@ class SyncServer:
             raise ProtocolError("解锁验证没通过（对方锁着库或配对关系已失效）", "auth_failed")
 
         same_gen = proto.same_generation(pc_state, phone_state)
+        # 能力位硬拦：任一方有救援密钥清单、而对端不认识 kf_v2 → 宁可不让同步，
+        # 也不允许旧端把明文头里的 kf_entries 静默抹掉。
+        blocked, why = proto.capability_block(pc_state, phone_state)
+        if blocked:
+            # 被拦时把会话里的旧解锁凭证一并抹掉：否则同一连接上先前建立的 pair_key 会
+            # 让手机拿着旧状态继续走 /sync/upload，护栏就成了摆设。
+            with self._lock:
+                sess["pair_key"] = None
+            self.note_failure("capability", why)
+            raise ProtocolError(why, "peer_too_old")
         if same_gen:
             want = proto.epoch_mac(key, ctx, str(phone_state.get("vault_id") or ""),
                                    phone_state.get("key_epoch"), phone_state.get("key_id"))
@@ -1016,6 +1034,9 @@ class SyncServer:
             return derived
 
         key_from_phone = False
+        # 换钥匙不会删掉密钥文件：库不记历史，它保留在原位并变成「只对旧备份有效」，
+        # 界面上用世代号与生成时间把这件事写明白，不静默丢。
+
         if pc_wins_high:
             pass                                    # 电脑高世代胜出，钥匙不用动
         elif phone_wins_high:
@@ -1026,7 +1047,7 @@ class SyncServer:
                 {"salt": str(header.get("salt") or ""),
                  "kdf_n": str(header.get("kdf_n") or ""),
                  "check": str(header.get("check") or "")},
-                delete_fwrap=True,
+                delete_fwrap=False,
                 key_epoch_override=nxt["key_epoch"],
                 key_id_override=nxt["key_id"])
             self._store.rekey(key, new_key)
@@ -1047,7 +1068,7 @@ class SyncServer:
                 {"salt": new_salt,
                  "kdf_n": str(security.SCRYPT_N_STRONG),
                  "check": security.encrypt(new_key, "vault-ok")},
-                delete_fwrap=True,
+                delete_fwrap=False,
                 key_epoch_override=nxt["key_epoch"],
                 key_id_override=nxt["key_id"])
             self._store.rekey(key, new_key)
@@ -1071,6 +1092,7 @@ class SyncServer:
             "generation": nxt,
             "key_from_phone": key_from_phone,
             "require_peer_rekey": require_peer_rekey,
+            "keyfile_reset_hint": False,
             "pc_state": pc_state2,
             "new_container": proto.container_header_public(header),
         }
@@ -1244,6 +1266,9 @@ class SyncServer:
 
     def _sync_container(self, body: dict, sock):
         sess = self._sess_or_fail()
+        # 只握手不验解锁就能拉整包，等于绕开能力位护栏：这里再卡一道
+        if not sess.get("pair_key"):
+            raise ProtocolError("还没有通过解锁验证", "auth_failed")
         meta = self._store.staged_meta()
         if not meta:
             raise ProtocolError("电脑上没有待下发的暂存包", "no_staged")
@@ -1255,6 +1280,8 @@ class SyncServer:
 
     def _sync_init_container(self, body: dict, sock):
         sess = self._sess_or_fail()
+        if not sess.get("pair_key"):
+            raise ProtocolError("还没有通过解锁验证", "auth_failed")
         if sess.get("intent") != "override_pc":
             raise ProtocolError("当前不是「电脑覆盖手机」的初始化流程", "wrong_mode")
         if not os.path.isfile(self._db_path):

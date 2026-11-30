@@ -5,6 +5,9 @@
 #   pwsh -File packaging\build.ps1 -Version v1.2.0
 #   pwsh -File packaging\build.ps1 -Python "C:\path\to\venv\Scripts\python.exe"
 #
+# 版本号唯一来源是 version.py 的 APP_VERSION：-Version 只是本次打标的核对项，
+# 传了就必须和 version.py 一致，否则直接报错，避免包里包外两个版本号。
+#
 # 前置：需要一个装了 pyinstaller + cryptography 的 Python（3.10 ~ 3.13）。
 # 解析顺序：-Python 参数 > 工作区 envs\pwgraph-build > 系统 PATH 上的 python
 #（后者用于 GitHub Actions windows-latest 这类没有工作区 venv 的环境）。
@@ -13,11 +16,33 @@
 param(
     [string]$Python = "",
     [string]$Name = "PWlink",
-    [string]$Version = "v1.0"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path $PSScriptRoot -Parent
+
+# 从 version.py 读 APP_VERSION（纯文本解析，不依赖解释器）
+function Get-AppVersion {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { throw "缺少版本号文件：$Path" }
+    $hit = Select-String -Path $Path -Pattern '^\s*APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if (-not $hit) { throw "$Path 里找不到 APP_VERSION" }
+    return $hit.Matches[0].Groups[1].Value
+}
+
+$AppVersion = Get-AppVersion (Join-Path $ProjectRoot "version.py")
+$VersionRaw = $Version.Trim()
+if (-not $VersionRaw) {
+    $Version = "v$AppVersion"
+} else {
+    $VersionNorm = $VersionRaw -replace '^[vV]', ''
+    if ($VersionNorm -ne $AppVersion) {
+        throw "版本号不一致：version.py 是 $AppVersion，这次打 $VersionNorm，请先改 version.py"
+    }
+    $Version = "v$VersionNorm"
+}
+Write-Host "版本：$Version（version.py = $AppVersion）"
 
 function Resolve-PythonExecutable {
     param([string]$Explicit)

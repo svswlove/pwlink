@@ -5,6 +5,10 @@
 
 package com.pwgraph.android.core.storage
 
+import com.pwgraph.android.core.crypto.KeyChangeRules
+import com.pwgraph.android.core.crypto.KeyfileCrypto
+import com.pwgraph.android.core.crypto.KeyfileException
+import com.pwgraph.android.core.crypto.KfEntry
 import com.pwgraph.android.core.crypto.PasswordTools
 import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.crypto.VaultCrypto
@@ -48,6 +52,7 @@ import java.io.RandomAccessFile
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
@@ -344,6 +349,27 @@ class VaultRepository(
 
     fun currentKeyCopy(): ByteArray? = synchronized(ioLock) { keyBytes?.copyOf() }
 
+    /**
+     * 当前库的「钥匙身份」=(salt, key_epoch)。落盘路径前后各取一次，变了就说明换过钥匙。
+     * 解锁态读加密区 meta；锁定态只能读明文头里的 salt（key_epoch 不在公开头，按 "1" 兼容）。
+     */
+    fun currentKeyIdentity(): Pair<String, String> = synchronized(ioLock) { currentKeyIdentityLocked() }
+
+    private fun currentKeyIdentityLocked(): Pair<String, String> {
+        val s = memSession
+        if (s != null) {
+            return getMeta(s, "salt").orEmpty() to (getMeta(s, "key_epoch") ?: "1")
+        }
+        if (dbFile.exists() && dbFile.length() > 0L) {
+            val raw = dbFile.readBytes()
+            if (VaultCrypto.isPwv1(raw)) {
+                val m = VaultCrypto.parsePwv1Bytes(raw).headerMeta
+                return m["salt"].orEmpty() to (m["key_epoch"] ?: "1")
+            }
+        }
+        return headerMeta["salt"].orEmpty() to (headerMeta["key_epoch"] ?: "1")
+    }
+
     fun readPublicStatus(): VaultPublicStatus = synchronized(ioLock) {
         if (memSession != null) {
             val s = memSession!!
@@ -483,6 +509,8 @@ class VaultRepository(
             setMeta(session, "salt", salt)
             setMeta(session, "kdf_n", VaultCrypto.SCRYPT_N_STRONG.toString())
             setMeta(session, "check", check)
+            // 当前主钥匙的出生时间：旧备份并排时不输密码就能比对钥匙时间
+            setMeta(session, "key_created_at", System.currentTimeMillis().toString())
             if (name.trim().isNotEmpty()) setMeta(session, "name", name.trim())
             val ht = hintText.trim().take(200)
             if (ht.isNotEmpty()) setMeta(session, "hint_text", ht)
@@ -525,13 +553,10 @@ class VaultRepository(
         return key
     }
 
-    fun unlockWithKeyfile(keyfileB64: String): ByteArray = synchronized(ioLock) {
+    fun unlockWithKeyfile(keyfileText: String): ByteArray = synchronized(ioLock) {
         val status = readPublicStatus()
         if (!status.exists || !status.initialized) {
             throw IllegalStateException("密码库尚未初始化")
-        }
-        if (!status.hasKeyfile) {
-            throw IllegalStateException("当前库尚未启用救援密钥解锁")
         }
         val header = if (status.isPwv1) {
             VaultCrypto.parsePwv1Bytes(dbFile.readBytes()).headerMeta
@@ -539,14 +564,49 @@ class VaultRepository(
             sqlEngine.openLegacyFile(dbFile.absolutePath).use { con ->
                 mapOf(
                     "fwrap" to (getMeta(con, "fwrap") ?: ""),
+                    "kf_entries" to (getMeta(con, "kf_entries") ?: ""),
+                    "salt" to (getMeta(con, "salt") ?: ""),
                     "check" to (getMeta(con, "check") ?: ""),
                 )
             }
         }
-        val key = VaultCrypto.verifyKeyfileForHeader(header, keyfileB64)
-            ?: throw SecurityException("救援密钥不对或已作废")
-        openVault(key)
-        return key
+        val (version, raw32) = try {
+            KeyfileCrypto.parseKeyfile(keyfileText)
+        } catch (e: KeyfileException) {
+            // 文件本身坏了和「不是这把钥匙」是两回事，提示要分开，否则用户会一直换 U 盘
+            throw SecurityException("密钥文件格式不对")
+        }
+        try {
+            val key = if (version == "v2") {
+                // 先算出 derived_pub 在清单里精确匹配，不做盲试：才能把「没登记」和「盒子坏了」分开报
+                val entry = KeyfileCrypto.findByPub(header["kf_entries"], raw32)
+                    ?: throw SecurityException("该密钥未登记在当前库中（可能已被移除，或属于其他密码库）")
+                val box = try {
+                    Base64.getDecoder().decode(entry.wrap)
+                } catch (e: Exception) {
+                    throw SecurityException("密钥文件内容已损坏")
+                }
+                try {
+                    KeyfileCrypto.unsealMasterKey(
+                        box, raw32, header["salt"].orEmpty(), header["check"].orEmpty()
+                    )
+                } catch (e: KeyfileException) {
+                    throw SecurityException("这把密钥打不开当前库（库已换过主密码，或该文件已作废）")
+                }
+            } else {
+                // 旧版 v1：对称包裹，行为与以前完全一致，不因新版上线而改变
+                if (header["fwrap"].isNullOrEmpty()) {
+                    throw IllegalStateException("当前库尚未启用旧版救援密钥")
+                }
+                VaultCrypto.verifyKeyfileForHeader(header, Base64.getEncoder().encodeToString(raw32))
+                    ?: throw SecurityException("救援密钥不对或已作废")
+            }
+            openVault(key)
+            return key
+        } finally {
+            // 私钥就是这把 U 盘的全部秘密：解完立即抹掉，不管成功还是失败都不留给 GC
+            raw32.fill(0)
+        }
     }
 
     fun openVault(key: ByteArray): Boolean = synchronized(ioLock) {
@@ -588,7 +648,11 @@ class VaultRepository(
                 keyBytes = key.copyOf()
                 memSession = session
                 headerMeta = pubHeader.toMutableMap()
-                if (needsHeaderScrub) {
+                // 解锁后两阶段自愈：先用当前钥匙重封过期密封盒，再把明文头对齐加密区。
+                // 旧版客户端不认识 kf_entries，可能把它从明文头抹掉、也可能改了密码却没重封；
+                // 加密区的公钥清单还在，手里又有当前主钥匙，当场重封就能救活，不用插 U 盘。
+                val healed = healKfLocked(parts.headerMeta)
+                if (needsHeaderScrub || healed) {
                     flushLocked()
                 }
                 return@synchronized false
@@ -653,7 +717,13 @@ class VaultRepository(
         throw IllegalStateException("密码库不存在")
     }
 
-    fun replaceWithPwv1Bytes(raw: ByteArray, key: ByteArray) = synchronized(ioLock) {
+    /**
+     * 用另一份 PWV1 容器整包替换本机库（冷备回滚、同步落盘）。
+     * 返回true 表示 salt/key_epoch 变了——调用方据此失效旧的生物识别/PIN 绑定：
+     * Keystore 里包的还是旧 master_key，验过指纹也解不开新库。
+     */
+    fun replaceWithPwv1Bytes(raw: ByteArray, key: ByteArray): Boolean = synchronized(ioLock) {
+        val before = currentKeyIdentityLocked()
         val parts = VaultCrypto.parsePwv1Bytes(raw)
         val sqliteBytes = VaultCrypto.decryptPwv1Payload(key, parts.nonce, parts.ciphertext)
         val needsHeaderScrub = parts.headerMeta.keys.any { it !in VaultCrypto.PUBLIC_HEADER_META_KEYS }
@@ -672,6 +742,8 @@ class VaultRepository(
             memSession = newSession
             keyBytes = key.copyOf()
             headerMeta = pubHeader.toMutableMap()
+            val after = currentKeyIdentityLocked()
+            KeyChangeRules.keyIdentityChanged(before.first, before.second, after.first, after.second)
         } catch (e: Exception) {
             newSession.close()
             throw e
@@ -710,7 +782,26 @@ class VaultRepository(
             "pw_mode" to (getMeta(s, "pw_mode") ?: "single"),
             "pw_groups" to (getMeta(s, "pw_groups") ?: "4"),
             "has_keyfile" to (if (!getMeta(s, "fwrap").isNullOrEmpty()) "1" else "0"),
+            // 密钥文件生成时间（毫秒字符串），设置页用来告诉用户 U 盘里那份是哪一版
+            "keyfile_created_at" to getMeta(s, "fwrap_created_at").orEmpty(),
+            // 当前主钥匙的出生时间（毫秒字符串），与密钥文件生成时间对照看
+            "key_created_at" to getMeta(s, "key_created_at").orEmpty(),
+            // 密钥文件包的是哪一代钥匙；与当前世代不同 = 它打不开现在的库，只对旧备份有效
+            "keyfile_stale" to (if (isKeyfileStaleCon(s)) "1" else "0"),
         )
+    }
+
+    /** 已登记的救援密钥（含备注名，仅解锁态可读）；界面只展示，增删一律回电脑端。 */
+    fun listKfEntries(): List<KfEntry> = synchronized(ioLock) {
+        KeyfileCrypto.parseEntries(getMeta(requireSession(), "kf_entries"))
+    }
+
+    /** 密钥文件是否已落后于当前世代：它有 fwrap、且包裹的世代号与 key_epoch 不一致。 */
+    private fun isKeyfileStaleCon(s: SqlSession): Boolean {
+        if (getMeta(s, "fwrap").isNullOrEmpty()) return false
+        val fwrapEpoch = getMeta(s, "fwrap_key_epoch").orEmpty().trim()
+        val keyEpoch = getMeta(s, "key_epoch").orEmpty().trim()
+        return fwrapEpoch.isNotEmpty() && keyEpoch.isNotEmpty() && fwrapEpoch != keyEpoch
     }
 
     fun updatePreferences(
@@ -762,14 +853,31 @@ class VaultRepository(
         val (kfB64, fwrap) = VaultCrypto.createKeyfileWrap(k)
         withWriteTransaction(s) {
             setMeta(s, "fwrap", fwrap)
+            // 新密钥文件直接包当前钥匙：记下它包的是哪一代（老库没有世代号时按第一代算）
+            setMeta(s, "fwrap_key_epoch", getMeta(s, "key_epoch").orEmpty().ifEmpty { "1" })
+            // 生成时间给用户比对 U 盘里那份是不是同一版；属于界面信息，只存加密区
+            setMeta(s, "fwrap_created_at", System.currentTimeMillis().toString())
         }
         kfB64
+    }
+
+    /**
+     * 密钥文件名带生成时间（本地时间）：多个旧备份并排时不打开也能分辨，与桌面端同名规则一致。
+     * 手机端不提供生成入口（救援统一走电脑端），这里供导入/导出与将来入口复用同一套命名。
+     */
+    fun keyfileFileName(nowMillis: Long = System.currentTimeMillis()): String {
+        val stamp = LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HHmm"))
+        return "pwgraph-key-$stamp.key"
     }
 
     fun disableKeyfile() = synchronized(ioLock) {
         val s = requireSession()
         withWriteTransaction(s) {
             deleteMeta(s, "fwrap")
+            // 主动停用密钥文件：生成时间与世代号一并清掉，不留半截状态
+            deleteMeta(s, "fwrap_created_at")
+            deleteMeta(s, "fwrap_key_epoch")
         }
     }
 
@@ -779,6 +887,13 @@ class VaultRepository(
         hintText: String? = null,
         pwMode: String? = null,
         pwGroups: Int? = null,
+        /**
+         * 换钥匙成功、新库已落盘之后的联动口（必填，故意不给默认值）：
+         * 漏传一次就会让库外配对密钥继续包在旧钥匙下，下次同步必报「配对密钥解不开」。
+         * 仓储层不依赖 AndroidSyncState，所以用回调把旧/新主钥匙的副本交给持有两者的上层。
+         * 返回 false 表示旧封装已解不开，由调用方清理并提示重新扫码。
+         */
+        onKeyChanged: (oldKey: ByteArray, newKey: ByteArray) -> Boolean,
     ): Int = synchronized(ioLock) {
         val s = requireSession()
         val curKey = requireKey()
@@ -814,20 +929,47 @@ class VaultRepository(
                 metaUpdates["pw_groups"] = (pwGroups ?: 4).coerceIn(2, 8).toString()
             }
         }
-        // 主密码切换后旧的 Windows quick wrap 与救援密钥都绑定旧主密钥，必须同步清除
-        return@synchronized reencryptAllInternal(
-            s = s,
-            oldKey = curKey,
-            newKey = newKey,
-            metaUpdates = metaUpdates,
-            deleteMetaKeys = listOf("fwrap", "qsalt", "wrap", "qver", "qenv", "hint", "hint_positions"),
-        )
+        // 主密码切换后旧的 Windows quick wrap 绑定旧主密钥，必须同步清除；
+        // 但救援密钥不删：密钥文件保留在原位，只把它的世代号落在旧一代，
+        // 界面上会写明「它打不开现在的库，只能开那一代之前的旧备份」。
+        // reencrypt 会就地抹掉旧钥匙，先留一份副本给回调去解旧封装。
+        val prevKeyCopy = curKey.copyOf()
+        try {
+            val changed = reencryptAllInternal(
+                s = s,
+                oldKey = curKey,
+                newKey = newKey,
+                metaUpdates = metaUpdates,
+                deleteMetaKeys = listOf("qsalt", "wrap", "qver", "qenv", "hint", "hint_positions"),
+            )
+            // 顺序：新库已经落盘（reencrypt 内部 flush）之后才重封库外配对密钥。
+            // 注意不能直接传 newKey：reencrypt 在 finally 里已经把它零化了，真钥匙在 keyBytes。
+            val rotatedKey = requireKey().copyOf()
+            try {
+                notifyKeyRotated(prevKeyCopy, rotatedKey, onKeyChanged)
+            } finally {
+                rotatedKey.fill(0)
+            }
+            return@synchronized changed
+        } finally {
+            prevKeyCopy.fill(0)
+        }
     }
 
     fun resetMasterByKeyfile(
         keyfileB64: String,
         newMasterPassword: String,
+        /** 与 changeMasterPassword 同一个必填联动口：漏传就会留下解不开的配对密钥，交给编译器拦。 */
+        onKeyChanged: (oldKey: ByteArray, newKey: ByteArray) -> Boolean,
     ): Int = synchronized(ioLock) {
+        // 新版（v2）密钥文件归电脑端管：手机只做「只读清单 + 解锁」。
+        // 先拦一句说清楚，否则 v2 文本进 base64 解码会报成含糊的「密钥不对或已作废」，
+        // 用户会一直换 U 盘试。
+        if (keyfileB64.trim().startsWith(KeyfileCrypto.KEYFILE_V2_PREFIX)) {
+            throw UnsupportedOperationException(
+                "这是新版救援密钥：手机端可以用它直接解锁，重置主密码请到电脑端操作。"
+            )
+        }
         val oldKey = unlockWithKeyfile(keyfileB64)
         val s = requireSession()
         val cleanNew = VaultCrypto.normalizePassword(newMasterPassword.trim())
@@ -838,21 +980,66 @@ class VaultRepository(
         val newKey = VaultCrypto.deriveKey(cleanNew, newSalt, VaultCrypto.SCRYPT_N_STRONG)
         val newCheck = VaultCrypto.encryptField(newKey, "vault-ok")
             ?: throw IllegalStateException("check encryption failed")
+        val kfBytes = try {
+            Base64.getDecoder().decode(keyfileB64.trim())
+        } catch (_: Exception) {
+            throw SecurityException("救援密钥不对或已作废")
+        }
+        if (kfBytes.size != VaultCrypto.KEY_LEN) {
+            throw SecurityException("救援密钥不对或已作废")
+        }
         val metaUpdates = linkedMapOf(
             "salt" to newSalt,
             "kdf_n" to VaultCrypto.SCRYPT_N_STRONG.toString(),
             "check" to newCheck,
+            // 密钥文件是最后一道找回手段：重置后用它把新主钥匙重新包一遍，
+            // 让它继续可用，而不是作废。只有用户主动「停用密钥文件」才会删掉。
+            // 世代号由 reencryptAllInternal 统一写成换钥匙后的新值，这里不能写旧值。
+            "fwrap" to (VaultCrypto.encryptField(kfBytes, Base64.getEncoder().encodeToString(newKey))
+                ?: throw IllegalStateException("fwrap encryption failed")),
         )
-        return@synchronized reencryptAllInternal(
+        val changed = reencryptAllInternal(
             s = s,
             oldKey = oldKey,
             newKey = newKey,
             metaUpdates = metaUpdates,
-            deleteMetaKeys = listOf("fwrap", "qsalt", "wrap", "qver", "qenv", "hint", "hint_positions"),
+            deleteMetaKeys = listOf("qsalt", "wrap", "qver", "qenv", "hint", "hint_positions"),
         )
+        // 新库已经落盘之后才重封配对密钥；旧钥匙还是本次解密出的那一把，尚未释放。
+        // reencrypt 在 finally 里零化了传入的 newKey，真钥匙要从当前会话再取一份。
+        val rotatedKey = requireKey().copyOf()
+        try {
+            notifyKeyRotated(oldKey, rotatedKey, onKeyChanged)
+        } finally {
+            rotatedKey.fill(0)
+        }
+        oldKey.fill(0)
+        newKey.fill(0)
+        return@synchronized changed
     }
 
-    private fun reencryptAllInternal(
+    /**
+     * 换钥匙成功后的统一联动口。仓储层不依赖 AndroidSyncState：只把旧/新主钥匙副本交给上层。
+     * 回调抛错一律当「旧封装解不开」处理（返回 false），不能让收尾失败把整次改密报成失败。
+     */
+    private fun notifyKeyRotated(
+        oldKey: ByteArray,
+        newKey: ByteArray,
+        onKeyChanged: (ByteArray, ByteArray) -> Boolean,
+    ): Boolean {
+        val newCopy = newKey.copyOf()
+        return try {
+            onKeyChanged(oldKey, newCopy)
+        } catch (_: Exception) {
+            false
+        } finally {
+            newCopy.fill(0)
+        }
+    }
+
+    // internal 而非 private：跨世代换钥匙（同步采纳对方那一代）走的就是这条路径，
+    // 单测需要直接打它来验证密钥文件世代号规则，不另开旁路。
+    internal fun reencryptAllInternal(
         s: SqlSession,
         oldKey: ByteArray,
         newKey: ByteArray,
@@ -927,12 +1114,48 @@ class VaultRepository(
                 for (dk in deleteMetaKeys) {
                     deleteMeta(s, dk)
                 }
+                // 换钥匙后救援密钥必须跟着重封：密封盒是拿当前主钥匙 + salt/check 做的，
+                // 不重封的话，用户改完密码、同步前又忘了密码，U 盘里那份就成了废纸。
+                // 重封只需要公钥和当前主钥匙，不靠 U 盘到场。
+                val kfEntries = KeyfileCrypto.parseEntries(getMeta(s, "kf_entries"))
+                val newSalt = metaUpdates["salt"] ?: getMeta(s, "salt").orEmpty()
+                val newCheck = metaUpdates["check"] ?: getMeta(s, "check").orEmpty()
+                if (kfEntries.isEmpty()) {
+                    // 清单被清空：三个配套键一起删，别在库和明文头里留空数组与孤儿标记
+                    for (orphan in listOf("kf_entries", "kf_sealed_salt", "kf_sealed_check")) {
+                        deleteMeta(s, orphan)
+                    }
+                } else {
+                    val resealed = ArrayList<KfEntry>(kfEntries.size)
+                    for (entry in kfEntries) {
+                        val pub = Base64.getDecoder().decode(entry.pub)
+                        val box = KeyfileCrypto.sealMasterKey(newKey, pub, newSalt, newCheck)
+                        resealed.add(entry.copy(wrap = Base64.getEncoder().encodeToString(box)))
+                    }
+                    setMeta(s, "kf_entries", KeyfileCrypto.serializeEntries(resealed))
+                    setMeta(s, "kf_sealed_salt", newSalt)
+                    setMeta(s, "kf_sealed_check", newCheck)
+                }
+                // 密钥文件世代号规则（与桌面端 vault_db.py reencrypt_all 同一套）：
+                // 库不记历史、密钥文件不删，只用世代号标出它包的是哪一代钥匙。
+                //   1. 本次要删 fwrap（停用）：时间与世代号一并清掉；
+                //   2. 本次 meta 带 fwrap（重包了密钥文件）：它包的就是新钥匙，写新的世代号；
+                //   3. 其余情况（换钥匙但没重包）：什么都不动，让 fwrap_key_epoch 自然落后于 key_epoch。
                 // 主密码/密钥重加密 = 库进入新的一代：世代号递增、换新 key_id。
                 // vault_id 不变——同一个库换了密码，仍然是同一个库。
                 // 不推世代的话，两端各改一次密码后会“同代不同钥匙”，同步时会被当成同代合并而算错。
                 val epoch = getMeta(s, "key_epoch")?.toIntOrNull() ?: 1
-                setMeta(s, "key_epoch", (epoch + 1).toString())
+                val nextEpoch = (epoch + 1).toString()
+                if (deleteMetaKeys.contains("fwrap")) {
+                    deleteMeta(s, "fwrap_created_at")
+                    deleteMeta(s, "fwrap_key_epoch")
+                } else if ("fwrap" in metaUpdates) {
+                    setMeta(s, "fwrap_key_epoch", nextEpoch)
+                }
+                setMeta(s, "key_epoch", nextEpoch)
                 setMeta(s, "key_id", SyncProtocol.newUid())
+                // 换钥匙同时刷新它的出生时间：旧备份靠这个时间对新旧，找对 U 盘密钥。
+                setMeta(s, "key_created_at", System.currentTimeMillis().toString())
                 bumpRevisionCon(s)
                 s.setTransactionSuccessful()
             } finally {
@@ -2042,13 +2265,81 @@ class VaultRepository(
             val k = r.getString("key")
             val v = r.getStringOrNull("value")
             if (v != null && k in VaultCrypto.PUBLIC_HEADER_META_KEYS) {
-                out[k] = v
+                // 明文头里的清单只留 pub/wrap/created_at：备注名是「U 盘藏在哪」这类物理情报，
+                // 锁定态不该看得见。加密区那份完整条目原样保留，不在这里改。
+                out[k] = if (k == "kf_entries") KeyfileCrypto.projectEntries(v) else v
             }
         }
         return out
     }
 
+    /**
+     * 解锁后的救援密钥自愈，返回是否需要刷盘。
+     *
+     * 判过期不能只看盐值：密封盒的 AAD 同时绑了 salt 与 check，只要 check 变了（例如某条路径
+     * 改了 KDF 参数、或恢复时被重写），密封盒就已经解不开。所以 salt 与 check 任一不同、
+     * 或清单里有条目被解析丢弃（说明数据已损坏），都要重封。
+     * 另一件事是明文头对齐：旧端不认识 kf_entries，可能整键抹掉，标脏让调用方刷盘写回。
+     * diskHeader 必须是刚从盘上读到的头，拿内存里的比是发现不了「盘上已缺字段」的。
+     */
+    private fun healKfLocked(diskHeader: Map<String, String>?): Boolean {
+        val s = memSession ?: return false
+        val key = keyBytes ?: return false
+        val raw = getMeta(s, "kf_entries")
+        var entries: List<KfEntry> = KeyfileCrypto.parseEntries(raw)
+        if (entries.isEmpty()) return false
+        val salt = getMeta(s, "salt").orEmpty()
+        val check = getMeta(s, "check").orEmpty()
+        val sealedSalt = getMeta(s, "kf_sealed_salt").orEmpty()
+        val sealedCheck = getMeta(s, "kf_sealed_check").orEmpty()
+        // 条目被解析丢弃（wrap 截断、重复公钥）时 parse 会少算：拿原始条数对照一下
+        val stale = sealedSalt != salt || sealedCheck != check ||
+            KeyfileCrypto.rawEntryCount(raw) != entries.size
+        var dirty = false
+        if (stale) {
+            val resealed = ArrayList<KfEntry>(entries.size)
+            for (entry in entries) {
+                val pub = try {
+                    Base64.getDecoder().decode(entry.pub)
+                } catch (_: Exception) {
+                    continue
+                }
+                val box = try {
+                    KeyfileCrypto.sealMasterKey(key, pub, salt, check)
+                } catch (_: Exception) {
+                    continue
+                }
+                resealed.add(entry.copy(wrap = Base64.getEncoder().encodeToString(box)))
+            }
+            // 一条都封不上说明库本身有问题，不拿空表覆盖（宁可留着旧盒子等人工处理）
+            if (resealed.isEmpty()) return false
+            entries = resealed
+            // 这里只改内存、不自己刷盘：调用方拿到 dirty 后会统一 flush 一次，
+            // 避免在「重封完成」与「头也对齐」之间多写一个中间态。
+            s.beginTransaction()
+            try {
+                setMeta(s, "kf_entries", KeyfileCrypto.serializeEntries(entries))
+                setMeta(s, "kf_sealed_salt", salt)
+                setMeta(s, "kf_sealed_check", check)
+                s.setTransactionSuccessful()
+            } finally {
+                s.endTransaction()
+            }
+            dirty = true
+        }
+        // 语义级比较（逐项比 pub/wrap/created_at），不比原始字符串：
+        // 另一端可能把 "/" 转义成 "\/"，字符串一比就会每轮同步都误判「头落后」而重写整库。
+        val diskEntries = KeyfileCrypto.parseEntries((diskHeader ?: emptyMap())["kf_entries"].orEmpty())
+        if (!KeyfileCrypto.headerProjectionEquals(entries, diskEntries)) {
+            dirty = true
+        }
+        return dirty
+    }
+
     private fun mountPwv1Con(session: SqlSession, rawHeader: Map<String, String>): Map<String, String> {
+        // 加密区里的 kf_entries 带备注名，比明文头的投影更全：先留住再覆写，否则挂载一次就丢备注
+        val memKf = session.queryOne("SELECT value FROM meta WHERE key='kf_entries'")
+            ?.getStringOrNull("value").orEmpty()
         session.beginTransaction()
         try {
             for ((mk, mv) in rawHeader) {
@@ -2065,6 +2356,14 @@ class VaultRepository(
                     publicHeader[mk] = mv
                     session.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", listOf(mk, mv))
                 }
+            }
+            if (memKf.isNotBlank()) {
+                // 以加密区为准：头里的投影只是兜底（旧端可能把整个键抹了）
+                session.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('kf_entries', ?)",
+                    listOf(memKf),
+                )
+                publicHeader["kf_entries"] = KeyfileCrypto.projectEntries(memKf)
             }
             session.setTransactionSuccessful()
             return publicHeader

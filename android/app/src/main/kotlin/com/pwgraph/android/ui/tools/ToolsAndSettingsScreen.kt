@@ -95,8 +95,30 @@ import com.pwgraph.android.ui.theme.ColoredPasswordText
 import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
 import com.pwgraph.android.ui.vault.AccountEditorDialog
 import kotlinx.coroutines.launch
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
+
+/** 密钥文件生成时间与当前主钥匙出生时间（都是毫秒字符串）转本地日期；没有时间戳的老库返回 null。 */
+private fun keyfileDateLabel(raw: String?): String? {
+    val ms = raw?.trim()?.toLongOrNull() ?: return null
+    return try {
+        Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).toLocalDate()
+            .format(DateTimeFormatter.ofPattern("MM-dd-yy"))
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** 密钥文件已落后于当前世代时的告警：两边的日期都要落到句子里，用户才知道该拿哪一把。 */
+private fun keyfileStaleLabel(keyfileMs: String?, keyMs: String?): String {
+    val kf = keyfileDateLabel(keyfileMs) ?: "（旧版生成，未记录时间）"
+    val key = keyfileDateLabel(keyMs) ?: "（旧版生成，未记录时间）"
+    return "⚠ 这把密钥是 $kf 生成的，库的主钥匙已经在 $key 换过一代——它打不开现在的库，" +
+        "只能开那一代之前的旧备份。要保底请重新生成一份（旧的别删，留着开旧备份）。"
+}
 
 @Composable
 fun ToolsAndSettingsScreen(
@@ -747,6 +769,87 @@ private fun SecuritySettingsTab(vm: PwGraphViewModel) {
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // 旧版（对称包裹）密钥文件卡片：没有就整块不显示，避免与下面新版清单的「未登记」重复叙事
+        if (vm.vaultPreferences["has_keyfile"] == "1") {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("旧版 U 盘救援密钥", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        val keyfileStale = vm.vaultPreferences["keyfile_stale"] == "1"
+                        if (keyfileStale) {
+                            Text(
+                                keyfileStaleLabel(
+                                    vm.vaultPreferences["keyfile_created_at"],
+                                    vm.vaultPreferences["key_created_at"],
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        } else {
+                            Text(
+                                "✅ 救援密钥已存在，生成时间 " +
+                                    (keyfileDateLabel(vm.vaultPreferences["keyfile_created_at"])
+                                        ?: "（旧版生成，未记录时间）") +
+                                    "（当前主密码的钥匙时间 " +
+                                    (keyfileDateLabel(vm.vaultPreferences["key_created_at"])
+                                        ?: "（旧版生成，未记录时间）") + "）",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                "密钥文件里包的是它生成时那把钥匙，之后换过钥匙它就只对旧备份有效。" +
+                                    "生成与停用请在电脑端操作。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "救援密钥（新版 X25519）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (vm.kfEntries.isEmpty()) {
+                        Text(
+                            "未登记任何救援密钥。新版密钥不再绑主钥匙世代：换过主密码也照常能开库。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        for (entry in vm.kfEntries) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    entry.label.ifBlank { "未命名密钥" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    keyfileDateLabel(entry.createdAt) ?: "未记录时间",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    // 常驻一行：手机端只读，增删统一回电脑端（那里才方便选保存位置、核对 U 盘）
+                    Text(
+                        "新增或移除请在电脑端操作后同步",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

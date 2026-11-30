@@ -257,7 +257,8 @@ async function api(path, body, auto) {
   const res = await fetch(path, opt);
   let data = null;
   try { data = await res.json(); } catch (e) { data = {}; }
-  if (res.status === 401 && path !== "/api/unlock" && path !== "/api/quick" && path !== "/api/change_master" && path !== "/api/unlock_file" && path !== "/api/reset_by_keyfile") {
+  // 这几个接口的 401 是「密码不对」而不是「会话失效」，走锁库分支会把输错一次密码变成踢出登录。
+  if (res.status === 401 && path !== "/api/unlock" && path !== "/api/quick" && path !== "/api/change_master" && path !== "/api/unlock_file" && path !== "/api/reset_by_keyfile" && path !== "/api/import_vault_merge" && path !== "/api/kf_create" && path !== "/api/kf_delete") {
     lockUI();
     throw new Error("locked");
   }
@@ -274,6 +275,8 @@ async function boot() {
   const brandName = st.name || "PWlink";
   $("#gate-title").textContent = brandName;
   $("#sb-brand").textContent = brandName;
+  const gateVer = $("#gate-version");
+  if (gateVer) gateVer.textContent = st.version ? `v${st.version}` : "";
 
   if (!st.initialized) showGate("init");
   else if (st.unlocked) {
@@ -471,7 +474,12 @@ function showGate(mode) {
     $("#gate-pw").value = "";
     $("#gate-quick-box").hidden = true;
     $("#gate-unlock-kf-box").hidden = true;
-    $("#gate-unlock-kf").hidden = !(state.status && state.status.has_keyfile);
+    const kfTextEl = $("#unlock-kf-text");
+    if (kfTextEl) kfTextEl.value = "";
+    unlockKeyfileData = null;
+    // 新版救援密钥可登记多把（锁定态下只能从明文头投影里数出数量），旧版 v1 也可能是唯一那把：
+    // 两种存在都说明「有密钥能开库」，入口就得露出来，否则用户以为只能输密码。
+    $("#gate-unlock-kf").hidden = !((state.status && state.status.has_keyfile) || (state.status && Number(state.status.kf_count) > 0));
     gateWordMode = false;
     const gw = $("#gate-words");
     if (gw) { gw.hidden = true; gw.innerHTML = ""; }
@@ -614,6 +622,8 @@ async function enter() {
   state.csrfToken = state.status.csrf_token || state.csrfToken;
   state.pending = state.status.pending || 0;
   $("#sb-brand").textContent = state.status.name || "PWlink";
+  // 用救援密钥进来的会话要提醒重设主密码；状态刚拉过，这里判 unlock_mode 才准
+  syncUnlockBanner();
   await loadData();
   broadcastSync("unlocked");
   maybeShowPending();
@@ -715,6 +725,10 @@ function lockUI(fromSync = false) {
   _graphSig = "";
   if (network) { network.destroy(); network = null; }
   $("#detail").hidden = true;
+  // 重新锁上就忘了上次的「已关闭」：下次再拿密钥进来还得提醒一次
+  _unlockBannerDismissed = false;
+  const lockBanner = $("#unlock-banner");
+  if (lockBanner) lockBanner.hidden = true;
   if (clipboardTimer) { clearInterval(clipboardTimer); clipboardTimer = null; }
   clipboardCountdown = 0;
   clipboardNative = false;
@@ -3176,6 +3190,8 @@ function openModal(title, bodyHtml, onSave, opts = {}) {
   $("#modal-box").classList.toggle("wide", !!opts.wide);
   const saveBtn = $("#modal-save");
   saveBtn.hidden = !!opts.hideSave;
+  // 同一个保存按钮跨弹窗复用：上一个弹窗禁掉后没恢复，下一个弹窗就会点不动
+  saveBtn.disabled = false;
   saveBtn.textContent = opts.saveText || "保存";
   saveBtn.className = opts.dangerSave ? "danger-solid" : "primary";
   saveBtn.onclick = onSave || closeModal;
@@ -3560,6 +3576,490 @@ function openCloudPasswordPrompt(onSubmit) {
   setTimeout(() => { const el = $("#sync-cloud-pw"); if (el) el.focus(); }, 40);
 }
 
+// 毫秒时间戳 → MM-DD-YY（旧备份比对钥匙代次用，取本地时区）
+function fmtMsDate(ms) {
+  const n = Number(ms || 0);
+  if (!n) return "未记录";
+  const d = new Date(n);
+  const p = x => String(x).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())}-${String(d.getFullYear()).slice(2)}`;
+}
+
+/* ---------------- 设置页：新版救援密钥（v2）登记清单 ---------------- */
+// 备注名进文件名：用户手上有好几把 .key 时，靠文件名就能对上是哪个存放点。
+// 只替换 Windows 不允许出现在文件名里的字符，中文原样保留。
+function kfFileName(label) {
+  const safe = String(label || "").trim().replace(/[\\/:*?"<>|\r\n\t]+/g, "-").slice(0, 32);
+  return `pwlink-rescue-${safe || "unnamed"}.key`;
+}
+
+function kfLabelText(label) {
+  const s = String(label || "").trim();
+  return s || "未命名";
+}
+
+// 「只剩一把还能用的旧版 v1」：改主密码会让它失效，而这种库没有任何新版密钥兜底，
+// 所以改密前、列表顶部都要单独提醒（kf_count == 0 等价于 entries 为空）。
+function kfV1OnlyActive(kfl) {
+  const v1 = (kfl && kfl.v1) || {};
+  const entries = (kfl && Array.isArray(kfl.entries)) ? kfl.entries : [];
+  return !!v1.present && !v1.stale && entries.length === 0;
+}
+
+// 改密失败后退回设置页时，把用户刚填的几个字段回填：否则输错一次当前主密码就得从头再敲一遍
+function restoreMasterForm(v) {
+  const b = $("#modal-body");
+  if (!b || !v) return;
+  const set = (sel, val) => { const el = $(sel, b); if (el) el.value = val || ""; };
+  set("#s-old", v.old);
+  set("#s-new", v.nw);
+  set("#s-new2", v.nw2);
+  set("#s-quick", v.quick);
+  set("#s-hint-text", v.hint);
+  // 输入方式也一并回填：否则重开后默认「一个完整密码」，再确认一次就会把助记词方式静默改掉
+  if (v.mode) {
+    const sw = $("#s-pw-mode", b);
+    if (sw) {
+      sw.querySelectorAll("button").forEach(x => x.classList.toggle("on", x.dataset.mode === v.mode));
+      const row = $("#s-pw-groups-row", b);
+      if (row) row.hidden = v.mode !== "words";
+    }
+  }
+  if (v.groups) {
+    const g = $("#s-pw-groups", b);
+    if (g) g.value = v.groups;
+  }
+  // 助记词模式下把 N 组原样回填：这部分内容最多，重新敲最痛
+  if (v.mode) applySettingsPwMode(v.mode, b);
+  if (v.words && Array.isArray(v.words.a) && v.words.a.length) {
+    renderSettingsWords(v.words.a.length, b);
+    const rows = [...b.querySelectorAll("#s-word-rows .word-row")];
+    rows.forEach((row, i) => {
+      const a = row.querySelector(".word-a");
+      const bb = row.querySelector(".word-b");
+      if (a) a.value = v.words.a[i] || "";
+      if (bb) bb.value = (v.words.b && v.words.b[i]) || "";
+    });
+    updSettingsWordsNotice(b);
+  }
+}
+
+/* 设置页：按「几组助记词」设新主密码 */
+// 分组只是把 N 组直接拼成一个字符串（与登录页、建库页的 join("") 一致），
+// 所以界面做的是「N 行输入 → 拼成 new」，后端仍只收一个字符串，不需要改接口。
+function collectSettingsWords(sel) {
+  return [...document.querySelectorAll("#s-word-rows .word-row")].map(row => {
+    const el = row.querySelector(sel);
+    return el ? el.value.trim() : "";
+  });
+}
+
+function renderSettingsWords(count, scope, preserve) {
+  const wrap = $("#s-word-rows", scope || $("#modal-body"));
+  if (!wrap) return;
+  const n = Math.max(2, Math.min(8, Number(count) || 4));
+  // 改组数时保留已填的组：否则填到第 5 组才想改成 6 组，前面全得重敲
+  const prevA = preserve ? collectSettingsWords(".word-a") : [];
+  const prevB = preserve ? collectSettingsWords(".word-b") : [];
+  wrap.innerHTML = Array.from({ length: n }, (_, i) => `
+    <div class="word-row">
+      <span class="word-idx">${i + 1}</span>
+      <input type="password" class="word-a" value="${escapeAttr(prevA[i] || "")}" placeholder="第 ${i + 1} 组" autocomplete="new-password">
+      <input type="password" class="word-b" value="${escapeAttr(prevB[i] || "")}" placeholder="核对" autocomplete="new-password">
+    </div>`).join("");
+  enhancePasswordFields(wrap);
+  wrap.querySelectorAll("input").forEach(el => el.addEventListener("input", () => updSettingsWordsNotice(scope)));
+  updSettingsWordsNotice(scope);
+}
+
+function updSettingsWordsNotice(scope) {
+  const s = scope || $("#modal-body");
+  const el = $("#s-words-notice", s);
+  if (!el) return;
+  const sw = $("#s-pw-mode", s);
+  const onBtn = sw ? sw.querySelector("button.on") : null;
+  const words = !!onBtn && onBtn.dataset.mode === "words";
+  const n = collectSettingsWords(".word-a").length || 4;
+  // 已经真填了新密码，就不存在「只切方式不改密码」的风险，留着这句反而像在质疑用户
+  const typed = collectSettingsWords(".word-a").some(Boolean) || collectSettingsWords(".word-b").some(Boolean);
+  el.hidden = !words || typed;
+  if (!el.hidden) {
+    el.textContent = `只切输入方式不改密码时，下次登录要按 ${n} 组输入同一个密码，拼起来必须与原来一字不差。建议同时设一个新密码。`;
+  }
+}
+
+function applySettingsPwMode(mode, scope) {
+  const s = scope || $("#modal-body");
+  if (!s) return;
+  const words = mode === "words";
+  const singleBox = $("#s-new-single", s);
+  if (singleBox) singleBox.hidden = words;
+  const wordsBox = $("#s-new-words", s);
+  if (wordsBox) wordsBox.hidden = !words;
+  // 「当前主密码」那行小字只在按组输入时出现：单行输入时提「不加空格」只会让人困惑
+  const oldTip = $("#s-old-words-tip", s);
+  if (oldTip) oldTip.hidden = !words;
+  if (words) {
+    const g = Number((($("#s-pw-groups", s) || {}).value) || 4);
+    const rows = $("#s-word-rows", s);
+    if (rows && !rows.children.length) renderSettingsWords(g, s);
+  }
+  updSettingsWordsNotice(s);
+}
+
+// 拉一次清单并重绘：标题计数、满额禁用、逐行「备注名 + 日期 + 移除」、旧版 v1 单独一行。
+async function loadKfSection(body) {
+  const listEl = $("#s-kf-list", body);
+  if (!listEl) return;
+  const r = await api("/api/kf_list", {});
+  if (r.error) {
+    listEl.innerHTML = `<p class="muted small">${escapeHtml(r.error)}</p>`;
+    return;
+  }
+  const entries = Array.isArray(r.entries) ? r.entries : [];
+  const max = Number(r.max || 5);
+  const titleEl = $("#s-kf-list-title", body);
+  if (titleEl) titleEl.textContent = `已登记的救援密钥（${entries.length} / ${max}）`;
+  const full = entries.length >= max;
+  const newBtn = $("#s-kf-new", body);
+  if (newBtn) newBtn.disabled = full;
+  const limitTip = $("#s-kf-limit", body);
+  if (limitTip) limitTip.hidden = !full;
+
+  if (!entries.length) {
+    listEl.innerHTML = `<p class="kf-empty">还没有登记任何救援密钥。新建一把放进 U 盘，忘了主密码时靠它开库。</p>`;
+  } else {
+    listEl.innerHTML = entries.map(e => `
+      <div class="kf-item">
+        <span class="kf-name" title="${escapeAttr(kfLabelText(e.label))}">${escapeHtml(kfLabelText(e.label))}</span>
+        <span class="kf-date">生成于 ${fmtMsDate(e.created_at)}</span>
+        <button type="button" class="sm" data-kf-del="${escapeAttr(e.pub)}">移除</button>
+      </div>
+    `).join("");
+    listEl.querySelectorAll("[data-kf-del]").forEach(btn => {
+      btn.onclick = () => {
+        const entry = entries.find(e => e.pub === btn.dataset.kfDel);
+        if (entry) openKfDeleteModal(entry, entries, max);
+      };
+    });
+  }
+
+  // 旧版 v1 只有一份，且没有文件本体可重封，所以只提示「下次改主密码就失效」，不给重命名之类的假操作
+  const v1 = r.v1 || {};
+  const v1Wrap = $("#s-kf-v1", body);
+  if (v1Wrap) {
+    v1Wrap.hidden = !v1.present;
+    if (v1.present) {
+      const meta = $("#s-kf-v1-meta", body);
+      if (meta) {
+        // stale = 当前库的主钥匙已换过代：这份旧文件其实已经开不了当前库，文案不能只说「下次改主密码后失效」
+        const when = v1.created_at ? `登记于 ${fmtMsDate(v1.created_at)}。` : "";
+        meta.textContent = v1.stale
+          ? `${when}当前库的主钥匙已经换过代，它只能打开换钥匙之前的旧备份。`
+          : when;
+      }
+    }
+  }
+
+  // 顶部引导横幅：只在「一把新版都没有」时提醒旧版 v1 的处境；已经登记了新版就不重复劝
+  const banner = $("#s-kf-banner", body);
+  if (banner) {
+    let tone = "";
+    let text = "";
+    if (!entries.length && v1.present && !v1.stale) {
+      tone = "warn";
+      text = "你正在使用旧版救援密钥，下次改主密码后将失效。建议插入 U 盘生成新版（改密自动保持有效）。";
+    } else if (!entries.length && v1.present && v1.stale) {
+      tone = "danger";
+      text = "当前没有有效的救援密钥，旧版密钥仅可用于历史备份。";
+    }
+    banner.hidden = !text;
+    banner.className = "kf-banner" + (tone ? " " + tone : "");
+    banner.textContent = text;
+  }
+}
+
+// 生成：填备注名 + 主密码，成功后单独弹一屏展示文件内容
+function openKfCreateModal() {
+  openModal("新建救援密钥", `
+    <p class="muted small" style="margin:0 0 10px;line-height:1.6">生成只认主密码，不认简易密码：救援密钥等于给库开一道永久后门，被瞄到的 4 位 PIN 换不来这把后门。</p>
+    <div class="field">
+      <label>备注名（建议写存放位置）</label>
+      <input id="kfnew-label" maxlength="40" placeholder="如 书房抽屉 U 盘" autocomplete="off">
+    </div>
+    <div class="field">
+      <label>主密码</label>
+      <input id="kfnew-pw" type="password" placeholder="主密码" autocomplete="off">
+    </div>
+    <div id="kfnew-err" class="err"></div>
+  `, async () => {
+    const errEl = $("#kfnew-err");
+    const label = (($("#kfnew-label") || {}).value || "").trim();
+    const pw = (($("#kfnew-pw") || {}).value || "");
+    if (!pw.trim()) { if (errEl) errEl.textContent = "请输入主密码"; return; }
+    // 生成是不可回退动作，按钮先禁掉：手快连点会多登记一把，还得再输一次主密码去删
+    const saveBtn = $("#modal-save");
+    if (saveBtn) saveBtn.disabled = true;
+    if (errEl) errEl.textContent = "正在生成…";
+    const r = await api("/api/kf_create", { password: pw, label });
+    if (r.error) {
+      if (saveBtn) saveBtn.disabled = false;
+      if (errEl) errEl.textContent = r.error;
+      return;
+    }
+    // 刷新状态：锁定页的「用密钥文件解锁」入口靠 has_keyfile / kf_count 判断，不刷新就会少露一个入口
+    state.status = await api("/api/status");
+    // 顺手取一次清单：第一把 v2 生成后旧版 v1 记录可以就地清掉，结果屏给个轻量选项
+    let v1Info = null;
+    try {
+      const kfl = await api("/api/kf_list", {});
+      v1Info = kfl.v1 || null;
+    } catch (e) { v1Info = null; }
+    openKfResultModal(r, pw, v1Info);
+  }, { saveText: "生成", cancelText: "取消", onCancel: () => openSettingsModal("key") });
+  const inp = $("#kfnew-pw");
+  if (inp) {
+    inp.onkeydown = e => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const btn = $("#modal-save");
+        if (btn) btn.click();
+      }
+    };
+    setTimeout(() => inp.focus(), 40);
+  }
+}
+
+// 结果屏：内容只在这时展示一次，关掉窗口就得靠用户自己存好了
+// password 只在「顺手清理旧版记录」时用（keyfile_disable 需主密码），不在界面上回显
+function openKfResultModal(r, password, v1Info) {
+  const fname = kfFileName(r.label);
+  // 只有生成第一把、且库里还留着旧版 v1 记录时才提供清理选项：已经有多把新版时就没必要再劝
+  const offerV1Clear = Number(r.count || 1) <= 1 && !!(v1Info && v1Info.present) && !!password;
+  openModal("救援密钥已生成", `
+    <p class="muted small" style="margin:0 0 10px;line-height:1.6">这是「${escapeHtml(kfLabelText(r.label))}」的密钥文件内容，现在共登记 ${r.count || 1} / ${r.max || 5} 把。把它存进 U 盘，或复制到别的机器上保存。</p>
+    <textarea id="kfres-text" class="kf-content" rows="5" readonly>${escapeHtml(r.content)}</textarea>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" class="sm primary" id="kfres-save">保存为 .key 文件</button>
+      <button type="button" class="sm" id="kfres-copy">复制内容</button>
+    </div>
+    <p class="muted small" style="line-height:1.6">救援密钥拥有与主密码同等的解锁权限，请像保管备用钥匙一样存放。存好后建议删掉本机副本。</p>
+    ${offerV1Clear ? `<div class="kf-v1-cleanup">
+      <p class="muted small" style="margin:0">是否清理旧版密钥记录？（不影响用旧文件打开历史备份）</p>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button type="button" class="sm" id="kfres-v1-clear">清理旧版密钥记录</button>
+        <span class="muted small" id="kfres-v1-state"></span>
+      </div>
+    </div>` : ""}
+  `, null, { hideSave: true, cancelText: "关闭", onCancel: () => openSettingsModal("key") });
+  const saveBtn = $("#kfres-save");
+  if (saveBtn) {
+    saveBtn.onclick = async () => {
+      // 系统保存窗必须在点击手势里先弹（前面不能有 await），不支持时退回普通下载
+      const pick = await pickSaveTarget(fname, "key");
+      if (pick.canceled) return;
+      if (pick.handle) {
+        try {
+          const name = await writeToHandle(pick.handle, r.content, "text/plain");
+          toast(`密钥已保存：${name}，请存入 U 盘并删掉本机副本`, "success", 3800);
+          return;
+        } catch (e) {
+          fallbackSave(fname, r.content, "text/plain");
+          toast("写入失败，已改为普通下载", "warn", 3600);
+          return;
+        }
+      }
+      fallbackSave(fname, r.content, "text/plain");
+      toast(`密钥文件已保存（${fname}）`, "success", 3200);
+    };
+  }
+  const copyBtn = $("#kfres-copy");
+  if (copyBtn) copyBtn.onclick = () => copyText(r.content, "救援密钥内容", true);
+  const v1Btn = $("#kfres-v1-clear");
+  if (v1Btn) {
+    // 清理旧版记录只用已验过的主密码，不再弹第二次输入：用户刚在这一轮填过
+    v1Btn.onclick = async () => {
+      const stateEl = $("#kfres-v1-state");
+      v1Btn.disabled = true;
+      if (stateEl) stateEl.textContent = "正在清理…";
+      const rr = await api("/api/keyfile_disable", { password });
+      if (rr.error) {
+        v1Btn.disabled = false;
+        if (stateEl) stateEl.textContent = rr.error;
+        return;
+      }
+      state.status = await api("/api/status");
+      v1Btn.hidden = true;
+      if (stateEl) stateEl.textContent = "已清理，旧版文件仍可打开清理前的历史备份";
+      toast("已清理旧版密钥记录", "info");
+      // 清掉一把还能开库的旧密钥会顺带换钥匙，快捷密码也随之失效
+      if (rr.quick_disabled) toast("快捷密码已重置，请到「安全」里重新设置", "warn", 6000);
+    };
+  }
+}
+
+// 移除：正文写清「移除后这份文件开不了当前库」，末尾再提醒旧备份仍可能被它打开
+function openKfDeleteModal(entry, entries, max) {
+  // 删到 0 把等于把库变成「只剩主密码一条路」，这种情况必须让用户显式勾一次
+  const lastOne = entries.length <= 1;
+  openModal("移除救援密钥", `
+    <div class="field">
+      <label>要移除的密钥</label>
+      <p class="muted small" style="margin:0">备注名：<b>${escapeHtml(kfLabelText(entry.label))}</b>　生成日期：${fmtMsDate(entry.created_at)}</p>
+    </div>
+    <p class="muted small" style="line-height:1.6">移除后，这份密钥文件将无法打开当前密码库及之后的新备份。</p>
+    <p class="muted small" style="line-height:1.6">移除会顺便换一次库的钥匙（防止丢失的密钥配旧备份倒开现在的库），所以下次和手机同步时会弹一次「两端主密码不在同一代」，选保留电脑这一端即可。</p>
+    <p class="muted small" style="line-height:1.6">移除前已经存放在别处的历史备份文件，仍可能被这份旧密钥打开。如果该 U 盘已丢失或怀疑泄露，请尽快清理旧备份，并更换库内重要账号的密码。</p>
+    <p class="muted small" style="line-height:1.6">若开启了快捷密码，移除后需要重新设置。</p>
+    ${lastOne ? `<label class="check-row" style="align-items:flex-start"><input type="checkbox" id="kfrm-last"><span>移除后本库将没有任何有效救援密钥</span></label>` : ""}
+    <div class="field">
+      <label>主密码（移除只认主密码）</label>
+      <input id="kfrm-pw" type="password" placeholder="主密码" autocomplete="off">
+    </div>
+    <div id="kfrm-err" class="err"></div>
+  `, async () => {
+    const errEl = $("#kfrm-err");
+    const lastChk = $("#kfrm-last");
+    if (lastChk && !lastChk.checked) {
+      if (errEl) errEl.textContent = "请先勾选确认：移除后本库将没有任何有效救援密钥";
+      return;
+    }
+    const pw = (($("#kfrm-pw") || {}).value || "");
+    if (!pw.trim()) { if (errEl) errEl.textContent = "请输入主密码"; return; }
+    // 服务端会顺手换盐值全库重加密，慢一点是正常的：先禁按钮防止重复提交，再给提示
+    const saveBtn = $("#modal-save");
+    if (saveBtn) saveBtn.disabled = true;
+    if (errEl) errEl.textContent = "正在移除并重加密全部密码…";
+    const r = await api("/api/kf_delete", { password: pw, pub: entry.pub });
+    if (r.error) {
+      if (saveBtn) saveBtn.disabled = false;
+      if (errEl) errEl.textContent = r.error;
+      return;
+    }
+    state.status = await api("/api/status");
+    // 换钥匙后旧 PIN 包裹体已被服务端清掉：先走「设快捷密码」的既有门禁引导，
+    // 否则用户下次还拿旧 PIN 解锁，只会看到「密码不对」而不知道发生了什么。
+    if (r.quick_disabled) {
+      // 别把人一脚踢回锁屏：主密码刚验过，会话还在，强行锁定再让人重输一遍很跋扈。
+      // 留在设置页把事说清楚，下次锁屏后门禁会自己弹「设快捷密码」。
+      closeModal();  // onCancel 会把设置页的「救援密钥」页开回来，清单重新拉一遍
+      toast("快捷密码已重置，请到「安全」里重新设置", "warn", 6000);
+      return;
+    }
+    closeModal();  // 关闭时 onCancel 会把设置页开回来，清单重新拉一遍
+    toast(`已移除「${kfLabelText(entry.label)}」，重加密 ${r.reencrypted || 0} 条密码`, "success", 3800);
+    // v1 没拿到文件本体无法重封，换盐后它只对旧备份有效，必须当场说清
+    if (r.v1_stale) toast("你还有一把旧版密钥文件，本次操作后它只对旧备份有效", "warn", 6500);
+  }, { saveText: "移除", dangerSave: true, cancelText: "取消", onCancel: () => openSettingsModal("key") });
+  const inp = $("#kfrm-pw");
+  if (inp) setTimeout(() => inp.focus(), 40);
+}
+
+// 旧版 v1 记录：清除后本库不再认这份文件，只对清除前的旧备份有效
+function openKfV1ClearModal() {
+  openModal("清除旧版密钥记录", `
+    <p class="muted small" style="margin:0 0 10px;line-height:1.6">清除后，这份旧版密钥文件不再被本库承认，只能用来打开清除之前的旧备份。请先确认新版救援密钥已经登记并放进 U 盘。</p>
+    <div class="field">
+      <label>主密码</label>
+      <input id="kfv1-pw" type="password" placeholder="主密码" autocomplete="off">
+    </div>
+    <div id="kfv1-err" class="err"></div>
+  `, async () => {
+    const errEl = $("#kfv1-err");
+    const pw = (($("#kfv1-pw") || {}).value || "");
+    if (!pw.trim()) { if (errEl) errEl.textContent = "请输入主密码"; return; }
+    const saveBtn = $("#modal-save");
+    if (saveBtn) saveBtn.disabled = true;
+    const r = await api("/api/keyfile_disable", { password: pw });
+    if (r.error) {
+      if (saveBtn) saveBtn.disabled = false;
+      if (errEl) errEl.textContent = r.error;
+      return;
+    }
+    state.status = await api("/api/status");
+    closeModal();
+    toast("已清除旧版密钥记录", "info");
+    if (r.quick_disabled) toast("快捷密码已重置，请到「安全」里重新设置", "warn", 6000);
+  }, { saveText: "清除", dangerSave: true, cancelText: "取消", onCancel: () => openSettingsModal("key") });
+  const inp = $("#kfv1-pw");
+  if (inp) setTimeout(() => inp.focus(), 40);
+}
+
+/* 用救援密钥重设主密码：忘了主密码时唯一还能走的改密通道 */
+// 用 .key 进来的人多半已经忘了主密码，而设置里所有改密入口都要「原主密码」，等于把路堵死。
+// 后端 reset_by_keyfile 只认密钥文件本体，所以单独开这条入口，并在主界面顶部常驻提醒。
+let _unlockBannerDismissed = false;
+
+function syncUnlockBanner() {
+  const el = $("#unlock-banner");
+  if (!el) return;
+  // 只看 status.unlock_mode：重设成功、或改回用密码解锁后它会变回 master/quick，提示自然消失
+  el.hidden = !(state.status && state.status.unlock_mode === "keyfile") || _unlockBannerDismissed;
+}
+
+function openResetByKeyfileModal(fromSettings) {
+  openModal("用救援密钥重设主密码", `
+    <p class="muted small" style="margin:0 0 10px;line-height:1.6">重置后，已登记的救援密钥仍然有效；旧版密钥文件会变成只对旧备份有效。</p>
+    <div class="field">
+      <label>救援密钥文件</label>
+      <input type="file" id="rbk-file" accept=".key,.txt" style="padding:6px">
+      <textarea id="rbk-text" rows="3" placeholder="或直接粘贴密钥内容（新版以 pwlink-kf-v2: 开头，旧版是一长串 Base64）" spellcheck="false" autocomplete="off"></textarea>
+    </div>
+    <div class="field"><label>新主密码（至少 8 位）</label><input id="rbk-master" type="password" placeholder="至少 8 位" autocomplete="new-password"></div>
+    <div class="field"><label>再输一遍新主密码</label><input id="rbk-master2" type="password" placeholder="再输一遍" autocomplete="new-password"></div>
+    <div class="field"><label>新简易密码（至少 4 位）</label><input id="rbk-quick" type="password" placeholder="至少 4 位，日常解锁用" autocomplete="new-password"></div>
+    <div id="rbk-err" class="err"></div>
+  `, async () => {
+    const errEl = $("#rbk-err");
+    // 选文件和粘贴二选一，粘贴优先：用户可能先选了文件又改成粘贴另一份
+    let data = (($("#rbk-text") || {}).value || "").trim();
+    if (!data) {
+      const f = ($("#rbk-file") || {}).files;
+      if (f && f[0]) data = (await f[0].text()).trim();
+    }
+    const m1 = ($("#rbk-master") || {}).value || "";
+    const m2 = ($("#rbk-master2") || {}).value || "";
+    const q = ($("#rbk-quick") || {}).value || "";
+    if (!data) { if (errEl) errEl.textContent = "先选择或粘贴救援密钥内容"; return; }
+    if (m1.length < 8) { if (errEl) errEl.textContent = "新主密码至少 8 位"; return; }
+    if (m1 !== m2) { if (errEl) errEl.textContent = "两次新主密码不一致"; return; }
+    if (q.length < 4) { if (errEl) errEl.textContent = "新简易密码至少 4 位"; return; }
+    const saveBtn = $("#modal-save");
+    if (saveBtn) saveBtn.disabled = true;
+    // 重设是全库重加密，密码多时会有几秒，先把提示摆出来
+    if (errEl) errEl.textContent = "正在重新加密全部密码…";
+    const r = await api("/api/reset_by_keyfile", { data, new_master: m1, new_quick: q });
+    if (r.error) {
+      // 410 v1_keyfile_retired、401 密钥不对、密钥未登记这类错误都要原文展示，
+      // 吞成一句「重设失败」用户根本判断不出该换文件还是该重新生成
+      if (saveBtn) saveBtn.disabled = false;
+      if (errEl) errEl.textContent = r.error;
+      return;
+    }
+    // 会话密钥换了：内存里的 status（unlock_mode / has_quick）全部过期，必须重拉一次
+    state.status = await api("/api/status");
+    _modalCancelCb = null;  // 成功后回主界面，不把设置页又弹回来
+    closeModal();
+    syncUnlockBanner();
+    toast("主密码已重设", "success", 3600);
+    if (r.quick_disabled) toast("简易密码没能一起设置，请到设置里重设", "warn", 5200);
+  }, {
+    saveText: "重设主密码",
+    dangerSave: true,
+    cancelText: "取消",
+    onCancel: fromSettings ? () => openSettingsModal("sec") : null,
+  });
+  const first = $("#rbk-master");
+  if (first) setTimeout(() => first.focus(), 40);
+}
+
+$("#unlock-banner-close").onclick = () => {
+  // 只关本次会话：重锁再解锁会重新出现，避免用户忘掉主密码没验证这件事
+  _unlockBannerDismissed = true;
+  syncUnlockBanner();
+};
+$("#unlock-banner-reset").onclick = () => openResetByKeyfileModal(false);
+
 function openSettingsModal(initialTab = "sec") {
   if (typeof initialTab !== "string") initialTab = "sec";
   const st = state.status || {};
@@ -3572,6 +4072,7 @@ function openSettingsModal(initialTab = "sec") {
       <button type="button" data-tab="key" class="${initialTab === "key" ? "on" : ""}">U 盘救援密钥</button>
       <button type="button" data-tab="data" class="${initialTab === "data" ? "on" : ""}">备份与同步</button>
       <button type="button" data-tab="sync" class="${initialTab === "sync" ? "on" : ""}">设备同步</button>
+      <button type="button" data-tab="about" class="${initialTab === "about" ? "on" : ""}">关于</button>
     </div>
 
     <div id="tab-sec" class="gate-section" ${initialTab === "sec" ? "" : "hidden"}>
@@ -3627,10 +4128,19 @@ function openSettingsModal(initialTab = "sec") {
         <button type="button" class="sm primary" id="s-save-pref">保存偏好设置</button>
       </div>
       <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
-      <div class="field"><label>当前主密码（修改密码或提示位需验证）</label><input id="s-old" type="password" placeholder="原主密码" autocomplete="new-password"></div>
-      <div class="form-grid-2">
+      <div class="field">
+        <label>当前主密码（修改密码或提示位需验证）</label>
+        <input id="s-old" type="password" placeholder="原主密码" autocomplete="new-password">
+        <p class="muted small" id="s-old-words-tip" hidden>按组成的那串词连续输入即可（不加空格）</p>
+      </div>
+      <div class="form-grid-2" id="s-new-single">
         <div class="field"><label>新主密码（留空表示不改）</label><input id="s-new" type="password" placeholder="至少 8 位" autocomplete="new-password"></div>
         <div class="field"><label>确认新主密码</label><input id="s-new2" type="password" placeholder="再输一遍" autocomplete="new-password"></div>
+      </div>
+      <div class="field" id="s-new-words" hidden>
+        <label>新主密码（几组助记词拼成，全空表示不改）</label>
+        <div class="word-rows" id="s-word-rows"></div>
+        <p class="muted small">每行两格：左边填这一组，右边再输一遍核对；各组按顺序直接连起来就是主密码。</p>
       </div>
       <div class="field"><label>简易密码（改它会重新绑定到当前环境）</label><input id="s-quick" type="password" placeholder="当前或新的简易密码" autocomplete="new-password"><div id="s-quick-hint" class="quick-hint"></div></div>
       <div class="field"><label>提示词（登录页公开显示）</label><input id="s-hint-text" maxlength="200" value="${escapeAttr(st.hint_text || "")}" placeholder="线索，不是密码本身，支持符号和表情"></div>
@@ -3645,20 +4155,43 @@ function openSettingsModal(initialTab = "sec") {
           <input id="s-pw-groups" type="number" min="2" max="8" value="${escapeAttr(String(st.pw_groups || 4))}" style="width:76px;padding:5px 8px">
         </div>
         <p class="muted small">只改变登录时的输入方式，密码本身不变；切换后下次登录按新方式输入。</p>
+        <p class="kf-warn-line" id="s-words-notice" hidden></p>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center">
         <span class="muted small">改主密码会原子重加密全部账号、2FA 与历史密码</span>
         <button type="button" class="primary" id="s-save-master">更新主密码 / 提示</button>
       </div>
+      <div class="cred-box" style="margin-top:2px">
+        <div class="cred-row">
+          <div class="cred-label"><span>用救援密钥重设主密码</span></div>
+          <div class="cred-val">
+            <span class="muted small">忘记主密码时用；需要你的 .key 文件</span>
+            <button type="button" class="sm" id="s-reset-by-keyfile">重设主密码</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div id="tab-key" class="gate-section" ${initialTab === "key" ? "" : "hidden"}>
-      <p class="muted small" id="kf-state">检查状态中…</p>
-      <div style="display:flex;gap:8px">
-        <button type="button" class="primary" id="s-gen-key">生成并保存 pwgraph.key</button>
-        <button type="button" class="danger" id="s-del-key">停用密钥文件</button>
+      <div id="s-kf-banner" class="kf-banner" hidden></div>
+      <div class="kf-head">
+        <span class="kf-title" id="s-kf-list-title">已登记的救援密钥（0 / 5）</span>
+        <button type="button" class="sm primary" id="s-kf-new">新建救援密钥</button>
       </div>
-      <p class="muted small">点击后会先验证 PIN 码（简易密码）或主密码，再弹出系统保存窗口让你选文件夹（U 盘也行）；点取消或输错密码都不会生成新密钥，旧密钥照旧有效。每次修改主密码后旧密钥会自动作废。</p>
+      <p class="muted small" id="s-kf-limit" hidden>已达 5 把上限，请先移除不再使用的旧密钥</p>
+      <div id="s-kf-list" class="kf-list"><p class="muted small">载入中…</p></div>
+      <p class="muted small kf-copy-note">同一份 .key 复制到多个 U 盘时仍只显示为 1 条记录，移除它会令所有副本同时失效；如需分别管理，请为每个存放点单独生成。</p>
+
+      <div id="s-kf-v1" class="kf-v1" hidden>
+        <div class="sec-title">旧版密钥（v1）</div>
+        <div class="kf-v1-row">
+          <span class="badge warning">旧版格式 · 下次改主密码后将失效 · 建议替换为新版</span>
+          <button type="button" class="sm" id="s-kf-v1-clear">清除此记录</button>
+        </div>
+        <p class="muted small" id="s-kf-v1-meta"></p>
+      </div>
+
+      <p class="muted small">救援密钥拥有与主密码同等的解锁权限，请像保管备用钥匙一样存放。生成和移除都只认主密码，不认简易密码。</p>
     </div>
 
     <div id="tab-data" class="gate-section" ${initialTab === "data" ? "" : "hidden"}>
@@ -3708,11 +4241,42 @@ function openSettingsModal(initialTab = "sec") {
             <button type="button" class="sm" id="s-import-btn">读取并合并导入</button>
           </div>
         </div>
+        <div class="cred-row">
+          <div class="cred-label"><span>查看旧库文件的钥匙时间</span></div>
+          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
+            <span class="muted small">手上有多个旧备份时，比对它们的「钥匙时间」，就知道该翻出哪一把 U 盘密钥。不需要密码。</span>
+            <input type="file" id="s-inspect-file" accept=".db" style="padding:6px">
+            <button type="button" class="sm" id="s-inspect-btn">读取文件信息</button>
+            <div id="s-inspect-result" class="note-box" style="font-size:12.5px;line-height:1.75" hidden></div>
+          </div>
+        </div>
+        <div class="cred-row">
+          <div class="cred-label"><span>合并另一个库文件</span></div>
+          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
+            <span class="muted small">用于把旧备份或手机库里的数据并进来，不会覆盖现有数据。手机库用的是另一把钥匙时，请输入那个库的主密码。</span>
+            <input type="file" id="s-merge-file" accept=".db" style="padding:6px">
+            <input type="password" id="s-merge-password" placeholder="那个库的主密码（与当前主密码相同可留空）" style="padding:6px 9px;font-size:12.5px">
+            <button type="button" class="sm primary" id="s-merge-btn">读取并合并进来</button>
+            <div id="s-merge-result" class="note-box" style="font-size:12.5px;line-height:1.75" hidden></div>
+          </div>
+        </div>
       </div>
     </div>
 
     <div id="tab-sync" class="gate-section" ${initialTab === "sync" ? "" : "hidden"}>
       <div id="sync-panel"><p class="muted small">载入中…</p></div>
+    </div>
+
+    <div id="tab-about" class="gate-section" ${initialTab === "about" ? "" : "hidden"}>
+      <div class="field">
+        <label>当前版本</label>
+        <div class="row" style="align-items:center;gap:10px">
+          <span id="s-about-version" class="muted small">v${escapeHtml(st.version || "")}</span>
+          <button type="button" class="sm" id="s-check-update">检查更新</button>
+        </div>
+      </div>
+      <div id="s-update-result" class="note-box" style="font-size:12.5px;line-height:1.65" hidden></div>
+      <p class="muted small">本软件不会自动下载或安装更新，只提示新版本，由你自己决定是否下载。</p>
     </div>
   `, null, { hideSave: true, wide: true });
 
@@ -3728,10 +4292,45 @@ function openSettingsModal(initialTab = "sec") {
       $("#tab-data", body).hidden = tab !== "data";
       const syncPane = body.querySelector("#tab-sync");
       if (syncPane) syncPane.hidden = tab !== "sync";
+      const aboutPane = body.querySelector("#tab-about");
+      if (aboutPane) aboutPane.hidden = tab !== "about";
       if (tab === "sync") startSyncPanelPolling(); else stopSyncPanelPolling();
     };
   });
   if (initialTab === "sync") startSyncPanelPolling();
+
+  // 关于 → 检查更新（只查版本号，不下载、不安装）
+  const updBtn = $("#s-check-update", body);
+  const updBox = $("#s-update-result", body);
+  if (updBtn && updBox) {
+    updBtn.onclick = async () => {
+      const label = updBtn.textContent;
+      updBtn.disabled = true;
+      updBtn.textContent = "检查中…";
+      updBox.hidden = false;
+      updBox.style.color = "";
+      updBox.textContent = "正在查询 GitHub Releases…";
+      try {
+        const r = await api("/api/update_check", {});
+        if (r.error) {
+          updBox.style.color = "var(--muted)";
+          updBox.textContent = r.error;
+        } else if (r.has_update) {
+          updBox.style.color = "";
+          updBox.innerHTML = `发现新版本 <b>v${escapeHtml(r.latest || "")}</b>　<a href="${escapeAttr(r.url || "")}" target="_blank" rel="noopener">打开发布页</a>`;
+        } else {
+          updBox.style.color = "var(--success)";
+          updBox.textContent = `已是最新版本（v${r.current || ""}）`;
+        }
+      } catch (e) {
+        updBox.style.color = "var(--muted)";
+        updBox.textContent = "检查失败：连不上本机服务";
+      } finally {
+        updBtn.disabled = false;
+        updBtn.textContent = label;
+      }
+    };
+  }
 
   // 本机绑定状态与开机校验
   paintEnvState(st);
@@ -3751,6 +4350,18 @@ function openSettingsModal(initialTab = "sec") {
       pwModeSwitch.querySelectorAll("button").forEach(b => b.classList.toggle("on", b === btn));
       const row = $("#s-pw-groups-row", body);
       if (row) row.hidden = btn.dataset.mode !== "words";
+      // 切到助记词要换成 N 组输入框，切回来要盖回单行；不重建已有内容
+      applySettingsPwMode(btn.dataset.mode, body);
+    };
+    const onBtn = pwModeSwitch.querySelector("button.on");
+    applySettingsPwMode(onBtn ? onBtn.dataset.mode : "single", body);
+  }
+  const groupsIn = $("#s-pw-groups", body);
+  if (groupsIn) {
+    groupsIn.onchange = () => {
+      // 组数变了就按新组数重排，已填的组保留
+      renderSettingsWords(groupsIn.value, body, true);
+      updSettingsWordsNotice(body);
     };
   }
 
@@ -3805,6 +4416,75 @@ function openSettingsModal(initialTab = "sec") {
     };
   }
 
+  const inspectBtn = $("#s-inspect-btn", body);
+  if (inspectBtn) {
+    inspectBtn.onclick = async () => {
+      const input = $("#s-inspect-file", body);
+      const out = $("#s-inspect-result", body);
+      const f = input && input.files && input.files[0];
+      if (!f) return toast("先选一个 .db 库文件", "warn");
+      const buf = new Uint8Array(await f.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 8192) {
+        bin += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
+      }
+      const r = await api("/api/inspect_vault_file", { data: btoa(bin) });
+      out.hidden = false;
+      if (r.error) {
+        out.textContent = r.error;
+        return;
+      }
+      const kfLine = r.has_keyfile
+        ? `有（密钥文件生成于 ${fmtMsDate(r.keyfile_created_at)}）`
+        : "无";
+      out.innerHTML = `库名：<b>${escapeHtml(r.name || "未命名")}</b><br>`
+        + `钥匙时间：<b>${fmtMsDate(r.key_created_at)}</b><br>`
+        + `密钥文件：${kfLine}`;
+    };
+  }
+
+  const mergeBtn = $("#s-merge-btn", body);
+  if (mergeBtn) {
+    mergeBtn.onclick = async () => {
+      const input = $("#s-merge-file", body);
+      const pwIn = $("#s-merge-password", body);
+      const out = $("#s-merge-result", body);
+      const f = input && input.files && input.files[0];
+      if (!f) return toast("先选一个 .db 库文件", "warn");
+      const buf = new Uint8Array(await f.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 8192) {
+        bin += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
+      }
+      mergeBtn.disabled = true;
+      out.hidden = false;
+      out.textContent = "正在合并…";
+      try {
+        const r = await api("/api/import_vault_merge", {
+          data: btoa(bin),
+          password: (pwIn && pwIn.value ? pwIn.value : "").trim(),
+        });
+        if (r.error) {
+          if (r.error === "locked") {
+            lockUI();
+            return;
+          }
+          out.textContent = r.error;
+          return;
+        }
+        const st = r.stats || {};
+        out.innerHTML = `合并完成，现在共有 <b>${r.accounts}</b> 个账号<br>`
+          + `新增账号 ${st.accounts_added || 0}，合并同名账号 ${st.accounts_merged || 0}<br>`
+          + `新增身份 ${st.identities_added || 0}，新增分类 ${st.categories_added || 0}，新增密码历史 ${st.history_added || 0}`;
+        await loadData();
+        broadcastSync("reload");
+        toast("合并完成，现有数据一条没少", "success", 4200);
+      } finally {
+        mergeBtn.disabled = false;
+      }
+    };
+  }
+
   const qIn = $("#s-quick", body);
   const qHint = $("#s-quick-hint", body);
   if (qIn && qHint) {
@@ -3846,122 +4526,105 @@ function openSettingsModal(initialTab = "sec") {
 
   $("#s-save-master", body).onclick = async () => {
     const old = $("#s-old", body).value;
-    const nw = $("#s-new", body).value;
-    const nw2 = $("#s-new2", body).value;
     const quick = $("#s-quick", body).value;
     if (!old) return toast("请输入当前主密码", "warn");
-    if (nw && nw !== nw2) return toast("两次新主密码不一致", "warn");
-    if (nw && nw.length < 8) return toast("新主密码至少 8 位", "warn");
-    if (!quick && nw) return toast("改主密码时请同时输入当前或新的简易密码", "warn");
     const modeSwitch = $("#s-pw-mode", body);
     const modeBtn = modeSwitch ? modeSwitch.querySelector("button.on") : null;
     const pwMode = modeBtn ? modeBtn.dataset.mode : "single";
+    let nw = "";
+    let nw2 = "";
+    let wordCount = 0;
+    let wordsA = null;
+    let wordsB = null;
+    if (pwMode === "words") {
+      const a = collectSettingsWords(".word-a");
+      const b = collectSettingsWords(".word-b");
+      wordCount = a.length || 4;
+      wordsA = a;
+      wordsB = b;
+      // 全空 = 只切登录方式不改密码；动过任意一格就按「要改密码」严格校验，文案与建库页一致
+      if (a.some(Boolean) || b.some(Boolean)) {
+        if (a.some(x => !x)) return toast("每一组都要填，空组请删掉", "warn");
+        if (a.join("") !== b.join("")) return toast("两遍助记词不一致，请核对", "warn");
+        nw = a.join("");
+        if (nw.length < 8) return toast("主密码至少 8 位（几组助记词拼起来算总长）", "warn");
+      }
+    } else {
+      nw = $("#s-new", body).value;
+      nw2 = $("#s-new2", body).value;
+      if (nw && nw !== nw2) return toast("两次新主密码不一致", "warn");
+      if (nw && nw.length < 8) return toast("新主密码至少 8 位", "warn");
+    }
+    if (!quick && nw) return toast("改主密码时请同时输入当前或新的简易密码", "warn");
+    const hint = $("#s-hint-text", body).value.trim();
     const payload = {
       old,
       new: nw,
-      hint_text: $("#s-hint-text", body).value.trim(),
+      hint_text: hint,
       pw_mode: pwMode,
     };
     if (quick) payload.quick = quick;
     if (pwMode === "words") {
-      const g = Number(($("#s-pw-groups", body) || {}).value || 4);
+      // 组数一并写回：登录页按这个数量渲染输入框
+      const g = Number(($("#s-pw-groups", body) || {}).value || wordCount || 4);
       payload.pw_groups = Math.max(2, Math.min(8, g || 4));
     }
-    const r = await api("/api/change_master", payload);
-    if (r.error) return toast(r.error, "error");
-    state.status = await api("/api/status");
-    closeModal();
-    let msg = nw ? `主密码已更新（重新加密 ${r.reencrypted || 0} 条密码）` : "设置已更新";
-    if (r.keyfile_reset) msg += "，旧密钥已作废请重新生成";
-    if (pwMode === "words") msg += "，下次登录可按助记词组输入";
-    toast(msg, "success", 4200);
-  };
-
-  (async () => {
-    const latest = await api("/api/status");
-    state.status = latest;
-    const el = $("#kf-state", body);
-    if (el) el.textContent = latest.has_keyfile
-      ? "✅ 已启用 U 盘密钥。忘记主密码时可用它重加密重置。"
-      : "⚪ 尚未启用密钥文件。";
-  })();
-
-  function openStepupModal({ title, warningText, confirmText, returnTab, onConfirm }) {
-    openModal(title, `
-      <p class="muted small" style="margin:0 0 10px;line-height:1.6">${escapeHtml(warningText)}</p>
-      <div class="field">
-        <label>输入 PIN 码（简易密码）或主密码确认</label>
-        <input id="stepup-pw" type="password" placeholder="PIN 码或主密码" autocomplete="off">
-      </div>
-      <div id="stepup-err" class="err" style="min-height:18px"></div>
-    `, () => {
-      const pw = ($("#stepup-pw") || {}).value || "";
-      const errEl = $("#stepup-err");
-      if (!pw.trim()) {
-        if (errEl) errEl.textContent = "请先输入 PIN 码或主密码";
+    // 改密会让旧版 v1 失效：库里一把新版密钥都没有时，这一步等于砍掉唯一的找回手段。
+    // 只在真的换主密码时提醒：只改提示词不动钥匙，旧版文件照旧能用，警告就是假警报。
+    let kfl = null;
+    try { kfl = await api("/api/kf_list", {}); } catch (e) { kfl = null; }
+    const warnV1 = !!nw && kfV1OnlyActive(kfl);
+    const wordsNote = { words: wordsA ? { a: wordsA, b: wordsB } : null };
+    const summary = nw
+      ? (pwMode === "words"
+          ? `主密码将更新（${wordCount} 组助记词拼成）`
+          : "主密码将更新，全部账号、2FA 与历史密码会重新加密")
+      : "本次不改主密码，只更新提示词与输入方式";
+    openModal(nw ? "确认修改主密码" : "确认更新设置", `
+      <p class="muted small" style="margin:0 0 10px;line-height:1.6">${escapeHtml(summary)}。</p>
+      ${warnV1 ? `<p class="kf-warn-line">改密后你的旧版救援密钥将无法打开当前库，建议先升级为新版救援密钥再改密。</p>` : ""}
+      <div id="s-master-err" class="err"></div>
+    `, async () => {
+      const errEl = $("#s-master-err");
+      const saveBtn = $("#modal-save");
+      if (saveBtn) saveBtn.disabled = true;
+      if (errEl) errEl.textContent = "正在重新加密…";
+      const r = await api("/api/change_master", payload);
+      if (r.error) {
+        // 失败就退回设置页并回填刚填的内容：否则输错一次当前主密码就得从头再输一遍
+        _modalCancelCb = null;
+        closeModal();
+        openSettingsModal("sec");
+        restoreMasterForm({ old, nw, nw2, quick, hint, mode: pwMode, groups: payload.pw_groups, ...wordsNote });
+        toast(r.error, "error", 4200);
         return;
       }
-      if (errEl) errEl.textContent = "";
-      onConfirm(pw, msg => {
-        if (errEl) errEl.textContent = msg || "验证失败";
-      });
+      state.status = await api("/api/status");
+      _modalCancelCb = null;  // 成功后直接回列表，不把设置页再弹回来
+      closeModal();
+      let msg = nw ? `主密码已更新（重新加密 ${r.reencrypted || 0} 条密码）` : "设置已更新";
+      if (pwMode === "words") msg += "，下次登录可按助记词组输入";
+      toast(msg, "success", 4200);
     }, {
-      saveText: confirmText || "验证并继续",
+      saveText: "确认修改",
+      dangerSave: !!nw,
       cancelText: "返回",
-      onCancel: returnTab ? () => openSettingsModal(returnTab) : null,
-    });
-    const inp = $("#stepup-pw");
-    if (inp) {
-      inp.onkeydown = e => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          const btn = $("#modal-save");
-          if (btn) btn.click();
-        }
-      };
-      setTimeout(() => inp.focus(), 40);
-    }
-  }
-
-  $("#s-gen-key", body).onclick = () => {
-    openStepupModal({
-      title: "验证身份 · 生成 U 盘救援密钥",
-      warningText: "救援密钥可直接解开或重设整个密码库，等价于主密码。请先验证 PIN 码或主密码，再选保存位置。",
-      confirmText: "验证并选择保存位置",
-      returnTab: "key",
-      onConfirm: async (password, setErr) => {
-        // 必须在用户手势同步栈内先弹保存窗，避免浏览器拦截 showSaveFilePicker
-        const pick = await pickSaveTarget("pwgraph.key", "key");
-        if (pick.canceled) return;
-        const r = await api("/api/keyfile_create", { password });
-        if (r.error) return setErr(r.error);
-        _modalCancelCb = null;
-        if (pick.handle) {
-          try {
-            const name = await writeToHandle(pick.handle, r.content, "text/plain");
-            openSettingsModal("key");
-            toast(`密钥已保存：${name}，请存入 U 盘并删掉本机副本`, "success", 3800);
-            return;
-          } catch (e) {
-            fallbackSave("pwgraph.key", r.content, "text/plain");
-            openSettingsModal("key");
-            toast("写入失败，已改为普通下载", "warn", 3600);
-            return;
-          }
-        }
-        downloadText("pwgraph.key", r.content);
-        openSettingsModal("key");
-        toast("密钥文件已生成，请存入 U 盘并删除本地副本", "success", 3800);
+      onCancel: () => {
+        openSettingsModal("sec");
+        restoreMasterForm({ old, nw, nw2, quick, hint, mode: pwMode, groups: payload.pw_groups, ...wordsNote });
       },
     });
   };
-  $("#s-del-key", body).onclick = async () => {
-    if (!(await confirmDialog("停用密钥文件", "停用后 U 盘里的旧密钥将立刻失效，确定吗？", "停用"))) return;
-    const r = await api("/api/keyfile_disable", {});
-    if (r.error) return toast(r.error, "error");
-    $("#kf-state", body).textContent = "⚪ 已停用密钥文件。";
-    toast("已停用密钥文件", "info");
-  };
+
+  // 清单每次打开设置都重新拉一遍：别处删改过就不会留下过期列表
+  loadKfSection(body).catch(() => {});
+
+  const kfNewBtn = $("#s-kf-new", body);
+  if (kfNewBtn) kfNewBtn.onclick = () => openKfCreateModal();
+  const rbkEntry = $("#s-reset-by-keyfile", body);
+  if (rbkEntry) rbkEntry.onclick = () => openResetByKeyfileModal(true);
+  const kfV1ClearBtn = $("#s-kf-v1-clear", body);
+  if (kfV1ClearBtn) kfV1ClearBtn.onclick = () => openKfV1ClearModal();
 
   $("#s-backup-db", body).onclick = async () => {
     const name = `pwgraph-vault-${localDateStamp()}.db`;
@@ -4352,13 +5015,21 @@ $("#gate-unlock-kf").onclick = () => {
 };
 $("#unlock-kf-input").onchange = async e => {
   const f = e.target.files[0];
-  unlockKeyfileData = f ? (await f.text()).trim() : null;
+  if (!f) return;
+  // 选文件只负责把内容填进输入框：粘贴与选文件共用同一条提交路径，免得两套解析各自走神。
+  const text = (await f.text()).trim();
+  const box = $("#unlock-kf-text");
+  if (box) box.value = text;
+  unlockKeyfileData = text || null;
 };
 $("#unlock-kf-btn").onclick = async () => {
   const err = $("#gate-err");
   err.textContent = "";
-  if (!unlockKeyfileData) { err.textContent = "请先选择密钥文件"; return; }
-  const r = await api("/api/unlock_file", { data: unlockKeyfileData });
+  // 输入框优先：用户可能先选了文件又改成粘贴，以最后动手的那个为准。
+  const typed = (($("#unlock-kf-text") || {}).value || "").trim();
+  const data = typed || unlockKeyfileData;
+  if (!data) { err.textContent = "先粘贴密钥内容或选择密钥文件"; return; }
+  const r = await api("/api/unlock_file", { data });
   if (r.error) { err.textContent = r.error; return; }
   enter();
 };
@@ -4399,7 +5070,7 @@ $("#kf-btn").onclick = async () => {
   if (q.length < 4) { err.textContent = "简易密码至少 4 位"; return; }
   const r = await api("/api/reset_by_keyfile", { data: keyfileData, new_master: m1, new_quick: q, positions: $("#kf-pos").value.trim() });
   if (r.error) { err.textContent = r.error; return; }
-  toast(`已用密钥重加密 ${r.reencrypted || 0} 条密码，旧密钥已作废`, "success", 4500);
+  toast(`已用密钥重加密 ${r.reencrypted || 0} 条密码，密钥文件继续有效`, "success", 4500);
   enter();
 };
 
@@ -4589,6 +5260,18 @@ boot().then(() => sendHeartbeat());
 // 设计要点：页面不存任何会话状态。每次轮询都从 /api/sync/console 现取，
 // 用户刷新页面等于重新拉一次，自然回到当前步骤（二维码 / 核对码 / 裁决 / 进度）。
 const SYNC_POLL = { timer: null, busy: false };
+// 上一次看到的同步阶段：轮询每 600ms 一轮，靠它只弹一次完成提示（首轮不弹，避免打开面板就报喜）
+let _lastSyncStage = null;
+
+function noteSyncStage(st) {
+  const stage = (st && st.stage) || "";
+  const prev = _lastSyncStage;
+  _lastSyncStage = stage;
+  if (stage !== "done") return;
+  if (prev === null || prev === "" || prev === "done") return;
+  const detail = ((st && st.stage_detail) || "").trim();
+  toast(detail === "两端已一致" ? "两端内容已一致，无需同步" : "同步完成", "success", 4200);
+}
 
 function stopSyncPanelPolling() {
   if (SYNC_POLL.timer) {
@@ -4690,6 +5373,12 @@ function buildSyncHtml(st) {
       <span class="muted small" id="sync-countdown"></span>
     </div>`);
   parts.push(syncStageBar(st));
+  // done 不能只靠阶段条变色：用户扫完手机常把视线留在手机上，面板里给一条能一眼看到的结论
+  if (st.stage === "done") {
+    const doneDetail = (st.stage_detail || "").trim();
+    const doneText = doneDetail === "两端已一致" ? "两端内容已一致，无需同步" : "同步完成";
+    parts.push(`<div class="sync-done-line" id="sync-done-line">✓ ${escapeHtml(doneText)}</div>`);
+  }
 
   if (st.pairing) {
     parts.push(`
@@ -4737,6 +5426,7 @@ function buildDecisionHtml(st) {
   if (d.kind === "generation") {
     const pc = d.pc || {};
     const ph = d.phone || {};
+    const hasKf = !!(state.status && state.status.has_keyfile);
     return `
       <div class="sync-conflict-card">
         <div class="sync-conflict-title">两端主密码不在同一代</div>
@@ -4751,6 +5441,8 @@ function buildDecisionHtml(st) {
           <span>保留手机主密码（需在下面输入手机当前密码）</span>
         </label>
         <input type="password" id="sync-gen-pw" placeholder="手机当前主密码" autocomplete="new-password" hidden>
+        ${hasKf ? `
+        <p class="muted small" style="margin-top:8px;line-height:1.6">这次裁决会换掉电脑的主钥匙。U 盘密钥文件不受影响，改完后仍能用来解锁。</p>` : ""}
         <div id="sync-gen-err" class="err"></div>
         <div style="display:flex;gap:8px;margin-top:10px">
           <button type="button" class="primary" id="sync-gen-submit">确认并继续</button>
@@ -4900,9 +5592,10 @@ function bindSyncActions(box, st) {
     refreshSyncPanel();
   });
   on("#sync-unpair", async () => {
-    if (!confirm("解除配对后，这台手机要重新扫码才能同步。确定？")) return;
-    await api("/api/sync/stop", {});
-    toast("解除配对需要重新启动一次配对流程；当前先停了监听。", "warn");
+    if (!confirm("解除配对后，这台手机要重新扫码才能同步。手机里的密码库不受影响。确定？")) return;
+    // 以前这里只停了监听，没清对端记录：下次开同步还是同步模式，新手机永远握不上手
+    await api("/api/sync/unpair", {});
+    toast("已解除配对，下次开始同步会重新进入配对流程", "success", 4200);
     refreshSyncPanel();
   });
   on("#sync-copy-adb", async () => {
@@ -4954,15 +5647,13 @@ function bindSyncActions(box, st) {
       if (errEl) errEl.textContent = "请输入手机当前的主密码";
       return;
     }
-    const res = await api("/api/sync/decide", { kind: "generation", choice, password });
+    const payload = { kind: "generation", choice, password };
+    const res = await api("/api/sync/decide", payload);
     if (res && res.error) {
       if (errEl) errEl.textContent = res.error;
       return;
     }
     if (errEl) errEl.textContent = "";
-    if (res && res.keyfile_reset_hint) {
-      toast("旧 Windows 密钥文件已作废，请到「U 盘救援密钥」重新生成", "warn");
-    }
     refreshSyncPanel();
   });
 
@@ -4988,6 +5679,8 @@ function bindSyncActions(box, st) {
 }
 
 function renderSyncPanel(box, st) {
+  // 阶段变化先记下来：下面可能因为签名未变直接 return，提示不能跟着被跳过
+  noteSyncStage(st);
   const sig = [st.running, st.stage, st.port, (st.conflicts || []).length,
                st.decision ? st.decision.kind : "", st.paired,
                st.pairing ? st.pairing.sas : "", st.unlocked].join("|");

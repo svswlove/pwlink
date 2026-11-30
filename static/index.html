@@ -38,7 +38,8 @@
       </div>
 
       <div id="gate-unlock-kf-box" class="gate-subbox" hidden>
-        <p class="muted small">选择之前导出的 U 盘密钥文件（`.key`），无需重设密码直接解锁。</p>
+        <p class="muted small">把密钥文件内容粘贴进来（新版以 pwlink-kf-v2: 开头，旧版是一长串 Base64），或直接选择 .key 文件，无需重设密码即可解锁。</p>
+        <textarea id="unlock-kf-text" rows="3" placeholder="粘贴密钥内容" spellcheck="false" autocomplete="off"></textarea>
         <input type="file" id="unlock-kf-input" accept=".key,.txt" style="padding:6px">
         <button type="button" id="unlock-kf-btn" class="primary">读取并解锁</button>
       </div>
@@ -100,7 +101,7 @@
         <button type="button" class="gate-link-btn" id="gate-keyfile">主密码也忘了？用密钥重置</button>
       </div>
       <div id="gate-keyfile-box" class="gate-subbox" hidden>
-        <p class="muted small">选择 U 盘密钥文件并设定新的主密码与简易密码，旧密钥用后即作废。</p>
+        <p class="muted small">选择 U 盘密钥文件并设定新的主密码与简易密码。重置后密钥文件继续有效，不用重新导一份。</p>
         <input type="file" id="keyfile-input" accept=".key,.txt" style="padding:6px">
         <input type="password" id="kf-master" placeholder="新的主密码（至少 8 位）" autocomplete="new-password">
         <input type="password" id="kf-check" placeholder="再输一遍新主密码" autocomplete="new-password">
@@ -112,6 +113,7 @@
     </div>
 
     <p class="err" id="gate-err"></p>
+    <div id="gate-version" class="gate-version"></div>
   </div>
 </div>
 
@@ -191,6 +193,12 @@
         <button type="button" class="primary" id="btn-add-account">+ 账号</button>
       </div>
     </header>
+
+    <div id="unlock-banner" class="unlock-banner" hidden>
+      <span class="unlock-banner-text">当前是用救援密钥解锁的，主密码没有验证过。如果忘了主密码，现在重设一个。</span>
+      <button type="button" class="sm" id="unlock-banner-reset">重设主密码</button>
+      <button type="button" class="unlock-banner-close" id="unlock-banner-close" title="关闭提示">✕</button>
+    </div>
 
     <main class="main-stage">
       <section id="view-accounts" class="view">

@@ -82,6 +82,10 @@ fun GateScreen(vm: PwGraphViewModel) {
     val importDbLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.importColdBackup(uri)
     }
+    // 救援密钥是库外的第二因素：.key 文件放在 U 盘/别处，才不是「密钥和库在同一台手机」
+    val keyfileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.unlockWithKeyfileUri(uri)
+    }
 
     Column(
         modifier = Modifier
@@ -190,6 +194,10 @@ fun GateScreen(vm: PwGraphViewModel) {
                     importDbLauncher.launch(arrayOf("*/*"))
                 },
                 onQuickAdd = { showQuickAddDialog = true },
+                onKeyfile = {
+                    vm.suppressShieldForPicker()
+                    keyfileLauncher.launch(arrayOf("*/*"))
+                },
             )
         }
 
@@ -403,6 +411,7 @@ private fun UnlockVaultCard(
     onBiometric: () -> Unit,
     onSwitchVaultFile: () -> Unit,
     onQuickAdd: () -> Unit,
+    onKeyfile: () -> Unit,
 ) {
     val status = vm.publicStatus
     val caps = vm.quickCaps
@@ -533,8 +542,19 @@ private fun UnlockVaultCard(
                 }
             }
 
-            // 手机端不提供 .key 救援/重设：密钥与库放在同一台手机里没有第二因素意义，
-            // 救援统一走电脑端（桌面版保留完整 .key 能力）。
+            // 新版（X25519）与旧版（裸 Base64）密钥文件都走这一个入口：
+            // 版本由文件内容自己声明，用户不需要知道手上是哪一代。
+            OutlinedButton(onClick = onKeyfile, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("用 .key 救援密钥文件解锁")
+            }
+            Text(
+                "密钥文件（pwlink-kf-v2: 开头，或旧版裸 Base64）里的私钥能解开本库登记过的密封盒。" +
+                    "新增或移除密钥请在电脑端操作后同步。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 FilledTonalButton(onClick = onQuickAdd, modifier = Modifier.weight(1f)) {

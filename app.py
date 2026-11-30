@@ -3,12 +3,14 @@
 """
 职责：pwgraph 本地 HTTP 服务主入口，负责静态页面托管、会话密钥与自动锁屏管理、
       多标签页/优雅退出守护、认证与防爆破、以及全量密码本、分类编排与关系图谱 API 路由。
-设计初心：保持“双击启动即用、单文件夹便携、不联网仅监听 127.0.0.1”的零依赖体验，
-          同时在服务层引入 Host/Origin/CSRF 防护、空闲自动清钥与规范模块化架构。
+设计初心：保持“双击启动即用、单文件夹便携、只监听 127.0.0.1”的零依赖体验，
+          同时在服务层引入 Host/Origin/CSRF 防护、空闲自动清钥与规范模块化架构；
+          除你主动点“检查更新”时访问一次 GitHub Releases API 外不出网。
 数据源与口径：通过 PWGRAPH_DB_PATH（默认 data/vault.db）接入 VaultRepository；
               密钥仅在解锁后驻留进程内存 STATE["key"]，锁定或超时后立即置空。
 上下游调用关系：由 启动.bat 或命令行 pythonw app.py 拉起；下游调用 security.py 与
                 vault_db.py；服务 static/index.html 与 static/app.js；支持本机脚本直连 /api/quick_add。
+                版本号与版本比较来自 version.py（桌面端与安卓端同口径）。
 """
 import base64
 import datetime
@@ -18,9 +20,11 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -42,6 +46,7 @@ from security import (
     evaluate_password,
     generate_password,
     generate_totp,
+    is_valid_host,
     make_hint,
     normalize_password,
     parse_kdf_n,
@@ -50,6 +55,8 @@ from security import (
     password_candidates,
 )
 from vault_db import VaultRepository
+from version import APP_VERSION, is_newer
+import keyfile_crypto as kf
 
 # 打包成单文件 exe 时：静态资源在临时解包目录（_MEIPASS），数据库必须放在 exe 旁边，
 # 否则每次启动都会落到新的临时目录，用户的数据就丢了。
@@ -78,7 +85,7 @@ def _db_id(path: str | None = None) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 _LOCK = threading.Lock()
-STATE = {"key": None, "unlocked_at": 0.0, "last_active": 0.0}
+STATE = {"key": None, "unlocked_at": 0.0, "last_active": 0.0, "unlock_mode": ""}
 PENDING = []
 _PENDING_SEQ = 0
 CLIENTS = {}  # client_id -> last_seen timestamp
@@ -164,6 +171,42 @@ def _apply_quick_wrap_meta(
     return False
 
 
+def _rekey_everything(
+    old_key: bytes,
+    new_key: bytes,
+    meta_updates: dict,
+    *,
+    delete_fwrap: bool = False,
+    delete_meta_keys: tuple = (),
+) -> tuple[int, bool]:
+    """换主钥匙的唯一入口：库内重加密 + 库外配对材料重封。
+
+    配对密钥与双基线是库外的独立文件，用主钥匙单独包着。只换库不换它们，
+    下次同步会在握手时报「本机配对密钥解不开」——用户手里有主密码也只得重扫。
+    以前每条换钥匙的路径各写各的，删救援密钥这一条就漏了；收成一个函数，
+    以后新增换钥路径也不会再漏。返回 (重加密条数, 配对外壳是否一并迁移成功)。
+    """
+    changed = REPO.reencrypt_all(
+        old_key, new_key, meta_updates,
+        delete_fwrap=delete_fwrap,
+        delete_meta_keys=tuple(delete_meta_keys),
+    )
+    store = None
+    try:
+        store = _sync_server()._store
+        store.rekey(old_key, new_key)
+        return changed, True
+    except Exception:
+        # 库已经换成新钥匙，配对外壳却没跟上：它已经再也解不开了。
+        # 与其留一份读不出的文件让人猜，不如清掉，让下次同步衰衰地要求重配对。
+        if store is not None:
+            try:
+                store.clear_pair_key()
+            except Exception:
+                pass
+        return changed, False
+
+
 def _open_vault_for_unlock(key: bytes) -> str | None:
     """挂载或升级加密库；若老库迁移失败，明确告知用户原库完好未变。"""
     was_legacy = False
@@ -200,6 +243,7 @@ SESSION_EXEMPT_PATHS = {
     "/api/quick_add", "/api/quick_add_batch",
     "/api/client_heartbeat", "/api/client_leave",
     "/api/clipboard_clear",
+    "/api/update_check",  # 纯出网查版本号，不带任何库内数据
 }
 
 # 这些 POST 是“解锁尝试”或清理操作，不算用户操作：不能被用来无限续命解锁态。
@@ -207,7 +251,10 @@ SESSION_EXEMPT_PATHS = {
 _ACTIVITY_EXEMPT_POST = {
     "/api/init", "/api/unlock", "/api/unlock_file", "/api/quick",
     "/api/reset_by_keyfile", "/api/change_master", "/api/quick_add", "/api/quick_add_batch",
-    "/api/export", "/api/keyfile_create", "/api/clipboard_clear",
+    "/api/export", "/api/clipboard_clear",
+    # 这三个都靠验主密码才动手：验失败不能顺手续命解锁态，否则敲错密码也能无限保活。
+    # 验成功时各自会调 touch_activity()。
+    "/api/kf_create", "/api/kf_delete", "/api/keyfile_disable",
 }
 
 
@@ -232,6 +279,169 @@ def _as_raw_str(value) -> str:
         return str(value)
     return ""
 
+
+# ---------- 检查更新（只读 GitHub Releases，不发任何库内数据） ----------
+UPDATE_CHECK_URL = "https://api.github.com/repos/svswlove/pwlink/releases/latest"
+UPDATE_CHECK_TIMEOUT = 5
+UPDATE_CHECK_CACHE_SECONDS = 60
+_RELEASE_URL_PREFIX = "https://github.com/svswlove/pwlink/"
+_UPDATE_CACHE: dict = {"at": 0.0, "payload": None}
+_UPDATE_CACHE_LOCK = threading.Lock()
+
+
+def _update_check_error(reason: str) -> dict:
+    """统一的失败结构：前端只认 error 字段，不必处理状态码分支。"""
+    return {
+        "current": APP_VERSION,
+        "latest": "",
+        "latest_tag": "",
+        "has_update": False,
+        "url": "",
+        "error": f"检查失败：{reason}",
+    }
+
+
+def parse_release_payload(obj) -> dict:
+    """把 GitHub Releases API 的响应体解析成前端要的字段（纯函数，不联网、不抛异常）。"""
+    if not isinstance(obj, dict):
+        return _update_check_error("响应格式异常")
+    tag = _as_str(obj.get("tag_name"))
+    if not tag:
+        return _update_check_error("发布信息缺少版本号")
+    latest = tag[1:] if tag[:1] in ("v", "V") else tag
+    url = _as_str(obj.get("html_url"))
+    # 链接只认本仓库 Releases，防上游返回异常链接被前端直接渲染成可点地址
+    if not url.startswith(_RELEASE_URL_PREFIX):
+        url = ""
+    return {
+        "current": APP_VERSION,
+        "latest": latest,
+        "latest_tag": tag,
+        "has_update": is_newer(latest, APP_VERSION),
+        "url": url,
+        "error": "",
+    }
+
+
+def fetch_latest_release(use_cache: bool = True) -> dict:
+    """查询最新发布版本；断网/超时/HTTP 错/JSON 坏一律折成 error 字段，绝不抛给上层。
+
+    带 60 秒缓存：检查更新是手动按钮，但连点或刷新页面会重复打 GitHub，
+    未认证 IP 每小时只有 60 次额度，顺手挡一下。
+    """
+    now = time.time()
+    if use_cache:
+        with _UPDATE_CACHE_LOCK:
+            if _UPDATE_CACHE["payload"] and now - _UPDATE_CACHE["at"] < UPDATE_CHECK_CACHE_SECONDS:
+                return dict(_UPDATE_CACHE["payload"])
+    payload = _fetch_latest_release_uncached()
+    if not payload.get("error"):
+        with _UPDATE_CACHE_LOCK:
+            _UPDATE_CACHE["at"] = now
+            _UPDATE_CACHE["payload"] = dict(payload)
+    return payload
+
+
+def _fetch_latest_release_uncached() -> dict:
+    req = urllib.request.Request(
+        UPDATE_CHECK_URL,
+        headers={
+            "User-Agent": f"PWLink/{APP_VERSION}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=UPDATE_CHECK_TIMEOUT) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        return _update_check_error(f"GitHub 返回 HTTP {exc.code}")
+    except urllib.error.URLError:
+        return _update_check_error("网络不可用或超时")
+    except (TimeoutError, OSError):
+        return _update_check_error("网络不可用或超时")
+    except Exception:
+        return _update_check_error("网络请求异常")
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return _update_check_error("返回内容不是合法 JSON")
+    return parse_release_payload(obj)
+
+
+def _keyfile_unwrap(keyfile_bytes: bytes) -> bytes | None:
+    """用密钥文件解出它包裹的那把主钥匙；格式不对或与当前库对不上都返回 None。
+
+    密钥文件包的就是它生成时那一代钥匙。改过主密码后它自然变成「只对旧备份有效」，
+    库不会删它、也不会记历史；界面上用世代号与时间把这件事写明白。
+    """
+    with REPO.connect() as con:
+        fwrap = REPO.get_meta(con, "fwrap")
+        check = REPO.get_meta(con, "check")
+    if not fwrap or not check:
+        return None
+    try:
+        mk = base64.b64decode(decrypt(keyfile_bytes, fwrap))
+        if decrypt(mk, check) != "vault-ok":
+            return None
+        return mk
+    except Exception:
+        return None
+
+
+def _keyfile_master_key(raw: str) -> tuple[bytes, bytes] | None:
+    """用密钥文件内容解出主钥匙；格式不对或与当前库对不上都返回 None。
+
+    密钥文件是 32 字节随机数，容器头里的 fwrap 用它加密第一把主钥匙；
+    密钥文件包的是它生成时那一代主钥匙。改过密码后它自然变成「只对旧备份有效」，
+    库不删它、也不记历史；返回 (文件字节, 主钥匙)。
+    """
+    try:
+        k = base64.b64decode((raw or "").strip())
+        if len(k) != 32:
+            return None
+    except Exception:
+        return None
+    mk = _keyfile_unwrap(k)
+    if mk is None:
+        return None
+    return k, mk
+
+
+def _kf_v2_master_key(priv_raw: bytes) -> tuple[bytes | None, str]:
+    """用 v2 私钥解出主钥匙，返回 (主钥匙, 失败码)。
+
+    先算出 derived_pub 在 kf_entries 里精确匹配，不做盲试；
+    这样能把「这份密钥没登记在本库」和「登记了但密封盒坏了」分开报。
+    """
+    with REPO.connect() as con:
+        entries_raw = REPO.get_meta(con, "kf_entries")
+        salt = REPO.get_meta(con, "salt") or ""
+        check = REPO.get_meta(con, "check") or ""
+    entry = kf.find_kf_entry(entries_raw, priv_raw)
+    if entry is None:
+        return None, "not_registered"
+    try:
+        box = base64.b64decode(entry["wrap"])
+        return kf.unseal_master_key(box, priv_raw, salt, check), ""
+    except kf.KeyfileError as exc:
+        return None, exc.code
+    except Exception:
+        return None, "seal_mismatch"
+
+
+def _kf_error_text(code: str, version: str) -> str:
+    """把内部失败码翻成人话，分清楚「不是这把」与「文件坏了」。"""
+    if code == "not_registered":
+        return "该密钥未登记在当前库中（可能已被移除，或属于其他密码库）"
+    if code == "low_order_point":
+        return "密钥文件内容已损坏"
+    if code == "bad_box":
+        return "这把密钥的密封数据在库里已损坏，请用主密码解锁后重新登记一把"
+    if code == "seal_mismatch":
+        if version == "v1":
+            return "密钥不对或文件已作废"
+        return "这把密钥打不开当前库（库已换过主密码，或该文件已作废）"
+    return "密钥文件格式不对"
 
 # 暂存区上限：外部接口未认证就能写，必须有硬上限防止无限堆积
 PENDING_LIMIT = 100
@@ -270,21 +480,26 @@ def _pending_platform(raw) -> str:
     return platform
 
 
-def _set_unlocked_state_locked(key: bytes) -> str:
-    """在已持有 _LOCK 的前提下原子写入解锁密钥与会话令牌。"""
+def _set_unlocked_state_locked(key: bytes, mode: str = "master") -> str:
+    """在已持有 _LOCK 的前提下原子写入解锁密钥与会话令牌。
+
+    mode 记下「这次是怎么进来的」，界面靠它决定要不要提醒重设主密码：
+    用救援密钥进来的人，通常就是已经忘了主密码的人。
+    """
     now = time.time()
     token = secrets.token_urlsafe(32)
     STATE["key"] = key
     STATE["unlocked_at"] = now
     STATE["last_active"] = now
+    STATE["unlock_mode"] = mode
     SESSION["token"] = token
     return token
 
 
-def _set_unlocked_state(key: bytes) -> str:
+def _set_unlocked_state(key: bytes, mode: str = "master") -> str:
     """原子更新解锁密钥与浏览器会话令牌，避免解锁与签发令牌之间出现并发窗口。"""
     with _LOCK:
-        return _set_unlocked_state_locked(key)
+        return _set_unlocked_state_locked(key, mode)
 
 
 def _session_cookie_header(token: str | None) -> str:
@@ -459,6 +674,35 @@ def _maybe_clear_clipboard(now: float) -> bool:
     return False
 
 
+def _verify_master_password(raw_pw: str) -> tuple[bool, int, dict]:
+    """只认主密码的二次验密（不接受简易 PIN）。
+
+    删除救援密钥必须走这一条：手机或电脑的 4~6 位 PIN 被人瞄一眼就知道，
+    若能拿 PIN 删掉最后一把救援密钥，等于把用户的最后找回手段交给小偷。
+    """
+    wait = RATE_LIMITER.check()
+    if wait > 0:
+        return False, 429, {"error": f"尝试次数过多，请 {wait} 秒后再试", "code": "rate_limited"}
+    if not (raw_pw or "").strip():
+        return False, 401, {"error": "请输入主密码以确认操作", "code": "master_required"}
+    with REPO.connect() as con:
+        salt = REPO.get_meta(con, "salt")
+        kdf_n = parse_kdf_n(REPO.get_meta(con, "kdf_n"))
+        check = REPO.get_meta(con, "check")
+    if not salt or not check:
+        return False, 400, {"error": "尚未初始化"}
+    for cand_pw in _unlock_candidates(raw_pw):
+        try:
+            if decrypt(derive(cand_pw, salt, n=kdf_n), check) == "vault-ok":
+                RATE_LIMITER.record_success()
+                return True, 200, {}
+        except Exception:
+            continue
+    cooldown = RATE_LIMITER.record_failure()
+    msg = f"主密码不对，请 {cooldown} 秒后再试" if cooldown else "主密码不对"
+    return False, 401, {"error": msg, "code": "bad_master"}
+
+
 def _verify_stepup_password(raw_pw: str, current_key: bytes) -> tuple[bool, int, dict]:
     """高危操作二次验密（支持本机有效 PIN 码或主密码，共用防爆破限流）。"""
     wait = RATE_LIMITER.check()
@@ -525,6 +769,8 @@ def _clear_key_state():
     STATE["key"] = None
     STATE["unlocked_at"] = 0.0
     STATE["last_active"] = 0.0
+    # 解锁方式跟着一起清：下次进来重新记，别让上一轮的「用密钥解锁」提示串到下一轮
+    STATE["unlock_mode"] = ""
     SESSION["token"] = None
     REPO.close_vault()
     _clear_sensitive_clipboard()
@@ -1127,7 +1373,13 @@ class Handler(SimpleHTTPRequestHandler):
                 qenv = REPO.get_meta(con, "qenv") or ""
                 boot_lock = (REPO.get_meta(con, "boot_lock") or "") == "1"
                 hint_text = REPO.get_meta(con, "hint_text") or ""
+                keyfile_created_at = REPO.get_meta(con, "fwrap_created_at") or ""
+                key_created_at = REPO.get_meta(con, "key_created_at") or ""
+                fwrap_epoch = (REPO.get_meta(con, "fwrap_key_epoch") or "").strip()
+                key_epoch = (REPO.get_meta(con, "key_epoch") or "").strip()
                 pw_mode = (REPO.get_meta(con, "pw_mode") or "single").strip() or "single"
+                # 锁定态也能从明文头投影里数出登记了几把新版救援密钥（里面没有备注名）
+                kf_count = len(kf.parse_kf_entries(REPO.get_meta(con, "kf_entries")))
                 try:
                     pw_groups = int(REPO.get_meta(con, "pw_groups") or 4)
                 except (TypeError, ValueError):
@@ -1135,12 +1387,18 @@ class Handler(SimpleHTTPRequestHandler):
             with _LOCK:
                 unlocked = STATE["key"] is not None
                 pending_cnt = len(PENDING)
+                # 与 unlocked 同一把锁里读，避免出现「已锁但带着上一轮的解锁方式」的中间态
+                unlock_mode = str(STATE.get("unlock_mode") or "") if unlocked else ""
             env_now = _env_hash()
             resp = {
                 "initialized": initialized,
                 "unlocked": unlocked,
                 "has_quick": has_quick,
                 "has_keyfile": has_keyfile,
+                "kf_count": kf_count,
+                # 这次是怎么进来的：keyfile 表示用户手上只有救援密钥，
+                # 界面据此提醒他重设主密码——那种人往往已经忘了旧主密码。
+                "unlock_mode": unlock_mode,
                 "needs_quick_setup": initialized and unlocked and not has_quick,
                 "hint": "",
                 "pending": pending_cnt,
@@ -1154,7 +1412,12 @@ class Handler(SimpleHTTPRequestHandler):
                 "pw_mode": pw_mode,
                 "pw_groups": max(2, min(8, pw_groups)),
                 "hint_text": hint_text if has_quick else "",
+                "keyfile_created_at": keyfile_created_at if has_keyfile else "",
+                "key_created_at": key_created_at,
+                # 密钥文件包的是哪一代钥匙；与当前世代不同 = 它打不开现在的库，只对旧备份有效
+                "keyfile_stale": bool(has_keyfile and fwrap_epoch and key_epoch and fwrap_epoch != key_epoch),
                 "vault_encrypted": REPO.is_encrypted_container(),
+                "version": APP_VERSION,
             }
             return self._json(resp)
 
@@ -1344,6 +1607,7 @@ class Handler(SimpleHTTPRequestHandler):
                     REPO.set_meta(con, "salt", salt)
                     REPO.set_meta(con, "kdf_n", str(SCRYPT_N_STRONG))
                     REPO.set_meta(con, "check", encrypt(key, "vault-ok"))
+                    REPO.set_meta(con, "key_created_at", str(int(time.time() * 1000)))
                     for mk, mv in quick_meta.items():
                         REPO.set_meta(con, mk, mv)
                     for dk in quick_del:
@@ -1537,7 +1801,7 @@ class Handler(SimpleHTTPRequestHandler):
             quick_del = ["hint", "hint_positions"]
             quick_bound = _apply_quick_wrap_meta(quick_meta, quick_del, quick, key, env_now, env_secret)
             REPO.update_meta_batch(quick_meta, delete_keys=tuple(quick_del))
-            session = _set_unlocked_state(key)
+            session = _set_unlocked_state(key, "quick")
             _stamp_boot()
             if not quick_bound:
                 return self._json({
@@ -1626,23 +1890,20 @@ class Handler(SimpleHTTPRequestHandler):
             if open_err:
                 return self._json({"error": open_err}, 500)
 
-            reset_keyfile = False
-            if new:
-                with REPO.connect() as con:
-                    reset_keyfile = REPO.get_meta(con, "fwrap") is not None
-
+            # 已启用密钥文件时不需要它到场：库不记历史，密钥文件保留在原位，
+            # 只把它的世代号与当前拉开，界面上会写明「它只对旧备份有效」。
             try:
                 if new:
-                    changed = REPO.reencrypt_all(
+                    changed, sync_ok = _rekey_everything(
                         old_key,
                         new_key,
                         meta_updates,
-                        delete_fwrap=True,
+                        delete_fwrap=False,
                         delete_meta_keys=tuple(delete_meta_keys),
                     )
                 else:
                     REPO.update_meta_batch(meta_updates, delete_keys=tuple(delete_meta_keys))
-                    changed = 0
+                    changed, sync_ok = 0, True
             except Exception as exc:
                 return self._json({"error": f"重加密失败，原库未受影响：{exc}"}, 500)
 
@@ -1653,23 +1914,270 @@ class Handler(SimpleHTTPRequestHandler):
                 "hint": "",
                 "quick_disabled": not quick_bound,
                 "reencrypted": changed,
-                "keyfile_reset": reset_keyfile,
+                "sync_repair_needed": not sync_ok,
+                "keyfile_reset": False,
             }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
 
-        if path == "/api/keyfile_create":
+        if path == "/api/update_check":
+            # 手动检查更新：只问一次 GitHub，不碰库内任何数据；带 60 秒缓存
+            return self._json(fetch_latest_release())
+
+        if path == "/api/inspect_vault_file":
+            if self._require_key() is None:
+                return
+            try:
+                blob = base64.b64decode(str(body.get("data") or ""), validate=True)
+            except Exception:
+                return self._json({"error": "文件内容读不出来"}, 400)
+            if not blob.startswith(b"PWGRAPH_VAULT_V1"):
+                return self._json({"error": "这不是 pwgraph 的加密库文件"}, 400)
+            try:
+                meta, _nonce, _ct = VaultRepository._parse_pwv1_bytes(blob)
+            except Exception as exc:
+                return self._json({"error": f"库文件结构损坏：{exc}"}, 400)
+            return self._json({
+                "ok": True,
+                "name": str(meta.get("name") or ""),
+                "key_created_at": str(meta.get("key_created_at") or ""),
+                "has_keyfile": bool(meta.get("fwrap")),
+                "keyfile_created_at": str(meta.get("fwrap_created_at") or ""),
+                "size": len(blob),
+            })
+
+        if path == "/api/import_vault_merge":
+            # 把另一份库（手机库、旧备份）的数据并进当前库：跨库配对 + 两阶段落地，
+            # 失败时当前库原样不动。外来容器只在内存里开，不落盘。
             key = self._require_key()
             if key is None:
                 return
-            ok, err_code, err_body = _verify_stepup_password(str(body.get("password") or ""), key)
+            try:
+                blob = base64.b64decode(str(body.get("data") or ""), validate=True)
+            except Exception:
+                return self._json({"error": "文件内容读不出来"}, 400)
+            if not blob.startswith(b"PWGRAPH_VAULT_V1"):
+                return self._json({"error": "这不是 pwgraph 的加密库文件"}, 400)
+            try:
+                header_meta, nonce, ct = VaultRepository._parse_pwv1_bytes(blob)
+            except Exception as exc:
+                return self._json({"error": f"库文件结构损坏：{exc}"}, 400)
+
+            import security as _security
+            from sync_apply import (ApplyFailed, DigestMismatch, PlanNotReady,
+                                    commit_staged, stage_apply)
+            from sync_crossvault import merge_cross_vault
+            from sync_merge import derive_key as derive_foreign_key
+            from sync_merge import read_view_con
+            from sync_protocol import build_override_plan
+
+            # ① 先用当前会话钥匙试；② 解不开再按文件头 salt/kdf_n 用用户给的主密码派生。
+            sqlite_bytes = None
+            foreign_key = None
+            try:
+                sqlite_bytes = _security.AESGCM(key).decrypt(nonce, ct, b"PWGRAPH_VAULT_V1")
+                foreign_key = key
+            except Exception:
+                sqlite_bytes = None
+            if sqlite_bytes is None:
+                password = str(body.get("password") or "")
+                if password:
+                    try:
+                        cand = derive_foreign_key(header_meta, password)
+                    except Exception:
+                        cand = None
+                    if cand is not None:
+                        try:
+                            sqlite_bytes = _security.AESGCM(cand).decrypt(
+                                nonce, ct, b"PWGRAPH_VAULT_V1")
+                            foreign_key = cand
+                        except Exception:
+                            sqlite_bytes = None
+            if sqlite_bytes is None or foreign_key is None:
+                return self._json(
+                    {"error": "这个库文件的钥匙和当前主密码不同，请输入那个库的主密码"}, 401)
+
+            con = sqlite3.connect(":memory:")
+            try:
+                con.deserialize(VaultRepository._normalize_sqlite_bytes(sqlite_bytes))
+                con.row_factory = sqlite3.Row
+                foreign_view = read_view_con(con, foreign_key, "外来库")
+            except Exception as exc:
+                return self._json({"error": f"这个库文件读不出来：{exc}"}, 400)
+            finally:
+                con.close()
+
+            # 外来库用的是另一把钥匙时，密文要换成当前钥匙的，否则并进来也解不开。
+            if foreign_key != key:
+                try:
+                    for acc in foreign_view.accounts.values():
+                        for attr in ("password_enc", "totp_enc", "custom_fields_enc"):
+                            enc = getattr(acc, attr) or ""
+                            if enc:
+                                setattr(acc, attr, encrypt(key, decrypt(foreign_key, enc)))
+                    for hist in foreign_view.history.values():
+                        if hist.password_enc:
+                            hist.password_enc = encrypt(key, decrypt(foreign_key, hist.password_enc))
+                except Exception:
+                    return self._json(
+                        {"error": "外来库里的密文解不开，已中止合并（当前库未改动）"}, 400)
+
+            with REPO._io_lock:
+                if REPO._mem_con is None:
+                    return self._json({"error": "locked"}, 401)
+                local_view = read_view_con(REPO._mem_con, key, "current")
+
+            merged = merge_cross_vault(local_view, foreign_view)
+            plan = build_override_plan(local_view, merged["view"],
+                                       base_sync_id=None, target_sync_id=None)
+            plan["meta_ops"] = {"vault_id": local_view.vault_id}
+            try:
+                staged = stage_apply(plan, REPO.db_path, key)
+            except (PlanNotReady, DigestMismatch, ApplyFailed) as exc:
+                return self._json({"error": f"暂存校验未通过，当前库原样未动：{exc}"}, 500)
+            except Exception as exc:
+                return self._json({"error": f"合并失败，当前库原样未动：{exc}"}, 500)
+            if not staged.get("skipped"):
+                try:
+                    commit_staged(staged["staged_path"], REPO.db_path)
+                except Exception as exc:
+                    return self._json({"error": f"提交失败，当前库原样未动：{exc}"}, 500)
+                # 正式库已换文件：内存实例要按新文件重挂，否则页面看到的还是旧数据
+                REPO.close_vault()
+                REPO.open_vault(key)
+            stats = merged["stats"]
+            return self._json({
+                "ok": True,
+                "stats": stats,
+                "accounts": int(stats.get("accounts_total") or 0),
+            })
+
+
+        if path == "/api/keyfile_create":
+            # 1.4.0 起不再签发旧版（v1，对称密钥）密钥文件。
+            # 这类文件改密后必然失效，而我们无法替它重包（手上只有文件里的对称密钥的哈希形态）；
+            # 继续签发只会源源不断地造出「下次改密就成废纸」的东西。
+            # 旧文件仍然能用（/api/unlock_file 认 v1），只是不能再造新的。
+            return self._json({
+                "error": "旧版密钥文件已停止签发，请用「救援密钥」生成新版（改主密码后仍然有效）",
+                "code": "v1_keyfile_retired",
+            }, 410)
+
+        if path == "/api/kf_list":
+            if self._require_key() is None:
+                return
+            entries = REPO.list_kf_entries()
+            with REPO.connect() as con:
+                has_v1 = REPO.get_meta(con, "fwrap") is not None
+                v1_at = REPO.get_meta(con, "fwrap_created_at") or ""
+                v1_epoch = (REPO.get_meta(con, "fwrap_key_epoch") or "").strip()
+                epoch = (REPO.get_meta(con, "key_epoch") or "1").strip()
+            return self._json({
+                "ok": True,
+                "max": kf.KF_MAX,
+                "entries": [
+                    {"pub": e["pub"], "label": e["label"], "created_at": e["created_at"]}
+                    for e in entries
+                ],
+                "v1": {
+                    "present": has_v1,
+                    "created_at": v1_at,
+                    "stale": bool(has_v1 and v1_epoch and v1_epoch != epoch),
+                },
+            })
+
+        if path == "/api/kf_create":
+            key = self._require_key()
+            if key is None:
+                return
+            # 只认主密码，不认 PIN：生成救援密钥等于给库开一道永久后门，
+            # 被人瞄到的 4 位 PIN 不能换来这把后门。
+            ok, err_code, err_body = _verify_master_password(str(body.get("password") or ""))
             if not ok:
                 return self._json(err_body, err_code)
+            label = str(body.get("label") or "").strip()[:40]
             touch_activity()
-            k = secrets.token_bytes(32)
-            b64k = base64.b64encode(k).decode("ascii")
-            fwrap = encrypt(k, base64.b64encode(key).decode("ascii"))
             with REPO.connect() as con:
-                REPO.set_meta(con, "fwrap", fwrap)
-            return self._json({"ok": True, "content": b64k})
+                salt = REPO.get_meta(con, "salt") or ""
+                check = REPO.get_meta(con, "check") or ""
+                existing = kf.parse_kf_entries(REPO.get_meta(con, "kf_entries"))
+            if len(existing) >= kf.KF_MAX:
+                return self._json(
+                    {"error": f"最多登记 {kf.KF_MAX} 把救援密钥，请先移除不再使用的"}, 400
+                )
+            priv, pub = kf.generate_keypair()
+            try:
+                box = kf.seal_master_key(key, pub, salt, check)
+            except kf.KeyfileError as exc:
+                return self._json({"error": f"封装失败：{exc}"}, 500)
+            pub_b64 = base64.b64encode(pub).decode("ascii")
+            try:
+                entries = REPO.add_kf_entry(
+                    pub_b64, base64.b64encode(box).decode("ascii"), label
+                )
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({
+                "ok": True,
+                "content": kf.format_keyfile_v2(priv),
+                "pub": pub_b64,
+                "label": label,
+                "count": len(entries),
+                "max": kf.KF_MAX,
+            })
+
+        if path == "/api/kf_delete":
+            key = self._require_key()
+            if key is None:
+                return
+            # 删除只认主密码，不接受简易 PIN：PIN 被瞄一眼就没了，不能拿它毁掉最后找回手段。
+            pw = str(body.get("password") or "")
+            ok, err_code, err_body = _verify_master_password(pw)
+            if not ok:
+                return self._json(err_body, err_code)
+            pub_b64 = str(body.get("pub") or "").strip()
+            if not pub_b64:
+                return self._json({"error": "缺少要移除的密钥"}, 400)
+            entries = REPO.list_kf_entries()
+            if not any(e["pub"] == pub_b64 for e in entries):
+                return self._json({"error": "这把密钥不在清单里"}, 404)
+            touch_activity()
+            # 关键一步：只删公钥不够。小偷拿着丢掉的 U 盘 + 一份删除前的旧备份，
+            # 能解出旧主钥匙；若库不换钥匙，他照样能开「已经删掉他那把钥匙的新库」。
+            # 这里本来就要输主密码，顺手换盐值重派生、全库重加密，把这条路堵死。
+            new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            new_key = derive(pw, new_salt, n=SCRYPT_N_STRONG)
+            left = [e for e in entries if e["pub"] != pub_b64]
+            meta_updates = {
+                "salt": new_salt,
+                "kdf_n": str(SCRYPT_N_STRONG),
+                "check": encrypt(new_key, "vault-ok"),
+                # 新清单和盐值一起交给 reencrypt_all：删名单与换钥匙在同一个事务里落地，
+                # 不会出现「密钥已删但库没换钥匙」的半截状态。
+                # kf_sealed_salt / kf_sealed_check 由 reencrypt_all 独占维护，调用方不碰。
+                "kf_entries": kf.serialize_kf_entries(left),
+            }
+            # 换钥匙后旧快捷密码的包裹体（wrap 包的是旧主钥匙）就失效了。
+            # 此时手里只有主密码、没有 PIN，无法重包，只能一并清掉，
+            # 让界面提示用户重新设置快捷密码（比留一个「输对 PIN 却报错」的残骸好）。
+            try:
+                changed, sync_ok = _rekey_everything(
+                    key, new_key, meta_updates,
+                    delete_meta_keys=("qsalt", "wrap", "qver", "qenv"),
+                )
+            except Exception as exc:
+                return self._json({"error": f"移除失败，原库未受影响：{exc}"}, 500)
+            with REPO.connect() as con:
+                has_v1 = REPO.get_meta(con, "fwrap") is not None
+            session = _set_unlocked_state(new_key)
+            return self._json({
+                "ok": True,
+                "reencrypted": changed,
+                "remaining": len(REPO.list_kf_entries()),
+                # 换钥匙后旧快捷密码无法重包，已被清掉，界面要提示重设
+                "quick_disabled": True,
+                "sync_repair_needed": not sync_ok,
+                # 旧版密钥文件（v1）没拿到文件本体，无法重封：轮换盐值后它只对旧备份有效
+                "v1_stale": has_v1,
+            }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
 
         if path == "/api/export":
             key = self._require_key()
@@ -1712,11 +2220,51 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"ok": True})
 
         if path == "/api/keyfile_disable":
-            if self._require_key() is None:
+            key = self._require_key()
+            if key is None:
                 return
             with REPO.connect() as con:
+                fwrap = REPO.get_meta(con, "fwrap")
+                fwrap_epoch = (REPO.get_meta(con, "fwrap_key_epoch") or "").strip()
+                epoch = (REPO.get_meta(con, "key_epoch") or "1").strip()
+            if fwrap is None:
+                return self._json({"ok": True})  # 本来就没有，幂等返回
+            # 停用一把「还能开当前库」的密钥，等于作废一把钥匙：只删记录不换钥匙的话，
+            # 丢失的 U 盘 + 停用前的旧备份仍能解出旧主钥匙，直接开停用后的库。
+            # 世代号缺失的老记录按当代处理（保守）。
+            needs_rotate = fwrap_epoch in ("", epoch)
+            pw = str(body.get("password") or "")
+            # 停用是「拆掉最后找回手段」：一律验主密码。
+            # 旧的「给密钥文件当凭证」那条已废——已过期的旧文件本来就不该再有任何权限。
+            ok, err_code, err_body = _verify_master_password(pw)
+            if not ok:
+                return self._json(err_body, err_code)
+            touch_activity()
+            if needs_rotate:
+                new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+                new_key = derive(pw, new_salt, n=SCRYPT_N_STRONG)
+                meta_updates = {
+                    "salt": new_salt,
+                    "kdf_n": str(SCRYPT_N_STRONG),
+                    "check": encrypt(new_key, "vault-ok"),
+                }
+                try:
+                    _changed, sync_ok = _rekey_everything(
+                        key, new_key, meta_updates,
+                        delete_fwrap=True,
+                        delete_meta_keys=("qsalt", "wrap", "qver", "qenv"),
+                    )
+                except Exception as exc:
+                    return self._json({"error": f"停用失败，原库未受影响：{exc}"}, 500)
+                session = _set_unlocked_state(new_key)
+                return self._json({"ok": True, "rotated": True, "quick_disabled": True,
+                                   "sync_repair_needed": not sync_ok},
+                                  extra_headers={"Set-Cookie": _session_cookie_header(session)})
+            with REPO.connect() as con:
                 REPO.delete_meta(con, "fwrap")
-            return self._json({"ok": True})
+                REPO.delete_meta(con, "fwrap_created_at")
+                REPO.delete_meta(con, "fwrap_key_epoch")
+            return self._json({"ok": True, "rotated": False})
 
         if path == "/api/unlock_file":
             wait = RATE_LIMITER.check()
@@ -1724,28 +2272,28 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({"error": f"尝试次数过多，请 {wait} 秒后再试"}, 429)
             data = (body.get("data") or "").strip()
             try:
-                k = base64.b64decode(data)
-                if len(k) != 32:
-                    raise ValueError
-            except Exception:
+                version, raw32 = kf.parse_keyfile(data)
+            except kf.KeyfileError:
                 return self._json({"error": "密钥文件格式不对"}, 400)
-            with REPO.connect() as con:
-                fwrap = REPO.get_meta(con, "fwrap")
-                check = REPO.get_meta(con, "check")
-            if not fwrap:
-                return self._json({"error": "还没启用密钥解锁"}, 400)
-            try:
-                mk = base64.b64decode(decrypt(k, fwrap))
-                if decrypt(mk, check) != "vault-ok":
-                    raise ValueError
-            except Exception:
+            if version == "v2":
+                mk, why = _kf_v2_master_key(raw32)
+            else:
+                with REPO.connect() as con:
+                    if REPO.get_meta(con, "fwrap") is None:
+                        return self._json(
+                            {"error": "这是旧版（v1）密钥文件，当前库没有登记过它"}, 400
+                        )
+                pair = _keyfile_master_key(base64.b64encode(raw32).decode("ascii"))
+                mk = pair[1] if pair else None
+                why = "seal_mismatch"
+            if mk is None:
                 RATE_LIMITER.record_failure()
-                return self._json({"error": "密钥不对或文件已作废"}, 401)
+                return self._json({"error": _kf_error_text(why, version)}, 401)
             open_err = _open_vault_for_unlock(mk)
             if open_err:
                 return self._json({"error": open_err}, 500)
             RATE_LIMITER.record_success()
-            session = _set_unlocked_state(mk)
+            session = _set_unlocked_state(mk, "keyfile")
             _stamp_boot()
             committed = 0  # 暂存不再自动入库
             return self._json({"ok": True, "mode": "keyfile", "pending_committed": committed},
@@ -1765,25 +2313,31 @@ class Handler(SimpleHTTPRequestHandler):
             if new_master == new_quick:
                 return self._json({"error": "简易密码不能和主密码一样"}, 400)
             try:
-                k = base64.b64decode(data)
-                if len(k) != 32:
-                    raise ValueError
-            except Exception:
+                version, raw32 = kf.parse_keyfile(data)
+            except kf.KeyfileError:
                 return self._json({"error": "密钥文件格式不对"}, 400)
 
             with REPO.connect() as con:
                 fwrap = REPO.get_meta(con, "fwrap")
                 check = REPO.get_meta(con, "check")
                 old_pos = parse_positions(REPO.get_meta(con, "hint_positions"))
-            if not fwrap:
-                return self._json({"error": "没有可用的密钥文件"}, 400)
-            try:
-                old_key = base64.b64decode(decrypt(k, fwrap))
-                if decrypt(old_key, check) != "vault-ok":
-                    raise ValueError
-            except Exception:
-                RATE_LIMITER.record_failure()
-                return self._json({"error": "密钥文件不对或已作废"}, 401)
+            if version == "v2":
+                old_key, why = _kf_v2_master_key(raw32)
+                if old_key is None:
+                    RATE_LIMITER.record_failure()
+                    return self._json({"error": _kf_error_text(why, "v2")}, 401)
+                k = None
+            else:
+                if not fwrap:
+                    return self._json({"error": "没有可用的密钥文件"}, 400)
+                try:
+                    old_key = base64.b64decode(decrypt(raw32, fwrap))
+                    if decrypt(old_key, check) != "vault-ok":
+                        raise ValueError
+                except Exception:
+                    RATE_LIMITER.record_failure()
+                    return self._json({"error": "密钥文件不对或已作废"}, 401)
+                k = raw32
             RATE_LIMITER.record_success()
 
             open_err = _open_vault_for_unlock(old_key)
@@ -1799,14 +2353,18 @@ class Handler(SimpleHTTPRequestHandler):
                 "kdf_n": str(SCRYPT_N_STRONG),
                 "check": encrypt(new_key, "vault-ok"),
             }
+            if k is not None:
+                # 旧版对称密钥文件：重置后用它把新主钥匙重新包一遍，让它继续可用。
+                # 新版（v2）不需要这一步：reencrypt_all 会用公钥自动重封 kf_entries。
+                meta_updates["fwrap"] = encrypt(k, base64.b64encode(new_key).decode("ascii"))
             delete_meta_keys: list[str] = ["hint", "hint_positions"]
             quick_bound = _apply_quick_wrap_meta(meta_updates, delete_meta_keys, new_quick, new_key, env_now, env_secret)
             try:
-                changed = REPO.reencrypt_all(
+                changed, sync_ok = _rekey_everything(
                     old_key,
                     new_key,
                     meta_updates,
-                    delete_fwrap=True,
+                    delete_fwrap=False,
                     delete_meta_keys=tuple(delete_meta_keys),
                 )
             except Exception as exc:
@@ -1820,6 +2378,7 @@ class Handler(SimpleHTTPRequestHandler):
                 "hint": "",
                 "quick_disabled": not quick_bound,
                 "reencrypted": changed,
+                "sync_repair_needed": not sync_ok,
                 "pending_committed": committed,
             }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
 
@@ -1841,6 +2400,18 @@ class Handler(SimpleHTTPRequestHandler):
             if self._require_key() is None:
                 return
             _sync_server().stop()
+            return self._json(_sync_console())
+
+        if path == "/api/sync/unpair":
+            # 解除配对必须真清掉本机记着的对端。只停监听不够：下次「开始同步」
+            # 还会按旧记录走同步模式（mTLS 只信那台旧手机的证书），
+            # 手机重装/升级后换了证书就永远握手失败，表现为「扫码连不上」。
+            if self._require_key() is None:
+                return
+            srv = _sync_server()
+            srv.stop()
+            srv._store.clear_peer()
+            srv._store.clear_pair_key()
             return self._json(_sync_console())
 
         if path == "/api/sync/pair_approve":

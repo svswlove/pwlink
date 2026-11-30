@@ -577,10 +577,14 @@ class SyncIntegrationTest {
 
             // 手机本地改密：世代 +1，配对密钥跟着重封装
             val beforeKey = phone.repo.currentKeyCopy()!!
-            phone.repo.changeMasterPassword(pcPassword, "phone-new-pass")
+            var pairRewrapped = false
+            phone.repo.changeMasterPassword(pcPassword, "phone-new-pass") { oldKey, newKey ->
+                // 真实接线：生产里由 ViewModel 把同一个函数交给仓储层
+                phone.state.rewrapPairKeyAfterRekey(oldKey, newKey).also { pairRewrapped = it }
+            }
             val masterKey = phone.repo.currentKeyCopy()!!
             // 本地改密的联动：配对密钥必须跟着用新主密钥重封装
-            assertTrue(phone.state.onMasterPasswordChanged(beforeKey, masterKey))
+            assertTrue("配对密钥必须被重封", pairRewrapped)
             assertTrue("改密后配对密钥应能用新主密钥解开",
                 phone.state.unwrapPairKey(masterKey) != null)
             // 旧主密钥必须再也解不开

@@ -1,0 +1,17 @@
+{
+  "_说明": "X25519 密封盒黄金向量。Python 与 Kotlin 必须逐字节一致；recipient/eph 恰好复用 RFC 7748 Section 6.1 的 Alice/Bob 密钥对，shared 与标准一致。",
+  "recipient_priv": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+  "recipient_pub": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "eph_priv": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+  "eph_pub": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+  "nonce": "000102030405060708090a0b",
+  "master_key": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  "salt": "c2FsdHNhbHRzYWx0c2FsdA==",
+  "check": "Y2hlY2tjaGVja2NoZWNrY2hlY2s=",
+  "shared": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+  "hkdf_key": "7ab5ceb5bbca4fc869ba35892621e5956d1ea19f491cd60a25e3b5a18b5ac63d",
+  "aad": "50574c696e6b2d6b662d76327c6332467364484e686248527a595778306332467364413d3d7c5932686c5932746a6147566a61324e6f5a574e725932686c5932733d7cde9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "box": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f000102030405060708090a0bcdc5af7c746ea8079d6762d3a68111fb050c222d606329890d3247bc9ffc48313f7e519d5e67a6984d2825ebd2fd8f8a",
+  "box_b64": "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08AAQIDBAUGBwgJCgvNxa98dG6oB51nYtOmgRH7BQwiLWBjKYkNMke8n/xIMT9+UZ1eZ6aYTSgl69L9j4o=",
+  "keyfile_v2": "pwlink-kf-v2:dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo="
+}

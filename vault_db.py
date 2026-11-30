@@ -11,6 +11,7 @@
 上下游调用关系：下游依赖 security.py（encrypt/decrypt/evaluate_password/parse_totp_secret/generate_totp）；
                 上游被 app.py 的 HTTP Handler 与 tests/test_pwgraph.py 直接调用。
 """
+import base64
 import contextlib
 import datetime
 import hashlib
@@ -25,6 +26,7 @@ import time
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+import keyfile_crypto as kf
 from security import (
     decrypt,
     derive,
@@ -71,6 +73,16 @@ _PUBLIC_HEADER_META_KEYS = frozenset({
     "pw_groups",
     "name",
     "hint_text",
+    # 当前这把主钥匙的生成时间（毫秒）。放公开头是为了不输密码就能读：
+    # 手上有多个旧备份时，靠它比对哪一把 U 盘密钥能开哪一份。
+    "key_created_at",
+    # 密钥文件自己的生成时间（毫秒），同样放公开头，比对旧备份与 U 盘里的密钥时要用
+    "fwrap_created_at",
+    # 这把密钥包的是第几代钥匙（key_epoch）。与当前世代不同 = 它打不开现在的库，只对旧备份有效。
+    "fwrap_key_epoch",
+    # 新版（X25519）救援密钥清单。明文头只投影 pub/wrap/created_at，备注名只留加密区。
+    # 放公开头是为了锁定态就能确认「手上这份 .key 是不是本库登记的」。
+    "kf_entries",
 })
 _DEPRECATED_META_KEYS = frozenset({"hint", "hint_positions"})
 
@@ -486,28 +498,49 @@ class VaultRepository:
         return sqlite_bytes
 
     @staticmethod
+    def _project_public_meta(meta: dict[str, str]) -> dict[str, str]:
+        """按白名单筛选公开头字段；kf_entries 只留 pub/wrap/created_at，剔掉备注名。"""
+        out = {
+            str(k): str(v)
+            for k, v in meta.items()
+            if v is not None and str(k) in _PUBLIC_HEADER_META_KEYS
+        }
+        if "kf_entries" in out:
+            projected = kf.project_kf_entries(out["kf_entries"])
+            if projected == "[]":
+                out.pop("kf_entries")  # 清空后不留空数组，头尽量小
+            else:
+                out["kf_entries"] = projected
+        return out
+
+    @staticmethod
     def _extract_header_meta(con: sqlite3.Connection) -> dict[str, str]:
         rows = con.execute("SELECT key, value FROM meta").fetchall()
-        return {
-            str(r["key"]): str(r["value"])
-            for r in rows
-            if r["value"] is not None and str(r["key"]) in _PUBLIC_HEADER_META_KEYS
-        }
+        return VaultRepository._project_public_meta(
+            {str(r["key"]): str(r["value"]) for r in rows if r["value"] is not None}
+        )
 
     @classmethod
     def _mount_pwv1_con(cls, mem_con: sqlite3.Connection, header_meta: dict[str, str]) -> dict[str, str]:
         """将旧容器头里的非白名单设置（如 auto_lock_minutes）迁入加密区，并按白名单对齐头字段。"""
+        # 加密区里的 kf_entries 带备注名，比明文头的投影更全；先把它留住再覆写
+        mem_kf_row = mem_con.execute("SELECT value FROM meta WHERE key='kf_entries'").fetchone()
+        mem_kf = str(mem_kf_row[0] or "") if mem_kf_row is not None else ""
         for mk, mv in header_meta.items():
             if mk not in _PUBLIC_HEADER_META_KEYS and mk not in _DEPRECATED_META_KEYS:
                 mem_con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?,?)", (mk, mv))
         wipe_keys = tuple(_PUBLIC_HEADER_META_KEYS | _DEPRECATED_META_KEYS)
         placeholders = ",".join("?" for _ in wipe_keys)
         mem_con.execute(f"DELETE FROM meta WHERE key IN ({placeholders})", wipe_keys)
-        public_header = {
-            k: v for k, v in header_meta.items() if k in _PUBLIC_HEADER_META_KEYS
-        }
+        public_header = cls._project_public_meta(header_meta)
         for mk, mv in public_header.items():
             mem_con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", (mk, mv))
+        if mem_kf.strip() and kf.parse_kf_entries(mem_kf):
+            # 以加密区为准：头里的投影只是兜底（旧端可能把整个键抹了）
+            mem_con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('kf_entries', ?)", (mem_kf,)
+            )
+            public_header["kf_entries"] = kf.project_kf_entries(mem_kf)
         mem_con.commit()
         return public_header
 
@@ -540,11 +573,7 @@ class VaultRepository:
         self._header_meta = header_meta
 
     def _write_header_only_locked(self, header_meta: dict[str, str]):
-        filtered = {
-            str(k): str(v)
-            for k, v in header_meta.items()
-            if v is not None and str(k) in _PUBLIC_HEADER_META_KEYS
-        }
+        filtered = self._project_public_meta(header_meta)
         with open(self.db_path, "rb") as f:
             raw = f.read()
         _, nonce, ct = self._parse_pwv1_bytes(raw)
@@ -558,6 +587,87 @@ class VaultRepository:
         blob = _PWV1_MAGIC + struct.pack(">I", len(header_bytes)) + header_bytes + nonce + ct
         self._atomic_write_bytes(blob)
         self._header_meta = filtered
+
+    # ---------------------------------------------------------------- 救援密钥（X25519 清单）
+    def _heal_kf_locked(self, disk_header: dict[str, str] | None = None) -> bool:
+        """解锁后两阶段自愈：先用当前钥匙重封过期密封盒，再把明文头对齐加密区。
+
+        旧版客户端不认识 kf_entries，可能把它从明文头抹掉，也可能改了主密码却没重封。
+        加密区的公钥清单还在，手里又有当前主钥匙，当场重封就能救活，不用插 U 盘。
+
+        判过期不能只看盐值：密封盒的 AAD 同时绑了 salt 与 check，只要 check 变了
+        （例如某条路径改了 KDF 参数或恢复时被重写），密封盒就已经解不开。
+        所以 salt 与 check 任一不同、或清单里有条目被解析丢弃（说明损坏），都要重封。
+        disk_header 是刚从盘上读到的明文头：拿它比才能发现「盘上的头已经缺了字段」。
+        返回是否需要刷盘。
+        """
+        con, key = self._mem_con, self._key
+        if con is None or key is None:
+            return False
+        raw = self.get_meta(con, "kf_entries")
+        entries = kf.parse_kf_entries(raw)
+        if not entries:
+            return False
+        salt = self.get_meta(con, "salt") or ""
+        check = self.get_meta(con, "check") or ""
+        sealed_salt = self.get_meta(con, "kf_sealed_salt") or ""
+        sealed_check = self.get_meta(con, "kf_sealed_check") or ""
+        stale = sealed_salt != salt or sealed_check != check
+        if not stale and any(not kf.has_valid_wrap(e) for e in entries):
+            # 密封盒坏了但公钥还在：留着，用当前主钥匙重封就能救回来
+            stale = True
+        if not stale:
+            # 条目被解析丢弃（wrap 截断/空值）时 parse 会少算，这里用原始条数对照一下
+            try:
+                raw_items = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(raw_items, list) and len(raw_items) != len(entries):
+                    stale = True
+            except Exception:
+                stale = True
+        dirty = False
+        if stale:
+            resealed = []
+            for entry in entries:
+                try:
+                    box = kf.seal_master_key(key, base64.b64decode(entry["pub"]), salt, check)
+                except Exception:
+                    continue
+                resealed.append({**entry, "wrap": base64.b64encode(box).decode("ascii")})
+            if not resealed:
+                return False  # 一条都封不上说明库本身有问题，不拿空表覆盖
+            entries = resealed
+            self.set_meta(con, "kf_entries", kf.serialize_kf_entries(entries))
+            self.set_meta(con, "kf_sealed_salt", salt)
+            self.set_meta(con, "kf_sealed_check", check)
+            dirty = True
+        if kf.project_kf_entries(entries) != kf.project_kf_entries((disk_header or {}).get("kf_entries") or ""):
+            dirty = True  # 明文头被抹过或落后，刷盘时按加密区重新投影
+        return dirty
+
+    def list_kf_entries(self) -> list[dict]:
+        """列出已登记的救援密钥（含备注名，仅解锁态可用）。"""
+        with self.connect() as con:
+            return kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
+
+    def add_kf_entry(self, pub_b64: str, wrap_b64: str, label: str = "",
+                     created_at: str | None = None) -> list[dict]:
+        """登记一把救援密钥；重复或超过上限抛 ValueError。"""
+        with self.connect() as con:
+            entries = kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
+            if any(e["pub"] == pub_b64 for e in entries):
+                raise ValueError("这把密钥已经登记过了")
+            if len(entries) >= kf.KF_MAX:
+                raise ValueError(f"最多登记 {kf.KF_MAX} 把救援密钥，请先移除不用的")
+            entries.append({
+                "pub": pub_b64,
+                "wrap": wrap_b64,
+                "created_at": created_at or str(int(time.time() * 1000)),
+                "label": label,
+            })
+            self.set_meta(con, "kf_entries", kf.serialize_kf_entries(entries))
+            self.set_meta(con, "kf_sealed_salt", self.get_meta(con, "salt") or "")
+            self.set_meta(con, "kf_sealed_check", self.get_meta(con, "check") or "")
+            return kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
 
     def open_vault(self, key: bytes) -> bool:
         """解锁时挂载内存 SQLite 库；若为老版明文头库（legacy_sqlite），自动迁移为全库密文 PWV1。"""
@@ -591,7 +701,8 @@ class VaultRepository:
                 self._key = key
                 self._mem_con = mem_con
                 self._header_meta = public_header
-                if needs_header_scrub or schema_changed:
+                healed = self._heal_kf_locked(header_meta)
+                if needs_header_scrub or schema_changed or healed:
                     self._flush_locked()
                 return False
 
@@ -635,6 +746,7 @@ class VaultRepository:
                 mem_con.commit()
                 self._key = key
                 self._mem_con = mem_con
+                self._heal_kf_locked()
                 self._flush_locked()
             except Exception:
                 self._key = None
@@ -1802,9 +1914,26 @@ class VaultRepository:
                     self.set_meta(con, k, v)
                 for k in delete_meta_keys:
                     self.delete_meta(con, k)
-                if delete_fwrap:
-                    self.delete_meta(con, "fwrap")
-                self._bump_revision_con(con)
+                # 换钥匙后救援密钥必须跟着重封：密封盒是拿当前主钥匙 + salt/check 做的，
+                # 不重封的话，用户改完密码 U 盘里的文件就全成了废纸。
+                # 重封只用公钥，不需要 U 盘到场。
+                kf_entries = kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
+                new_salt = str(meta_updates.get("salt") or self.get_meta(con, "salt") or "")
+                new_check = str(meta_updates.get("check") or self.get_meta(con, "check") or "")
+                if not kf_entries:
+                    # 清单被清空：三个配套键一起删，别在库和明文头里留空数组与孤儿标记
+                    for orphan in ("kf_entries", "kf_sealed_salt", "kf_sealed_check"):
+                        self.delete_meta(con, orphan)
+                else:
+                    resealed = []
+                    for entry in kf_entries:
+                        box = kf.seal_master_key(
+                            new_key, base64.b64decode(entry["pub"]), new_salt, new_check
+                        )
+                        resealed.append({**entry, "wrap": base64.b64encode(box).decode("ascii")})
+                    self.set_meta(con, "kf_entries", kf.serialize_kf_entries(resealed))
+                    self.set_meta(con, "kf_sealed_salt", new_salt)
+                    self.set_meta(con, "kf_sealed_check", new_check)
                 # 主密码/密钥重加密 = 库进入新的一代：世代号递增、换新 key_id。
                 # vault_id 不变——同一个库换了密码，仍然是同一个库。
                 # 跨世代同步采纳对方那一代时（高世代胜出），必须沿用对方的 epoch/key_id，
@@ -1813,8 +1942,21 @@ class VaultRepository:
                     epoch = int(self.get_meta(con, "key_epoch") or 1)
                 except (TypeError, ValueError):
                     epoch = 1
-                self.set_meta(con, "key_epoch", key_epoch_override or str(epoch + 1))
+                next_epoch = key_epoch_override or str(epoch + 1)
+                if delete_fwrap:
+                    self.delete_meta(con, "fwrap")
+                    self.delete_meta(con, "fwrap_created_at")
+                    self.delete_meta(con, "fwrap_key_epoch")
+                elif "fwrap" in meta_updates:
+                    # 本次重加密顺手换了新的密钥文件包裹：它包的就是新钥匙，记下世代号
+                    self.set_meta(con, "fwrap_key_epoch", next_epoch)
+                # 换钥匙但没重包密钥文件：不删、不改，让它自然变成「只对旧备份有效」，
+                # 界面上会把这件事写明白，不静默丢。
+                self._bump_revision_con(con)
+                self.set_meta(con, "key_epoch", next_epoch)
                 self.set_meta(con, "key_id", key_id_override or self._new_uid())
+                # 换钥匙同时刷新它的出生时间：旧备份靠这个时间对新旧，找对 U 盘密钥。
+                self.set_meta(con, "key_created_at", str(int(time.time() * 1000)))
                 con.commit()
                 self._key = new_key
                 self._flush_locked()

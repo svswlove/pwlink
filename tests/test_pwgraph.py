@@ -451,9 +451,19 @@ class TestHTTPServerAndSecurityGuards(unittest.TestCase):
         self.assertEqual(len(hist_res["history"]), 1)
         self.assertEqual(hist_res["history"][0]["password"], "QuickPass!99")
 
-        code, kf_res = self._req("/api/keyfile_create", method="POST", body={"password": "1234"}, headers={"X-PWGraph-Token": token})
-        self.assertEqual(code, 200)
-        kf_content = kf_res["content"]
+        # 旧版密钥生成接口已下线（1.4.0 起 410），兼容性测试绕过接口直接造底层状态
+        code, _ = self._req("/api/keyfile_create", method="POST", body={"password": "Master#2026"}, headers={"X-PWGraph-Token": token})
+        self.assertEqual(code, 410)
+        k = secrets.token_bytes(32)
+        current_key = self.app_mod.STATE["key"]
+        with self.app_mod.REPO.connect() as con:
+            self.app_mod.REPO.set_meta(
+                con, "fwrap", security.encrypt(k, base64.b64encode(current_key).decode("ascii"))
+            )
+            self.app_mod.REPO.set_meta(
+                con, "fwrap_key_epoch", self.app_mod.REPO.get_meta(con, "key_epoch") or "1"
+            )
+        kf_content = base64.b64encode(k).decode("ascii")
 
         # 停用明文字符提示后，change_master / quick 返回空 hint 且不破坏正常改密流程
         code, cm_res = self._req(
@@ -1814,22 +1824,25 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
         finally:
             conn.close()
 
-        # 2. 不传密码均应被拒（401 stepup_required）
-        for ep in ("/api/export", "/api/keyfile_create"):
-            code, res = self._req(ep, method="POST", body={}, headers=hdrs)
-            self.assertEqual(code, 401)
-            self.assertEqual(res.get("code"), "stepup_required")
+        # 2. 不传密码均应被拒：导出允许 PIN 或主密码，生成救援密钥只认主密码
+        code, res = self._req("/api/export", method="POST", body={}, headers=hdrs)
+        self.assertEqual(code, 401)
+        self.assertEqual(res.get("code"), "stepup_required")
+        code, res = self._req("/api/keyfile_create", method="POST", body={}, headers=hdrs)
+        self.assertEqual(code, 410, "旧版密钥生成接口已下线")
+        self.assertEqual(res.get("code"), "v1_keyfile_retired")
 
-        # 3. 正确 PIN 码（1234）和正确主密码均可通过，并能正常导出账号与生成密钥
+        # 3. 导出：正确 PIN 码（1234）和正确主密码均可通过
         code_pin, exp_pin = self._req("/api/export", method="POST", body={"password": "1234"}, headers=hdrs)
         self.assertEqual(code_pin, 200)
         self.assertEqual(exp_pin["accounts"][0]["password"], "StepSecret!99")
 
+        # 4. 旧接口即使给对主密码也不再签发（不能再造「改密即废」的 v1 文件）
         code_mk, kf_mk = self._req("/api/keyfile_create", method="POST", body={"password": "Master#2026"}, headers=hdrs)
-        self.assertEqual(code_mk, 200)
-        self.assertTrue(kf_mk.get("content"))
+        self.assertEqual(code_mk, 410)
+        self.assertNotIn("content", kf_mk)
 
-        # 4. 错密码不续命空闲自动锁，且连续 5 次触发 429 防爆破
+        # 5. 错密码不续命空闲自动锁，且连续 5 次触发 429 防爆破
         self.app_mod.STATE["last_active"] -= 120
         before_idle = self.app_mod.STATE["last_active"]
         for i in range(5):

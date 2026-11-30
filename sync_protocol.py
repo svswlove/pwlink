@@ -161,6 +161,10 @@ def same_generation(pc_state: dict, phone_state: dict) -> bool:
 
 CONTAINER_HEADER_KEYS = ("salt", "kdf_n", "check")
 
+# 本端支持的能力位。用列表而非单布尔键，以后加新能力不用改协议形状。
+# kf_v2 = 新版（X25519）救援密钥清单 kf_entries；旧端不认识它，会把整个键抹掉。
+PROTOCOL_CAPABILITIES = ("kf_v2",)
+
 
 def container_header_public(header_meta: dict) -> dict:
     """只暴露锁定态解锁需要的最小头参数；其余一概不出网。"""
@@ -180,7 +184,43 @@ def state_header(view: View, header_meta: dict, last_sync_id: str,
         "last_sync_id": last_sync_id or "",
         "is_empty": bool(is_empty),
         "container": container_header_public(header_meta),
+        "capabilities": list(PROTOCOL_CAPABILITIES),
+        # 有没有登记新版救援密钥。库文件本身就在明文头里写着这份清单，
+        # 对已配对的另一端不算新增泄露；不知道这件事就无法判断该不该拦同步。
+        "has_kf": bool(_kf_count(header_meta)),
     }
+
+
+def _kf_count(header_meta: dict) -> int:
+    """数明文头里的 kf_entries 条数（坏数据一律当 0，不报错）。"""
+    raw = (header_meta or {}).get("kf_entries")
+    if not raw:
+        return 0
+    try:
+        items = json.loads(raw) if isinstance(raw, str) else raw
+        return len(items) if isinstance(items, list) else 0
+    except Exception:
+        return 0
+
+
+def capability_block(pc_state: dict, phone_state: dict) -> tuple[bool, str]:
+    """任一方有救援密钥清单、而对端不声明 kf_v2 → 中止同步。
+
+    旧端（v1.3.1 及之前）不认识 kf_entries，拿到新库后会把整个键丢掉；
+    更糟的是它在旧端改主密码时，加密区里的公钥清单虽然还在，明文头却没了，
+    用户下次用新版解锁前又忘了主密码，U 盘里的文件就成了废纸。
+    所以宁可不让他同步，也不允许这种静默损坏发生。
+    """
+    def _caps(state: dict) -> set:
+        caps = state.get("capabilities")
+        return set(caps) if isinstance(caps, list) else set()
+
+    pc_caps, ph_caps = _caps(pc_state), _caps(phone_state)
+    if pc_state.get("has_kf") and "kf_v2" not in ph_caps:
+        return True, "手机端版本过旧，不支持新版救援密钥，请先升级手机端再同步"
+    if phone_state.get("has_kf") and "kf_v2" not in pc_caps:
+        return True, "电脑端版本过旧，不支持新版救援密钥，请先升级电脑端再同步"
+    return False, ""
 
 
 # ---------------------------------------------------------------------------

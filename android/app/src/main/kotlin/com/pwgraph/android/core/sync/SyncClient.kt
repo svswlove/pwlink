@@ -10,12 +10,16 @@
 
 package com.pwgraph.android.core.sync
 
+import com.pwgraph.android.core.crypto.KeyfileCrypto
 import com.pwgraph.android.core.crypto.VaultCrypto
 import com.pwgraph.android.core.storage.VaultRepository
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -76,12 +80,31 @@ interface SyncCallbacks {
 
 data class PairResult(val sas: String, val pcDeviceId: String, val endpoint: SyncEndpoint)
 
+/**
+ * 本机是否登记了新版救援密钥：解析后条目数 > 0。
+ * 字符串 "[]"、空串、坏 JSON 都必须判假——拿原文非空当「有清单」会让旧电脑被无故拦住。
+ */
+internal fun hasKfEntries(raw: String?): Boolean =
+    KeyfileCrypto.parseEntries(raw).isNotEmpty()
+
+/**
+ * 单向能力位护栏：本机有清单，而电脑没声明 kf_v2 → 中止同步。
+ * 旧电脑会用不含 kf_entries 的容器直接覆盖手机，把清单静默抹掉；宁可不同步也不允许这种损坏。
+ */
+internal fun kfCapabilityBlocked(hasKf: Boolean, pcCapabilities: List<String>): Boolean =
+    hasKf && "kf_v2" !in pcCapabilities
+
 data class SyncResult(
     val route: String,
     val syncId: String = "",
     val digest: String = "",
     val accounts: Int = 0,
     val conflicts: Int = 0,
+    /**
+     * 本次落盘把库换成了新钥匙（salt/key_epoch 变）且本机原本有指纹/PIN 绑定：
+     * Keystore 里那条旧包装已解不开新库，调用方必须清掉绑定并提示重新开启。
+     */
+    val biometricInvalidated: Boolean = false,
 )
 
 class SyncClient(
@@ -89,6 +112,8 @@ class SyncClient(
     private val state: AndroidSyncState,
     private val dbFile: File,
     private val snapshotDir: File,
+    /** 本机当前是否有生物识别或 PIN 绑定；由界面注入，核心层不碰 Keystore。 */
+    private val biometricEnrolledProvider: () -> Boolean = { false },
 ) {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -303,6 +328,11 @@ class SyncClient(
                     put("kdf_n", myVault.kdfN)
                     put("check", myVault.check)
                 })
+                // 能力位：声明本端认识新版救援密钥清单 kf_entries。旧端没有这一项，
+                // 电脑端会因此拦下同步，而不是让旧端把明文头里的清单静默抹掉。
+                put("capabilities", buildJsonArray { add("kf_v2") })
+                // 本库是否登记了救援密钥：只报「有没有」，清单本身不上网（它就在明文头里）
+                put("has_kf", myVault.hasKf)
             })
         }.toString().toByteArray())
         val auth = json.parseToJsonElement(authRaw.toString(Charsets.UTF_8)).jsonObject
@@ -313,6 +343,15 @@ class SyncClient(
         val gotPcMac = auth["mac_pc"]?.jsonPrimitive?.content ?: ""
         if (gotPcMac != wantPcMac) {
             throw SyncRemoteException("auth_failed", "电脑的解锁证明不匹配，可能连到了伪装的服务")
+        }
+
+        // 单向护栏：旧电脑（1.3.1 及之前）没有能力位校验，它会拿不含 kf_entries 的容器
+        // 直接覆盖手机，把救援密钥清单静默抹掉。本机有清单、对端却不认识 → 宁可不让他同步。
+        val pcCaps = ((auth["pc_state"] as? JsonObject)?.get("capabilities") as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.content } ?: emptyList()
+        if (kfCapabilityBlocked(myVault.hasKf, pcCaps)) {
+            throw SyncRemoteException(
+                "peer_too_old", "电脑端版本过旧，不支持新版救援密钥，请先升级电脑端再同步")
         }
 
         var route = auth["route"]?.jsonPrimitive?.content ?: ""
@@ -407,9 +446,13 @@ class SyncClient(
         val password = callbacks.onRequireNewMasterPassword(header)
             ?: throw SyncRemoteException("cancelled", "用户取消了首次接管")
         val newKey = deriveKeyOrFail(header, password)
-        val digest = SyncApply.install(repo, dbFile, blob, "", newKey, snapshotDir)
-        if (newKey != masterKey && !state.onMasterPasswordChanged(masterKey, newKey)) {
-            throw SyncRemoteException("rekey_failed", "新主密钥没能重封装配对密钥，需要重新配对")
+        // 绑定状态要在落盘前读：界面状态要等同步返回后才刷新，落盘后读到的可能已是新库的
+        val bioEnrolledBefore = biometricEnrolledProvider()
+        val outcome = SyncApply.install(repo, dbFile, blob, "", newKey, snapshotDir)
+        val digest = outcome.digest
+        if (newKey != masterKey && !state.rewrapPairKeyAfterRekey(masterKey, newKey)) {
+            // 旧封装解不开：rewrap 已经把坏文件清掉，这里只把话说清楚
+            throw SyncRemoteException("rekey_failed", "同步配对已失效，下次同步需重新扫码")
         }
         val staged = stagedMeta(http)
         val target = staged?.get("target_sync_id")?.jsonPrimitive?.content ?: ""
@@ -422,7 +465,8 @@ class SyncClient(
         state.recordSynced(syncId, 0, state.loadState().lastIp, state.loadState().lastPort)
         callbacks.onStageChanged("done", "已接管电脑主库")
         return SyncResult("done", syncId = syncId, digest = digest,
-            accounts = repo.inspectSession { s -> count(s) })
+            accounts = repo.inspectSession { s -> count(s) },
+            biometricInvalidated = outcome.keyChanged && bioEnrolledBefore)
     }
 
     private fun ackOnly(http: SyncHttp, callbacks: SyncCallbacks): SyncResult {
@@ -474,9 +518,11 @@ class SyncClient(
         }
 
         callbacks.onStageChanged("apply", "校验并落盘")
-        val digest = SyncApply.install(repo, dbFile, blob, meta.expectedDigest, newKey, snapshotDir)
-        if (newKey != masterKey && !state.onMasterPasswordChanged(masterKey, newKey)) {
-            throw SyncRemoteException("rekey_failed", "新主密钥没能重封装配对密钥，需要重新配对")
+        val bioEnrolledBefore = biometricEnrolledProvider()
+        val outcome = SyncApply.install(repo, dbFile, blob, meta.expectedDigest, newKey, snapshotDir)
+        val digest = outcome.digest
+        if (newKey != masterKey && !state.rewrapPairKeyAfterRekey(masterKey, newKey)) {
+            throw SyncRemoteException("rekey_failed", "同步配对已失效，下次同步需重新扫码")
         }
         state.recordSynced(meta.targetSyncId, 0,
             state.loadState().lastIp, state.loadState().lastPort)   // ⑦ 游标
@@ -487,7 +533,8 @@ class SyncClient(
         }.toString().toByteArray())            // ⑧ 最后才 ACK
         callbacks.onStageChanged("done", "同步完成")
         return SyncResult("done", syncId = meta.targetSyncId, digest = digest,
-            accounts = repo.inspectSession { s -> count(s) })
+            accounts = repo.inspectSession { s -> count(s) },
+            biometricInvalidated = outcome.keyChanged && bioEnrolledBefore)
     }
 
     // ------------------------------------------------------------------
@@ -497,7 +544,7 @@ class SyncClient(
     private data class LocalVault(
         val vaultId: String, val keyEpoch: String, val keyId: String, val vaultRev: Int,
         val digest: String, val isEmpty: Boolean, val accounts: Int,
-        val salt: String, val kdfN: String, val check: String,
+        val salt: String, val kdfN: String, val check: String, val hasKf: Boolean,
     )
 
     private fun localVaultIdentity(): LocalVault {
@@ -522,6 +569,7 @@ class SyncClient(
             salt = meta("salt"),
             kdfN = meta("kdf_n"),
             check = meta("check"),
+            hasKf = hasKfEntries(meta("kf_entries")),
         )
     }
 
