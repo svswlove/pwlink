@@ -1,4 +1,4 @@
-// 职责：实现 Android 安全剪贴板控制器，标记敏感内容（EXTRA_IS_SENSITIVE）并在 30 秒到期或锁库时按 SHA-256 摘要精准清空。
+// 职责：实现 Android 安全剪贴板控制器，标记敏感内容（EXTRA_IS_SENSITIVE）并在到期或锁库时按 SHA-256 摘要精准清空（支持 ttlSeconds <= 0 仅锁库清空）。
 // 设计初心：避免密码与 2FA 验证码在 Android 13+ 剪贴板悬浮预览泄露，同时确保清理时不误删用户后续复制的其他文本。
 // 数据源与口径：仅在内存持有最近一次敏感文本的 SHA-256 摘要与倒计时到期时间戳。
 // 上下游调用关系：被 PwGraphViewModel 与 MainActivity 调用。
@@ -33,10 +33,11 @@ class SecureClipboardController(context: Context) {
             clip.description.extras = extras
         }
         clipboard.setPrimaryClip(clip)
-        val effTtl = ttlSeconds.coerceIn(5, 300)
+        // ttlSeconds <= 0 表示只保留系统防历史/防预览标记和锁库清空，不启动定时倒计时（用于密码生成器）
+        val effTtl = if (ttlSeconds <= 0) 0 else ttlSeconds.coerceIn(5, 300)
         synchronized(lock) {
             expectedSha256 = if (text.isNotEmpty()) VaultCrypto.sha256Hex(text) else ""
-            clearAtMs = if (text.isNotEmpty()) System.currentTimeMillis() + effTtl * 1000L else 0L
+            clearAtMs = if (text.isNotEmpty() && effTtl > 0) System.currentTimeMillis() + effTtl * 1000L else 0L
         }
         return effTtl
     }

@@ -4409,6 +4409,7 @@ function renderColoredPassword(pw) {
 
 /* ---------------- 模态框与账号/身份/生成器/设置编辑器 ---------------- */
 let _modalCancelCb = null;
+let _modalDownOnBackdrop = false;
 function openModal(title, bodyHtml, onSave, opts = {}) {
   $("#modal-title").textContent = title;
   $("#modal-body").innerHTML = bodyHtml;
@@ -4430,6 +4431,7 @@ function openModal(title, bodyHtml, onSave, opts = {}) {
 }
 
 function closeModal() {
+  _modalDownOnBackdrop = false;
   $("#modal").hidden = true;
   $("#modal-body").innerHTML = "";
   stopSyncPanelPolling();
@@ -4737,7 +4739,7 @@ function openGeneratorModal() {
 
   body.querySelectorAll("input").forEach(inp => inp.addEventListener("input", roll));
   $("#gen-reroll", body).onclick = roll;
-  $("#gen-copy", body).onclick = () => { if (latestPw) copyText(latestPw, "生成的密码", true); };
+  $("#gen-copy", body).onclick = () => { if (latestPw) copyText(latestPw, "生成的密码", true, { autoClear: false }); };
   roll();
 }
 
@@ -6158,12 +6160,13 @@ function clearClipboardNow() {
   }
 }
 
-async function copyText(text, label = "内容", sensitive = false) {
+async function copyText(text, label = "内容", sensitive = false, opts = {}) {
+  const autoClear = sensitive && opts.autoClear !== false;
   let ok = false;
   let usedNative = false;
   if (sensitive && state.csrfToken && $("#app") && !$("#app").hidden) {
     try {
-      const r = await api("/api/clipboard_copy", { text, sensitive: true, ttl: 30 });
+      const r = await api("/api/clipboard_copy", { text, sensitive: true, ttl: autoClear ? 30 : 0 });
       if (r && r.ok && r.native) {
         ok = true;
         usedNative = true;
@@ -6180,8 +6183,12 @@ async function copyText(text, label = "内容", sensitive = false) {
     }
   }
   clipboardNative = usedNative;
-  toast(usedNative ? `已安全复制${label}（不入历史）` : `已复制${label}`, "success", 1800);
-  if (sensitive) {
+  if (sensitive && !autoClear) {
+    toast(usedNative ? `已安全复制${label}（不入历史，不自动清除）` : `已复制${label}（不自动清除）`, "success", 2000);
+  } else {
+    toast(usedNative ? `已安全复制${label}（不入历史）` : `已复制${label}`, "success", 1800);
+  }
+  if (autoClear) {
     if (clipboardTimer) clearInterval(clipboardTimer);
     clipboardCountdown = 30;
     renderClipPill();
@@ -6190,6 +6197,12 @@ async function copyText(text, label = "内容", sensitive = false) {
       if (clipboardCountdown <= 0) clearClipboardNow();
       else renderClipPill();
     }, 1000);
+  } else if (clipboardTimer) {
+    // 若先前复制过普通密码正在倒计时，此时覆写了新内容（如生成的密码），必须取消旧倒计时免得误清
+    clearInterval(clipboardTimer);
+    clipboardTimer = null;
+    clipboardCountdown = 0;
+    renderClipPill();
   }
 }
 
@@ -6414,7 +6427,15 @@ $("#btn-quit").onclick = async () => {
   await performShutdown();
 };
 
-$("#modal").onclick = e => { if (e.target.id === "modal") closeModal(); };
+// 仅当主按键按下与松开都在遮罩层本身上才关弹窗；避免在输入框内拖选文字滑出弹窗松手时误关丢失编辑内容
+$("#modal").addEventListener("pointerdown", e => {
+  _modalDownOnBackdrop = (e.button === 0 && e.target.id === "modal");
+});
+$("#modal").onclick = e => {
+  const shouldClose = _modalDownOnBackdrop && e.target.id === "modal";
+  _modalDownOnBackdrop = false;
+  if (shouldClose) closeModal();
+};
 document.addEventListener("click", e => {
   const menu = $("#ctx-menu");
   if (menu && !menu.hidden && !e.target.closest("#ctx-menu") && !e.target.closest("#batch-move-btn") && !e.target.closest("[data-cat-more]") && !e.target.closest("[data-open-privacy-menu]")) {

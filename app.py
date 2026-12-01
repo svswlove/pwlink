@@ -2198,17 +2198,23 @@ class Handler(SimpleHTTPRequestHandler):
             if len(text) > 65536:
                 return self._json({"error": "复制内容过长"}, 400)
             sensitive = bool(body.get("sensitive", True))
-            try:
-                ttl = max(5, min(300, int(body.get("ttl") or 30)))
-            except (TypeError, ValueError):
+            raw_ttl = body.get("ttl")
+            if raw_ttl is None:
                 ttl = 30
+            else:
+                try:
+                    parsed_ttl = int(raw_ttl)
+                except (TypeError, ValueError):
+                    parsed_ttl = 30
+                # ttl <= 0 表示「保留防历史标记但关闭定时自动清空」（如密码生成器，避免输入时丢失）；锁库仍清除
+                ttl = 0 if parsed_ttl <= 0 else max(5, min(300, parsed_ttl))
             if not _win32_set_clipboard(text, exclude_history=sensitive):
                 return self._json({"ok": False, "native": False})
             if sensitive and text:
                 digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 with _CLIP_LOCK:
                     _CLIPBOARD["sha256"] = digest
-                    _CLIPBOARD["clear_at"] = time.time() + ttl
+                    _CLIPBOARD["clear_at"] = (time.time() + ttl) if ttl > 0 else 0.0
             else:
                 with _CLIP_LOCK:
                     _CLIPBOARD["sha256"] = ""

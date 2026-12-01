@@ -455,7 +455,7 @@ private fun PasswordGeneratorTab(vm: PwGraphViewModel) {
                             Spacer(Modifier.width(4.dp))
                             Text("重新生成")
                         }
-                        Button(onClick = { vm.copySensitiveText("生成密码", generated) }, modifier = Modifier.weight(1f)) {
+                        Button(onClick = { vm.copySensitiveText("生成密码", generated, ttlSeconds = 0) }, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Default.ContentCopy, null, Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("安全复制")

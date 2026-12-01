@@ -1903,6 +1903,38 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
             self._req("/api/lock", method="POST", body={}, headers=hdrs)
             self.assertEqual(clip_box["text"], "")
 
+    def test_secure_clipboard_copy_ttl_zero_skips_auto_clear_but_wipes_on_lock(self):
+        """生成器复制传 ttl=0：保留防历史标记，不定时自动清除，仅在手动锁库时擦除。"""
+        from unittest import mock
+
+        self._bind_env("env-aaaa")
+        token = self._init_vault()
+        hdrs = {"X-PWGraph-Token": token}
+        clip_box = {"text": "", "excluded": None}
+
+        def fake_set(text, exclude_history=True):
+            clip_box["text"] = text
+            clip_box["excluded"] = exclude_history
+            return True
+
+        def fake_get():
+            return clip_box["text"]
+
+        with mock.patch.object(self.app_mod, "_win32_set_clipboard", side_effect=fake_set), \
+             mock.patch.object(self.app_mod, "_win32_get_clipboard_text", side_effect=fake_get):
+            code, res = self._req("/api/clipboard_copy", method="POST",
+                                  body={"text": "GenSecret!2026", "sensitive": True, "ttl": 0},
+                                  headers=hdrs)
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"] and res["native"])
+            self.assertTrue(clip_box["excluded"])
+
+            self.assertFalse(self.app_mod._maybe_clear_clipboard(time.time() + 3600))
+            self.assertEqual(clip_box["text"], "GenSecret!2026")
+
+            self._req("/api/lock", method="POST", body={}, headers=hdrs)
+            self.assertEqual(clip_box["text"], "")
+
     def test_category_crud_reorder_persistence_and_delete_preserves_accounts(self):
         """分组持久化、空分组保留、拖拽排序与安全铁律：删除分组绝不删除账号，原组内账号归回未分类。"""
         self._bind_env("env-aaaa")

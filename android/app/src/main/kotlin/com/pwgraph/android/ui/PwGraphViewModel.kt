@@ -763,7 +763,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
         val ttl = clipboard.copySensitive(label, text, ttlSeconds)
         clipboardRemainingSec = ttl
-        showBubble("已复制$label，$ttl 秒后自动清除")
+        showBubble(if (ttl > 0) "已复制$label，$ttl 秒后自动清除" else "已复制$label（不自动清除）")
     }
 
     fun clearClipboardNow() {
