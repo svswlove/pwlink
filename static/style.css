@@ -818,12 +818,13 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
 .tm-cell.sm .tm-count { font-size: 13.5px; }
 
 /* ---------------- 关系图谱 ---------------- */
+/* 背景（径向聚光 + 世界空间点阵）全部由 Canvas 自绘：这里只留底色兜底，
+   避免 CSS 静态点阵与画布点阵重影、也不让 UI 主题色把聚光洗掉。 */
 #view-graph {
   position: relative;
-  background-color: var(--bg-app);
-  background-image: radial-gradient(var(--graph-dot) 1.2px, transparent 1.2px);
-  background-size: 22px 22px;
+  background-color: #f8fafc;
 }
+[data-theme="dark"] #view-graph { background-color: #070b14; }
 /* 图谱画布必须绝对铺满：vis 的 canvas 默认是 inline 元素，放在普通流里会带上
    行盒基线（高度每次 setSize 多出几像素），vis 每次 setSize 又按新旧高度比重算 scale，
    连续重绘就会把缩放比一帧帧放大。改成绝对定位 + canvas:block 后尺寸才稳定。 */
@@ -905,10 +906,40 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   vertical-align: -1px;
   border: 2px solid;
 }
-.lg-acc { background: #cfe0ff; border-color: #2563eb; border-radius: 50%; }
-.lg-mail { background: #dcfce7; border-color: #16a34a; border-radius: 3px; }
-.lg-phone { background: #fef3c7; border-color: #d97706; border-radius: 50%; }
-.lg-other { background: #fee2e2; border-color: #dc2626; border-style: dashed; }
+/* 图例形状必须与画布的三形状编码一一对应：账号圆 / 手机横胶囊 / 邮箱锐角矩形 / 他人虚线玫瑰 */
+.lg-acc {
+  width: 11px !important;
+  height: 11px !important;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #ffffff, #dbeafe);
+  border-color: #2563eb;
+}
+.lg-mail {
+  width: 13px !important;
+  height: 10px !important;
+  border-radius: 3px;
+  background: linear-gradient(135deg, #f2fdf8, #d1fae5);
+  border-color: #059669;
+}
+.lg-phone {
+  width: 15px !important;
+  height: 10px !important;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #fffdf2, #fef3c7);
+  border-color: #d97706;
+}
+.lg-other {
+  width: 13px !important;
+  height: 10px !important;
+  border-radius: 3px;
+  background: #ffe4e6;
+  border-color: #e11d48;
+  border-style: dashed;
+}
+[data-theme="dark"] .lg-acc { background: linear-gradient(135deg, #44567a, #26324a); }
+[data-theme="dark"] .lg-mail { background: linear-gradient(135deg, #17392c, #0e231b); }
+[data-theme="dark"] .lg-phone { background: linear-gradient(135deg, #3a2914, #24190b); }
+[data-theme="dark"] .lg-other { background: #401b23; }
 .lg-reuse {
   width: 18px !important;
   height: 2.5px !important;

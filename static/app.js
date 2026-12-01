@@ -120,6 +120,18 @@ let graphUserScale = null;         // 用户手动缩放后的真实比例（切
 let graphPendingLocate = null;     // 待消费的定位请求 { nodeId, pulse }
 let graphPulseState = null;        // 一次性入场脉冲 { nodeId, startMs, durationMs }
 let graphPulseRaf = null;
+/* 统一绘制管线的运行态（只在图谱段内读写，不参与任何数据契约）：
+   graphWeights 是「退让权重」的唯一真源，1=正常/高亮、0=退让；
+   graphNodeCache / graphEdgeCache 是给 afterDrawing 用的扁平缓存，
+   避免每帧遍历 vis.DataSet（500 节点时这一层差异就是能不能稳 60fps）。 */
+let graphWeights = {};
+let graphFocusedMode = false;
+let graphWeightRaf = null;
+let graphFitZoom = 1;
+let graphHoveredId = null;
+let graphNodeCache = [];
+let graphNodeMap = new Map();
+let graphEdgeCache = [];
 let keyfileData = null;
 let unlockKeyfileData = null;
 let initWordCount = 4;
@@ -739,6 +751,14 @@ function lockUI(fromSync = false) {
   graphUserScale = null;
   graphPendingLocate = null;
   stopGraphFocalPulse();
+  stopGraphWeightAnim();
+  graphWeights = {};
+  graphFocusedMode = false;
+  graphHoveredId = null;
+  graphFitZoom = 1;
+  graphNodeCache = [];
+  graphNodeMap = new Map();
+  graphEdgeCache = [];
   _graphSig = "";
   if (network) { network.destroy(); network = null; }
   $("#detail").hidden = true;
@@ -2082,9 +2102,7 @@ function computeMergedEmailMap() {
 
 /* ---------------- 关系图谱 ---------------- */
 function buildGraph() {
-  const isDark = state.theme === "dark";
-  const fontColor = isDark ? "#eef1f7" : "#16181f";
-  const edgeNormal = isDark ? "#354159" : "#cfd6e4";
+  // 颜色/渐变一律交给绘制引擎的调色板决定，这里只产出拓扑、几何盒与文案
   const nodes = [];
   const edges = [];
   const { identToAcc, accToIdent } = computeMergedEmailMap();
@@ -2115,35 +2133,39 @@ function buildGraph() {
   const maskIdent = masked && !!state.maskFields.identities;
 
   for (const a of state.accounts) {
-    const stroke = catStroke(a.category);
-    const bg = isDark ? "#1e2738" : "#eff5ff";
     const d = deg["a" + a.id] || 0;
     const h = healthMap[String(a.id)] || {};
     const isReused = (h.issues || []).includes("reused");
     const isEmailHost = !!accToIdent[a.id];
     const pTxt = maskPlat ? `账号 #${a.id}` : a.platform;
     const uTxt = a.username ? (maskUser ? "••••••" : a.username) : "";
-    const lbl = uTxt ? `${pTxt}\n${uTxt}` : pTxt;
     const ttl = (maskPlat || maskUser)
       ? `${pTxt}${uTxt ? "\n" + uTxt : ""}\n（连接 ${d} 个）${isReused ? "\n⚠ 存在密码复用" : ""}`
       : `${a.platform}${a.username ? "\n" + a.username : ""}${a.note ? "\n" + a.note : ""}${isEmailHost ? "\n（原生邮箱主账号已合一）" : ""}\n（连接 ${d} 个）${isReused ? "\n⚠ 存在密码复用" : ""}`;
+    // 世界单位视觉盒：半径随连接数 22→34 增长（对齐安卓 nodeBox 的 24–36dp 圆片）
+    const r = Math.min(34, Math.max(22, 22 + Math.min(d, 8) * 1.5));
     nodes.push({
       id: "a" + a.id,
-      label: lbl,
+      label: "",
       title: ttl,
-      shape: "dot",
-      size: 13 + Math.min(d, 8) * 2.1,
-      color: {
-        background: bg,
-        border: isReused && state.graphFilter === "reuse" ? "#dc2626" : stroke,
-        highlight: { background: bg, border: isDark ? "#fff" : "#111" },
-      },
-      font: { color: fontColor, size: 12.5, multi: "br" },
-      borderWidth: isReused && state.graphFilter === "reuse" ? 3.5 : (isEmailHost ? 2.8 : 2.2),
+      shape: "custom",
+      size: r,
+      chosen: false,
+      _box: { w: r * 2, h: r * 2, corner: r, circle: true },
+      _title: pTxt,
+      _subtitle: uTxt,
+      _bannerLabel: uTxt ? `${pTxt} · ${uTxt}` : pTxt,
+      _searchHay: (maskPlat || maskUser)
+        ? `${pTxt} ${uTxt}`
+        : `${pTxt} ${uTxt} ${a.note || ""} ${isEmailHost ? "原生邮箱主账号" : ""}`,
       _kind: "account",
       _id: a.id,
       _reused: isReused,
       _identKind: isEmailHost ? "email" : "",
+      _category: a.category || "",
+      _degree: d,
+      _hidden: false,
+      ctxRenderer: () => ({ drawNode() {}, nodeDimensions: { width: r * 2, height: r * 2 } }),
     });
   }
 
@@ -2151,37 +2173,39 @@ function buildGraph() {
     if (identToAcc[i.id]) continue; // 已合并到同名原生邮箱宿主账号
     const isOther = i.ownership === "other";
     const d = deg["i" + i.id] || 0;
-    let shape = "box";
-    let bg = isDark ? "#142c22" : "#e6f7ee";
-    let border = "#16a34a";
-    if (i.kind === "phone") {
-      shape = "ellipse";
-      bg = isDark ? "#2d2112" : "#fff3dc";
-      border = "#d97706";
-    }
-    if (isOther) {
-      bg = isDark ? "#33171b" : "#fef2f2";
-      border = "#dc2626";
-    }
+    // 手机=横胶囊、邮箱=锐角矩形：形状本身就是一级编码，灰度下也能分辨
+    const box = i.kind === "phone"
+      ? { w: 56, h: 34, corner: 17, circle: false }
+      : { w: 50, h: 36, corner: 7, circle: false };
     const kindLbl = i.kind === "phone" ? "手机" : (i.kind === "email" ? "邮箱" : "身份");
-    const iLbl = maskIdent ? `${kindLbl} #${i.id}` : (i.label && i.label.length <= 6 ? `${i.label}\n${i.value}` : i.value);
+    const shortLbl = !!(i.label && i.label.length <= 6);
+    const iTitle = maskIdent ? `${kindLbl} #${i.id}` : (shortLbl ? i.label : i.value);
+    const iSub = maskIdent ? "" : (shortLbl ? i.value : "");
     const iTtl = maskIdent
       ? `${kindLbl}（隐私遮蔽中 · 连接 ${d} 个）`
       : `${i.kind === "phone" ? "手机" : "邮箱"}：${i.value}${isOther ? "\n（别人的：" + (i.owner_note || "") + "）" : ""}\n（连接 ${d} 个）`;
     nodes.push({
       id: "i" + i.id,
-      label: iLbl,
+      label: "",
       title: iTtl,
-      shape,
-      margin: { top: 8, right: 12, bottom: 8, left: 12 },
-      color: { background: bg, border, highlight: { background: bg, border: isDark ? "#fff" : "#111" } },
-      font: { color: fontColor, size: 12, multi: "br" },
-      borderWidth: isOther ? 3 : 2,
-      shapeProperties: { borderDashes: isOther ? [6, 4] : false, borderRadius: 8 },
+      shape: "custom",
+      size: Math.max(box.w, box.h) / 2,
+      chosen: false,
+      _box: box,
+      _title: iTitle,
+      _subtitle: iSub,
+      _bannerLabel: iSub ? `${iTitle} · ${iSub}` : iTitle,
+      _searchHay: maskIdent
+        ? `${kindLbl} #${i.id}`
+        : `${i.label || ""} ${i.value || ""} ${isOther ? (i.owner_note || "") : ""}`,
       _kind: "identity",
       _id: i.id,
       _identKind: i.kind,
       _other: isOther,
+      _category: "",
+      _degree: d,
+      _hidden: false,
+      ctxRenderer: () => ({ drawNode() {}, nodeDimensions: { width: box.w, height: box.h } }),
     });
   }
 
@@ -2190,9 +2214,13 @@ function buildGraph() {
       id: e.id,
       from: e.from,
       to: e.to,
-      color: { color: edgeNormal, highlight: "#3b82f6", hover: "#3b82f6" },
-      width: 1.5,
+      // 视觉全部自绘：vis 的边只留一个不可见的占位，避免两套线叠在一起
+      color: { color: "rgba(0,0,0,0)", highlight: "rgba(0,0,0,0)", hover: "rgba(0,0,0,0)" },
+      width: 0.1,
+      chosen: false,
+      smooth: { enabled: false },
       _isReuseEdge: false,
+      _hidden: false,
     });
   }
 
@@ -2205,11 +2233,13 @@ function buildGraph() {
           id: `reuse_${grp.group_id}_${ids[i]}_${ids[i + 1]}`,
           from: "a" + ids[i],
           to: "a" + ids[i + 1],
-          color: { color: "#dc2626", highlight: "#ef4444" },
-          dashes: [6, 5],
-          width: 2.3,
+          color: { color: "rgba(0,0,0,0)", highlight: "rgba(0,0,0,0)", hover: "rgba(0,0,0,0)" },
+          width: 0.1,
+          chosen: false,
+          smooth: { enabled: false },
           title: `共用密码风险组 #${grp.group_id}`,
           _isReuseEdge: true,
+          _hidden: false,
         });
       }
     }
@@ -2242,8 +2272,9 @@ function renderGraphControlsState() {
   const banner = $("#graph-focus-banner");
   if (focusNode && nodesDS && nodesDS.get(focusNode)) {
     const n = nodesDS.get(focusNode);
+    const label = n._bannerLabel || n._title || n.label || "";
     banner.hidden = false;
-    banner.innerHTML = `<span>正在聚焦：<strong>${escapeHtml((n.label || "").replace(/\n/g, " · "))}</strong></span><button type="button" class="sm" id="btn-exit-focus">退出聚焦</button>`;
+    banner.innerHTML = `<span>正在聚焦：<strong>${escapeHtml(String(label).replace(/\n/g, " · "))}</strong></span><button type="button" class="sm" id="btn-exit-focus">退出聚焦</button>`;
     $("#btn-exit-focus").onclick = () => toggleFocus(focusNode);
   } else {
     banner.hidden = true;
@@ -2309,49 +2340,172 @@ function startGraphFocalPulse(nodeId) {
   graphPulseRaf = requestAnimationFrame(tick);
 }
 
-/* 取焦点节点的世界坐标几何。dot（账号）必须用 getPositions + size 算圆，
-   因为 vis 的 getBoundingBox 对 dot 会把下方标签一起框进去，直接用会画歪。 */
-function getFocalNodeGeom(nodeId) {
-  if (!network || !nodesDS || !nodeId) return null;
-  const n = nodesDS.get(nodeId);
-  if (!n || n.hidden) return null;
-  if (n.shape === "dot") {
-    let pos = null;
-    try { pos = network.getPositions([nodeId])[nodeId]; } catch (e) { pos = null; }
-    if (!pos) return null;
-    return { kind: "circle", x: pos.x, y: pos.y, r: (n.size || 15) + (n.borderWidth || 2) / 2 };
+/* ---------------- 图谱统一绘制引擎（视觉对齐安卓 GraphCanvas.kt） ----------------
+   职责：把背景（径向聚光 + 世界空间点阵）、连线（微曲贝塞尔 / 反向曲率共用密码 / 端点插座）、
+        三类节点（渐变表面 + 顶部内高光 + 柔影或外晕 + 形状/图标双编码 + 计数角标）与胶囊防重叠标签，
+        连同「当前账号」的外光环与入场脉冲，全部收口到一套 Canvas 自绘管线。
+   设计初心：vis 只当布局与交互内核（力导向、拖拽、缩放、命中、focus/fit），视觉一律自己画——
+        vis 的节点 color/borderWidth 会被搜索高亮、类型筛选、选中态反复覆写，写进节点必被冲掉；
+        统一管线还能让「焦点高亮」天然长在新视觉里，不必维护两套绘制逻辑。
+   数据源与口径：几何只读 nodesDS / network.getPositions / network.getScale / network.canvasToDOM；
+        配色逐值对齐 android/.../ui/graph/GraphCanvas.kt 的 buildPalette / styleOf。
+   上下游：renderGraph 绑定 beforeDrawing（背景）与 afterDrawing（主场景）；
+        graphWeights 由 setGraphWeightTarget 维护，绘制层只读。 */
+function prefsReducedMotion() {
+  return typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+const _graphRgbCache = new Map();
+function hexToRgb(hex) {
+  const key = String(hex || "").trim();
+  const hit = _graphRgbCache.get(key);
+  if (hit) return hit;
+  let h = key.startsWith("#") ? key.slice(1) : key;
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  const v = parseInt(h, 16);
+  const rgb = { r: (v >> 16) & 255, g: (v >> 8) & 255, b: v & 255 };
+  _graphRgbCache.set(key, rgb);
+  return rgb;
+}
+function rgbaStr(hex, alpha) {
+  const c = hexToRgb(hex);
+  const a = Math.max(0, Math.min(1, alpha));
+  return `rgba(${c.r}, ${c.g}, ${c.b}, ${a})`;
+}
+function mixHex(a, b, t) {
+  const ca = hexToRgb(a);
+  const cb = hexToRgb(b);
+  const r = Math.round(ca.r + (cb.r - ca.r) * t);
+  const g = Math.round(ca.g + (cb.g - ca.g) * t);
+  const bl = Math.round(ca.b + (cb.b - ca.b) * t);
+  return "#" + ((1 << 24) + (r << 16) + (g << 8) + bl).toString(16).slice(1);
+}
+
+/* 深浅两套配色：与 GraphCanvas.kt 的 buildPalette 逐值对应 */
+const GRAPH_PALETTES = {
+  light: {
+    dark: false,
+    bgCenter: "#F8FAFC", bgEdge: "#EBF0F7",
+    dot: "#64748B", dotAlpha: 0.16,
+    edgeNeutral: "#94A3B8", edgeNeutralAlpha: 0.59, edgeMidAlpha: 0.50,
+    edgeActive: "#2563EB", edgeActiveGlow: "#2563EB", edgeActiveGlowAlpha: 0.15,
+    reuseEdge: "#DC2626", reuseEdgeAlpha: 0.75,
+    accountFillTop: "#FFFFFF", accountFillBottom: "#E8EFF9",
+    accountInner: "#FFFFFF", accountInnerAlpha: 0.95,
+    accountShadow: "#0F172A", accountShadowAlpha: 0.15,
+    textPrimary: "#1E293B", textSecondary: "#64748B",
+    labelBacking: "#F4F7FB", labelBackingAlpha: 0.88,
+    socketCut: "#F4F7FC",
+    dimNodeAlpha: 0.40, dimEdgeAlpha: 0.12,
+  },
+  dark: {
+    dark: true,
+    bgCenter: "#111827", bgEdge: "#070B14",
+    dot: "#94A3B8", dotAlpha: 0.11,
+    edgeNeutral: "#475569", edgeNeutralAlpha: 0.38, edgeMidAlpha: 0.30,
+    edgeActive: "#60A5FA", edgeActiveGlow: "#3B82F6", edgeActiveGlowAlpha: 0.22,
+    reuseEdge: "#F87171", reuseEdgeAlpha: 0.78,
+    accountFillTop: "#44567A", accountFillBottom: "#26324A",
+    accountInner: "#FFFFFF", accountInnerAlpha: 0.12,
+    accountShadow: "#000000", accountShadowAlpha: 0,
+    textPrimary: "#E2E8F0", textSecondary: "#94A3B8",
+    labelBacking: "#0B111E", labelBackingAlpha: 0.85,
+    socketCut: "#0B1220",
+    dimNodeAlpha: 0.36, dimEdgeAlpha: 0.10,
+  },
+};
+function buildGraphPalette(isDark) {
+  return isDark ? GRAPH_PALETTES.dark : GRAPH_PALETTES.light;
+}
+
+/* 连线身份侧主色：账号走分类色，手机琥珀、邮箱翡翠、他人玫瑰红 */
+function graphIdentityAccent(n, pal) {
+  if (!n) return pal.edgeNeutral;
+  if (n._kind === "account") return catStroke(n._category);
+  if (n._other) return "#F43F5E";
+  if (n._identKind === "phone") return pal.dark ? "#F59E0B" : "#D97706";
+  return pal.dark ? "#10B981" : "#059669";
+}
+
+/* 节点配色：账号按分类色掺渐变；其余三态（手机/邮箱/他人）与安卓同值 */
+function graphNodeStyle(n, pal) {
+  if (n._kind === "account") {
+    const accent = catStroke(n._category);
+    return {
+      fillTop: pal.dark ? mixHex(pal.accountFillTop, accent, 0.10) : "#FFFFFF",
+      fillBottom: pal.dark ? mixHex(pal.accountFillBottom, accent, 0.12) : mixHex(accent, "#FFFFFF", 0.80),
+      border: n._reused ? "#DC2626" : accent,
+      borderAlpha: pal.dark ? 0.85 : 1,
+      inner: pal.accountInner,
+      innerAlpha: pal.accountInnerAlpha,
+      glow: accent,
+      glowAlpha: pal.dark ? 0.14 : 0,
+      shadow: pal.accountShadow,
+      shadowAlpha: pal.accountShadowAlpha,
+      tint: pal.dark ? mixHex(accent, "#FFFFFF", 0.35) : mixHex(accent, "#000000", 0.15),
+    };
   }
-  let bb = null;
-  try { bb = network.getBoundingBox(nodeId); } catch (e) { bb = null; }
-  if (!bb) return null;
+  if (n._other) {
+    return {
+      fillTop: pal.dark ? "#401B23" : "#FFF5F6",
+      fillBottom: pal.dark ? "#291016" : "#FFE4E6",
+      border: pal.dark ? "#F43F5E" : "#E11D48",
+      borderAlpha: 1,
+      inner: "#FFFFFF",
+      innerAlpha: pal.dark ? 0.12 : 0.80,
+      glow: "#F43F5E",
+      glowAlpha: pal.dark ? 0.13 : 0,
+      shadow: "#9F1239",
+      shadowAlpha: pal.dark ? 0 : 0.13,
+      tint: pal.dark ? "#FDA4AF" : "#BE123C",
+    };
+  }
+  if (n._identKind === "phone") {
+    return {
+      fillTop: pal.dark ? "#3A2914" : "#FFFDF2",
+      fillBottom: pal.dark ? "#24190B" : "#FEF3C7",
+      border: pal.dark ? "#F59E0B" : "#D97706",
+      borderAlpha: 1,
+      inner: "#FFFFFF",
+      innerAlpha: pal.dark ? 0.12 : 0.80,
+      glow: "#F59E0B",
+      glowAlpha: pal.dark ? 0.11 : 0,
+      shadow: "#78350F",
+      shadowAlpha: pal.dark ? 0 : 0.13,
+      tint: pal.dark ? "#FCD34D" : "#B45309",
+    };
+  }
   return {
-    kind: n.shape === "ellipse" ? "ellipse" : "box",
-    x: (bb.left + bb.right) / 2,
-    y: (bb.top + bb.bottom) / 2,
-    rx: Math.max(6, (bb.right - bb.left) / 2),
-    ry: Math.max(6, (bb.bottom - bb.top) / 2),
-    corner: 8,
+    fillTop: pal.dark ? "#17392C" : "#F2FDF8",
+    fillBottom: pal.dark ? "#0E231B" : "#D1FAE5",
+    border: pal.dark ? "#10B981" : "#059669",
+    borderAlpha: 1,
+    inner: "#FFFFFF",
+    innerAlpha: pal.dark ? 0.12 : 0.80,
+    glow: "#10B981",
+    glowAlpha: pal.dark ? 0.11 : 0,
+    shadow: "#064E3B",
+    shadowAlpha: pal.dark ? 0 : 0.13,
+    tint: pal.dark ? "#6EE7B7" : "#047857",
   };
 }
 
-function traceFocalShape(ctx, geom, pad) {
-  if (geom.kind === "circle") {
+/* 统一形状路径：圆 / 横胶囊 / 锐角矩形都由它描边，焦点外环与脉冲也复用它，
+   这样光环永远紧贴节点外廓、画在节点外侧，绝不会盖住节点内的首字、图标与角标。 */
+function traceNodeShape(ctx, cx, cy, halfW, halfH, corner, isCircle) {
+  if (isCircle) {
     ctx.beginPath();
-    ctx.arc(geom.x, geom.y, geom.r + pad, 0, Math.PI * 2);
+    ctx.arc(cx, cy, halfW, 0, Math.PI * 2);
     return;
   }
-  if (geom.kind === "ellipse") {
-    ctx.beginPath();
-    ctx.ellipse(geom.x, geom.y, geom.rx + pad, geom.ry + pad, 0, 0, Math.PI * 2);
-    return;
-  }
-  const hw = geom.rx + pad;
-  const hh = geom.ry + pad;
-  const r = Math.max(0, Math.min(geom.corner + pad, hw, hh));
-  const x0 = geom.x - hw;
-  const y0 = geom.y - hh;
-  const x1 = geom.x + hw;
-  const y1 = geom.y + hh;
+  const hw = halfW;
+  const hh = halfH;
+  const r = Math.max(0, Math.min(corner, hw, hh));
+  const x0 = cx - hw;
+  const y0 = cy - hh;
+  const x1 = cx + hw;
+  const y1 = cy + hh;
   ctx.beginPath();
   ctx.moveTo(x0 + r, y0);
   ctx.lineTo(x1 - r, y0);
@@ -2365,37 +2519,750 @@ function traceFocalShape(ctx, geom, pad) {
   ctx.closePath();
 }
 
-function drawGraphFocalHalo(ctx) {
-  if (!graphFocalId || !network || !nodesDS) return;
-  const geom = getFocalNodeGeom(graphFocalId);
-  if (!geom) return;
-  const isDark = state.theme === "dark";
-  const rgb = isDark ? "96, 165, 250" : "37, 99, 235";
-  // 缩放补偿：缩到 500 节点的全局视野时环仍看得见，放大时不会粗成色块
-  const px = 1 / Math.max(0.35, Math.min(1.6, network.getScale() || 1));
+/* 从中心沿 (ux, uy) 方向到边框的距离（世界单位）：圆形精确，圆角矩形按矩形近似 */
+function anchorDistance(box, ux, uy) {
+  const halfW = box.w / 2;
+  const halfH = box.h / 2;
+  if (box.circle) return halfW;
+  const tx = Math.abs(ux) > 1e-4 ? halfW / Math.abs(ux) : Infinity;
+  const ty = Math.abs(uy) > 1e-4 ? halfH / Math.abs(uy) : Infinity;
+  return Math.min(tx, ty);
+}
+
+/* 手机图标：圆角外框 + 底部横条（世界单位 13×17，s 为缩放系数） */
+function drawPhoneGlyph(ctx, cx, cy, s, color) {
+  const w = 13 * s;
+  const h = 17 * s;
+  const left = cx - w / 2;
+  const top = cy - h / 2;
+  const r = 2.6 * s;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.8 * s;
+  ctx.beginPath();
+  ctx.moveTo(left + r, top);
+  ctx.lineTo(left + w - r, top);
+  ctx.quadraticCurveTo(left + w, top, left + w, top + r);
+  ctx.lineTo(left + w, top + h - r);
+  ctx.quadraticCurveTo(left + w, top + h, left + w - r, top + h);
+  ctx.lineTo(left + r, top + h);
+  ctx.quadraticCurveTo(left, top + h, left, top + h - r);
+  ctx.lineTo(left, top + r);
+  ctx.quadraticCurveTo(left, top, left + r, top);
+  ctx.closePath();
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(left + w * 0.28, top + h - 3.4 * s);
+  ctx.lineTo(left + w * 0.72, top + h - 3.4 * s);
+  ctx.stroke();
+}
+
+/* 邮箱图标：矩形外框 + 顶部 V 形折盖（世界单位 16×12） */
+function drawMailGlyph(ctx, cx, cy, s, color) {
+  const w = 16 * s;
+  const h = 12 * s;
+  const left = cx - w / 2;
+  const top = cy - h / 2;
+  const r = 1.8 * s;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.8 * s;
+  ctx.beginPath();
+  ctx.moveTo(left + r, top);
+  ctx.lineTo(left + w - r, top);
+  ctx.quadraticCurveTo(left + w, top, left + w, top + r);
+  ctx.lineTo(left + w, top + h - r);
+  ctx.quadraticCurveTo(left + w, top + h, left + w - r, top + h);
+  ctx.lineTo(left + r, top + h);
+  ctx.quadraticCurveTo(left, top + h, left, top + h - r);
+  ctx.lineTo(left, top + r);
+  ctx.quadraticCurveTo(left, top, left + r, top);
+  ctx.closePath();
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(left + 1.4 * s, top + 1.8 * s);
+  ctx.lineTo(left + w / 2, top + h / 2 + 1.4 * s);
+  ctx.lineTo(left + w - 1.4 * s, top + 1.8 * s);
+  ctx.stroke();
+}
+
+function ellipsizeCtx(ctx, text, maxW) {
+  if (!text) return "";
+  if (ctx.measureText(text).width <= maxW) return text;
+  let cut = text.length;
+  while (cut > 1 && ctx.measureText(text.slice(0, cut) + "…").width > maxW) cut--;
+  return text.slice(0, cut) + "…";
+}
+
+/* 画布尺寸与设备像素比：vis 的 ctx 进来时带着世界变换，本引擎先把它复位到 CSS 像素坐标系 */
+function graphCanvasMetrics(ctx) {
+  const cv = ctx.canvas;
+  const cssW = cv.clientWidth || 0;
+  const cssH = cv.clientHeight || 0;
+  const dpr = cssW > 0 ? (cv.width / cssW) : (window.devicePixelRatio || 1);
+  return { w: cssW, h: cssH, dpr: dpr || 1 };
+}
+
+/* ---- 背基层：屏幕空间径向聚光 + 世界空间点阵（挂在 beforeDrawing） ---- */
+function drawGraphBackdrop(ctx) {
+  if (!network) return;
+  const { w, h, dpr } = graphCanvasMetrics(ctx);
+  if (!w || !h) return;
+  const pal = buildGraphPalette(state.theme === "dark");
   ctx.save();
-  ctx.lineJoin = "round";
-  // 1) 柔和外晕：提示「这里有东西」，但不抢节点本体
-  traceFocalShape(ctx, geom, 6 * px);
-  ctx.strokeStyle = `rgba(${rgb}, ${isDark ? 0.24 : 0.18})`;
-  ctx.lineWidth = 8 * px;
-  ctx.stroke();
-  // 2) 常驻外描边环：一眼可辨的标识
-  traceFocalShape(ctx, geom, 4.5 * px);
-  ctx.strokeStyle = `rgba(${rgb}, ${isDark ? 0.95 : 0.92})`;
-  ctx.lineWidth = 2.4 * px;
-  ctx.stroke();
-  // 3) 入场脉冲：一次性外扩淡出，放完自停
-  if (graphPulseState && graphPulseState.nodeId === graphFocalId) {
-    const t = Math.min(1, (performance.now() - graphPulseState.startMs) / graphPulseState.durationMs);
-    const ease = 1 - Math.pow(1 - t, 3);
-    traceFocalShape(ctx, geom, (3 + 23 * ease) * px);
-    ctx.strokeStyle = `rgba(${rgb}, ${0.72 * (1 - t)})`;
-    ctx.lineWidth = (2.8 - 1.6 * t) * px;
-    ctx.stroke();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const cx = w * 0.5;
+  const cy = h * 0.42;
+  const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.78);
+  g.addColorStop(0, pal.bgCenter);
+  g.addColorStop(1, pal.bgEdge);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+
+  // 点阵随缩放换挡，并在 0.95x→0.55x 之间按 smoothstep 淡出，避免临界点硬闪
+  const zoom = network.getScale() || 1;
+  const fadeT = Math.max(0, Math.min(1, (zoom - 0.55) / 0.40));
+  const lod = fadeT * fadeT * (3 - 2 * fadeT);
+  if (lod > 0.02) {
+    let origin = null;
+    try { origin = network.canvasToDOM({ x: 0, y: 0 }); } catch (e) { origin = null; }
+    if (origin) {
+      let step = 32;
+      while (step * zoom < 38) step *= 2;
+      while (step * zoom > 76) step /= 2;
+      const left = (0 - origin.x) / zoom;
+      const top = (0 - origin.y) / zoom;
+      const right = (w - origin.x) / zoom;
+      const bottom = (h - origin.y) / zoom;
+      const cols = Math.floor((right - left) / step);
+      const rows = Math.floor((bottom - top) / step);
+      // 行列上限：极端缩放下宁可不出点阵，也不让一帧塞进几万个点
+      if (cols <= 130 && rows <= 210) {
+        ctx.fillStyle = rgbaStr(pal.dot, pal.dotAlpha * lod);
+        const r = Math.max(0.9, 1.1);
+        let x = Math.ceil(left / step) * step;
+        while (x <= right) {
+          const sx = origin.x + x * zoom;
+          let y = Math.ceil(top / step) * step;
+          while (y <= bottom) {
+            ctx.beginPath();
+            ctx.arc(sx, origin.y + y * zoom, r, 0, Math.PI * 2);
+            ctx.fill();
+            y += step;
+          }
+          x += step;
+        }
+      }
+    }
   }
   ctx.restore();
 }
+
+/* ---- 缓存：绘制层只读扁平数组，不再每帧遍历 vis.DataSet ---- */
+function rebuildGraphCaches() {
+  graphNodeCache = [];
+  graphNodeMap = new Map();
+  graphEdgeCache = [];
+  if (!nodesDS) return;
+  nodesDS.forEach(n => {
+    if (!n._box || n.hidden) return;
+    graphNodeCache.push(n);
+    graphNodeMap.set(n.id, n);
+  });
+  if (edgesDS) {
+    edgesDS.forEach(e => {
+      if (e.hidden) return;
+      graphEdgeCache.push(e);
+    });
+  }
+}
+
+function syncGraphHiddenFlags() {
+  if (!nodesDS) return;
+  nodesDS.forEach(n => { n._hidden = !!n.hidden; });
+  if (edgesDS) edgesDS.forEach(e => { e._hidden = !!e.hidden; });
+  rebuildGraphCaches();
+  requestGraphRedraw();
+}
+
+/* ---- 退让权重：200–260ms 缓动插值，只在绘制层做，不再批量改 DataSet ---- */
+function stopGraphWeightAnim() {
+  if (graphWeightRaf !== null) {
+    cancelAnimationFrame(graphWeightRaf);
+    graphWeightRaf = null;
+  }
+}
+
+function setGraphWeightTarget(keepSet) {
+  stopGraphWeightAnim();
+  graphFocusedMode = !!keepSet;
+  const target = {};
+  let rising = 0;
+  let falling = 0;
+  for (const n of graphNodeCache) {
+    const v = keepSet ? (keepSet.has(n.id) ? 1 : 0) : 1;
+    target[n.id] = v;
+    const cur = graphWeights[n.id] === undefined ? v : graphWeights[n.id];
+    if (v > cur + 0.01) rising++;
+    else if (v < cur - 0.01) falling++;
+  }
+  if (prefsReducedMotion() || (!rising && !falling)) {
+    graphWeights = target;
+    requestGraphRedraw();
+    return;
+  }
+  const from = Object.assign({}, graphWeights);
+  const duration = (falling > 0 && rising > 0) ? 220 : (falling > 0 ? 260 : 200);
+  const startMs = performance.now();
+  const tick = () => {
+    const t = Math.min(1, (performance.now() - startMs) / duration);
+    const e = t < 0.5 ? (2 * t * t) : (1 - Math.pow(-2 * t + 2, 2) / 2);
+    const next = {};
+    for (const id in target) {
+      const f = from[id] === undefined ? target[id] : from[id];
+      next[id] = f + (target[id] - f) * e;
+    }
+    graphWeights = next;
+    requestGraphRedraw();
+    if (t < 1) {
+      graphWeightRaf = requestAnimationFrame(tick);
+    } else {
+      graphWeightRaf = null;
+      graphWeights = target;
+      requestGraphRedraw();
+    }
+  };
+  graphWeightRaf = requestAnimationFrame(tick);
+}
+
+function graphWeightOf(id) {
+  const v = graphWeights[id];
+  return v === undefined ? 1 : v;
+}
+
+/* ---- 主场景：连线 → 光晕/焦点环 → 主体 → 描边 → 内容 → 标签（挂在 afterDrawing） ---- */
+function drawGraphScene(ctx) {
+  if (!network || !nodesDS || !graphNodeCache.length) return;
+  const { w, h, dpr } = graphCanvasMetrics(ctx);
+  if (!w || !h) return;
+  const pal = buildGraphPalette(state.theme === "dark");
+  const zoom = network.getScale() || 1;
+  const comp = zoom / Math.max(0.65, Math.min(1.6, zoom));
+  const px = 1 / Math.max(0.35, Math.min(1.6, zoom));
+  const textDamp = Math.max(0.78, Math.min(1.30, Math.pow(zoom, 0.65)));
+
+  let positions = {};
+  let origin = null;
+  try {
+    positions = network.getPositions() || {};
+    origin = network.canvasToDOM({ x: 0, y: 0 });
+  } catch (e) {
+    return;
+  }
+  if (!origin) return;
+
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+
+  // 屏幕坐标一次性换算（所有节点，供连线取端点），再挑出视口内的参与绘制
+  const scr = new Map();
+  for (const n of graphNodeCache) {
+    const p = positions[n.id];
+    if (!p) continue;
+    scr.set(n.id, { x: origin.x + p.x * zoom, y: origin.y + p.y * zoom });
+  }
+  const visible = [];
+  for (const n of graphNodeCache) {
+    const s = scr.get(n.id);
+    if (!s) continue;
+    if (s.x < -140 || s.x > w + 140 || s.y < -140 || s.y > h + 140) continue;
+    visible.push({ n, sx: s.x, sy: s.y });
+  }
+  const fastPerf = visible.length > 180;
+
+  // ---- 层 1：连线（按权重升序：退让的先画，高亮的压在上面） ----
+  const plans = [];
+  for (let idx = 0; idx < graphEdgeCache.length; idx++) {
+    const e = graphEdgeCache[idx];
+    const a = graphNodeMap.get(e.from);
+    const b = graphNodeMap.get(e.to);
+    if (!a || !b) continue;
+    const sa = scr.get(e.from);
+    const sb = scr.get(e.to);
+    if (!sa || !sb) continue;
+    // 两端都在同一侧视野外就整条跳过（省掉大量不可见边的路径构造）
+    if ((sa.x < -160 && sb.x < -160) || (sa.x > w + 160 && sb.x > w + 160)
+      || (sa.y < -160 && sb.y < -160) || (sa.y > h + 160 && sb.y > h + 160)) continue;
+    plans.push({
+      e,
+      a,
+      b,
+      sa,
+      sb,
+      w: Math.min(graphWeightOf(e.from), graphWeightOf(e.to)),
+      order: idx,
+    });
+  }
+  plans.sort((p, q) => (p.w - q.w) || (p.order - q.order));
+
+  const sockets = [];
+  for (const p of plans) {
+    const dir = { x: p.sb.x - p.sa.x, y: p.sb.y - p.sa.y };
+    const len = Math.hypot(dir.x, dir.y);
+    if (len < 1) continue;
+    const ux = dir.x / len;
+    const uy = dir.y / len;
+    const gap = 2 * zoom;
+    const ra = anchorDistance(p.a._box, ux, uy) * zoom + gap;
+    const rb = anchorDistance(p.b._box, -ux, -uy) * zoom + gap;
+    const ax = p.sa.x + ux * ra;
+    const ay = p.sa.y + uy * ra;
+    const bx = p.sb.x - ux * rb;
+    const by = p.sb.y - uy * rb;
+    const chx = bx - ax;
+    const chy = by - ay;
+    const chord = Math.hypot(chx, chy);
+    if (chord < 2) continue;
+    const nx = -chy / chord;
+    const ny = chx / chord;
+    const sign = ax <= bx ? 1 : -1;
+    // 共用密码走反向曲率，与普通绑定线一眼分开
+    const curve = p.e._isReuseEdge
+      ? -Math.min(chord * 0.18, 42 * zoom) * sign
+      : Math.min(chord * 0.10, 26 * zoom) * sign;
+    const cxp = (ax + bx) / 2 + nx * curve;
+    const cyp = (ay + by) / 2 + ny * curve;
+
+    const wt = p.w;
+    const hot = graphFocusedMode && wt > 0.6;
+
+    if (wt < 0.35) {
+      // 退让发丝线：只留极淡轮廓
+      ctx.strokeStyle = rgbaStr(p.e._isReuseEdge ? pal.reuseEdge : pal.edgeNeutral, pal.dimEdgeAlpha);
+      ctx.lineWidth = Math.max(1, 1.25 * comp);
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.quadraticCurveTo(cxp, cyp, bx, by);
+      ctx.stroke();
+      continue;
+    }
+
+    if (p.e._isReuseEdge) {
+      ctx.strokeStyle = rgbaStr(pal.reuseEdge, pal.reuseEdgeAlpha * wt);
+      ctx.lineWidth = 1.5 * comp;
+      ctx.setLineDash([4 * zoom, 3.5 * zoom]);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.quadraticCurveTo(cxp, cyp, bx, by);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // 风险锚点：曲线中点的小红点 + 底色切口
+      const mx = ax * 0.25 + cxp * 0.5 + bx * 0.25;
+      const my = ay * 0.25 + cyp * 0.5 + by * 0.25;
+      ctx.beginPath();
+      ctx.arc(mx, my, 3.5 * zoom, 0, Math.PI * 2);
+      ctx.fillStyle = rgbaStr(pal.reuseEdge, 0.9 * wt);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.3 * zoom, 0, Math.PI * 2);
+      ctx.fillStyle = rgbaStr(pal.socketCut, 0.9 * wt);
+      ctx.fill();
+      continue;
+    }
+
+    if (hot) {
+      // 高亮光带 + 实线双遍
+      ctx.strokeStyle = rgbaStr(pal.edgeActiveGlow, pal.edgeActiveGlowAlpha * wt);
+      ctx.lineWidth = 5 * comp;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.quadraticCurveTo(cxp, cyp, bx, by);
+      ctx.stroke();
+      ctx.strokeStyle = rgbaStr(pal.edgeActive, 0.95 * wt);
+      ctx.lineWidth = 2.25 * comp;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.quadraticCurveTo(cxp, cyp, bx, by);
+      ctx.stroke();
+      sockets.push({ x: ax, y: ay, w: wt });
+      sockets.push({ x: bx, y: by, w: wt });
+    } else {
+      // 普通绑定线：身份侧主色 → 中性中段 → 账号端中性灰的三色停靠渐变
+      const identitySide = (p.b._kind === "identity") ? p.b : p.a;
+      const accent = graphIdentityAccent(identitySide, pal);
+      const fromAlpha = graphFocusedMode ? 0.45 : 0.62;
+      const grad = ctx.createLinearGradient(ax, ay, bx, by);
+      const accentFirst = identitySide.id === p.a.id;
+      grad.addColorStop(0, rgbaStr(accentFirst ? accent : pal.edgeNeutral, (accentFirst ? fromAlpha : pal.edgeNeutralAlpha) * wt));
+      grad.addColorStop(0.5, rgbaStr(pal.edgeNeutral, pal.edgeMidAlpha * wt));
+      grad.addColorStop(1, rgbaStr(accentFirst ? pal.edgeNeutral : accent, (accentFirst ? pal.edgeNeutralAlpha : fromAlpha) * wt));
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 1.7 * comp;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.quadraticCurveTo(cxp, cyp, bx, by);
+      ctx.stroke();
+    }
+  }
+
+  // 端点插座：连线插进节点的那一点画实心小圆，衬一圈画布底色做切口
+  for (const s of sockets) {
+    const r = 2.2 * zoom;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, r + 1.3 * zoom, 0, Math.PI * 2);
+    ctx.fillStyle = rgbaStr(pal.socketCut, 0.85 * s.w);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = rgbaStr(pal.edgeActive, 0.95 * s.w);
+    ctx.fill();
+  }
+
+  const ordered = visible.slice().sort((p, q) => graphWeightOf(p.n.id) - graphWeightOf(q.n.id));
+
+  // ---- 层 2：柔影 / 深色外晕 + 统一焦点外光环与一次性脉冲 ----
+  for (const it of ordered) {
+    const n = it.n;
+    const box = n._box;
+    const st = graphNodeStyle(n, pal);
+    const wt = graphWeightOf(n.id);
+    const alpha = pal.dimNodeAlpha + (1 - pal.dimNodeAlpha) * wt;
+    const isSel = n.id === graphFocalId;
+    const grow = isSel ? 1.08 : 0.97 + 0.03 * wt;
+    const halfW = (box.w / 2) * zoom * grow;
+    const halfH = (box.h / 2) * zoom * grow;
+    const half = Math.max(halfW, halfH);
+
+    if (st.glowAlpha > 0.01 && wt > 0.2 && !fastPerf) {
+      const glowR = half + 9 * zoom;
+      const g1 = ctx.createRadialGradient(it.sx, it.sy, 0, it.sx, it.sy, glowR);
+      g1.addColorStop(0, rgbaStr(st.glow, st.glowAlpha * wt));
+      g1.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = g1;
+      ctx.beginPath();
+      ctx.arc(it.sx, it.sy, glowR, 0, Math.PI * 2);
+      ctx.fill();
+      const glow2 = half + 20 * zoom;
+      const g2 = ctx.createRadialGradient(it.sx, it.sy, 0, it.sx, it.sy, glow2);
+      g2.addColorStop(0, rgbaStr(st.glow, st.glowAlpha * 0.45 * wt));
+      g2.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = g2;
+      ctx.beginPath();
+      ctx.arc(it.sx, it.sy, glow2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (st.shadowAlpha > 0.01) {
+      if (fastPerf) {
+        // 大场景只留一层纯色淡影：500 节点下每帧建 500 个径向渐变是最贵的一笔，
+        // 用等半径的实心圆近似柔影，肉眼几乎无差，帧时省一个量级
+        ctx.fillStyle = rgbaStr(st.shadow, st.shadowAlpha * alpha * 0.45);
+        ctx.beginPath();
+        ctx.arc(it.sx, it.sy + 2.5 * zoom, half + 2 * zoom, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // 浅色主题：宽而淡 + 窄而深双层柔影，替代昂贵的模糊
+        const wide = half + 10 * zoom;
+        const g1 = ctx.createRadialGradient(it.sx, it.sy + 3 * zoom, 0, it.sx, it.sy + 3 * zoom, wide);
+        g1.addColorStop(0, rgbaStr(st.shadow, st.shadowAlpha * alpha));
+        g1.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = g1;
+        ctx.beginPath();
+        ctx.arc(it.sx, it.sy + 3 * zoom, wide, 0, Math.PI * 2);
+        ctx.fill();
+        const tight = half + 3 * zoom;
+        const g2 = ctx.createRadialGradient(it.sx, it.sy + 2 * zoom, 0, it.sx, it.sy + 2 * zoom, tight);
+        g2.addColorStop(0, rgbaStr(st.shadow, st.shadowAlpha * 1.2 * alpha));
+        g2.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = g2;
+        ctx.beginPath();
+        ctx.arc(it.sx, it.sy + 2 * zoom, tight, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 当前账号：外晕 + 常驻外描边环 + 一次性入场脉冲，全部画在节点外侧
+    if (isSel) {
+      const rgbFocal = pal.dark ? "#60A5FA" : "#2563EB";
+      ctx.lineWidth = 8 * px;
+      ctx.strokeStyle = rgbaStr(rgbFocal, pal.dark ? 0.24 : 0.18);
+      traceNodeShape(ctx, it.sx, it.sy, halfW + 6 * px, halfH + 6 * px, box.corner * zoom * grow + 6 * px, box.circle);
+      ctx.stroke();
+      ctx.lineWidth = 2.4 * px;
+      ctx.strokeStyle = rgbaStr(rgbFocal, pal.dark ? 0.95 : 0.92);
+      traceNodeShape(ctx, it.sx, it.sy, halfW + 4.5 * px, halfH + 4.5 * px, box.corner * zoom * grow + 4.5 * px, box.circle);
+      ctx.stroke();
+      if (graphPulseState && graphPulseState.nodeId === n.id) {
+        const t = Math.min(1, (performance.now() - graphPulseState.startMs) / graphPulseState.durationMs);
+        const ease = 1 - Math.pow(1 - t, 3);
+        const pad = (3 + 23 * ease) * px;
+        ctx.lineWidth = (2.8 - 1.6 * t) * px;
+        ctx.strokeStyle = rgbaStr(rgbFocal, 0.72 * (1 - t));
+        traceNodeShape(ctx, it.sx, it.sy, halfW + pad, halfH + pad, box.corner * zoom * grow + pad, box.circle);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // ---- 层 3：节点主体（对角渐变 + 顶部内高光） ----
+  for (const it of ordered) {
+    const n = it.n;
+    const box = n._box;
+    const st = graphNodeStyle(n, pal);
+    const wt = graphWeightOf(n.id);
+    const alpha = pal.dimNodeAlpha + (1 - pal.dimNodeAlpha) * wt;
+    const isSel = n.id === graphFocalId;
+    const grow = isSel ? 1.08 : 0.97 + 0.03 * wt;
+    const halfW = (box.w / 2) * zoom * grow;
+    const halfH = (box.h / 2) * zoom * grow;
+
+    const grad = ctx.createLinearGradient(it.sx - halfW, it.sy - halfH, it.sx + halfW, it.sy + halfH);
+    grad.addColorStop(0, rgbaStr(st.fillTop, alpha));
+    grad.addColorStop(1, rgbaStr(st.fillBottom, alpha));
+    ctx.fillStyle = grad;
+    traceNodeShape(ctx, it.sx, it.sy, halfW, halfH, box.corner * zoom * grow, box.circle);
+    ctx.fill();
+
+    // 顶部内高光：只描一圈渐变环，靠左上的亮、右下的透
+    const hlInset = Math.max(1, 1.2 * zoom);
+    const hl = ctx.createLinearGradient(it.sx - halfW * 0.6, it.sy - halfH, it.sx + halfW * 0.4, it.sy + halfH * 0.55);
+    hl.addColorStop(0, rgbaStr(st.inner, st.innerAlpha * alpha));
+    hl.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.strokeStyle = hl;
+    ctx.lineWidth = Math.max(1, 1.4 * comp);
+    traceNodeShape(ctx, it.sx, it.sy, Math.max(1, halfW - hlInset), Math.max(1, halfH - hlInset),
+      Math.max(0, box.corner * zoom * grow - hlInset), box.circle);
+    ctx.stroke();
+  }
+
+  // ---- 层 4：节点描边（单独一遍，保证压在内高光之上） ----
+  for (const it of ordered) {
+    const n = it.n;
+    const box = n._box;
+    const st = graphNodeStyle(n, pal);
+    const wt = graphWeightOf(n.id);
+    const alpha = pal.dimNodeAlpha + (1 - pal.dimNodeAlpha) * wt;
+    const isSel = n.id === graphFocalId;
+    const grow = isSel ? 1.08 : 0.97 + 0.03 * wt;
+    const halfW = (box.w / 2) * zoom * grow;
+    const halfH = (box.h / 2) * zoom * grow;
+    const isHover = n.id === graphHoveredId;
+    const baseW = box.circle ? 1.9 : 2.0;
+    let strokeW = baseW * comp;
+    if (isSel) strokeW = 2.5 * comp;
+    else if (isHover) strokeW = 2.2 * comp;
+    const borderAlpha = (0.45 + (st.borderAlpha - 0.45) * wt) * (wt < 0.5 ? 0.7 : 1);
+
+    if (box.circle && n._kind === "account" && (n._degree || 0) === 0) {
+      // 孤立账号：外圈极细点虚线，一眼看出「没绑身份的孤岛」
+      ctx.setLineDash([2 * zoom, 3 * zoom]);
+      ctx.strokeStyle = rgbaStr(pal.dark ? "#64748B" : "#94A3B8", (pal.dark ? 0.45 : 0.55) * alpha);
+      ctx.lineWidth = Math.max(1, 1 * comp);
+      ctx.beginPath();
+      ctx.arc(it.sx, it.sy, halfW + 3.5 * zoom, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    if (n._other) ctx.setLineDash([5 * zoom, 3.5 * zoom]);
+    else ctx.setLineDash([]);
+    ctx.strokeStyle = rgbaStr(st.border, borderAlpha);
+    ctx.lineWidth = strokeW;
+    traceNodeShape(ctx, it.sx, it.sy, halfW, halfH, box.corner * zoom * grow, box.circle);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // ---- 层 5：节点内容（账号首字 / 手机图标 / 邮箱图标 / 计数角标） ----
+  const glyphFont = `700 ${Math.max(8, 16 * zoom * textDamp).toFixed(1)}px "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif`;
+  const badgeFont = `700 ${Math.max(6.5, 9.5 * zoom * textDamp).toFixed(1)}px "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif`;
+  for (const it of ordered) {
+    const n = it.n;
+    const box = n._box;
+    const st = graphNodeStyle(n, pal);
+    const wt = graphWeightOf(n.id);
+    if (wt < 0.45) continue;
+    const alpha = pal.dimNodeAlpha + (1 - pal.dimNodeAlpha) * wt;
+    const isSel = n.id === graphFocalId;
+    const grow = isSel ? 1.08 : 1;
+    const halfW = (box.w / 2) * zoom * grow;
+    const halfH = (box.h / 2) * zoom * grow;
+
+    if (n._kind === "account") {
+      const ch = (n._title || "").slice(0, 1);
+      if (ch && zoom > 0.42) {
+        ctx.font = glyphFont;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = rgbaStr(st.tint, alpha);
+        ctx.fillText(ch, it.sx, it.sy + 0.5);
+      }
+    } else {
+      const iconColor = rgbaStr(st.tint, alpha);
+      if (n._identKind === "phone") drawPhoneGlyph(ctx, it.sx, it.sy, zoom * grow * 1.18, iconColor);
+      else drawMailGlyph(ctx, it.sx, it.sy, zoom * grow * 1.18, iconColor);
+
+      if ((n._degree || 0) > 0 && zoom > 0.45) {
+        const br = Math.max(4, 8 * zoom * grow);
+        const bcx = it.sx + halfW - br * 0.55;
+        const bcy = it.sy - halfH + br * 0.55;
+        ctx.beginPath();
+        ctx.arc(bcx, bcy, br + 1.2 * zoom, 0, Math.PI * 2);
+        ctx.fillStyle = rgbaStr(pal.socketCut, 0.95 * alpha);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(bcx, bcy, br, 0, Math.PI * 2);
+        ctx.fillStyle = rgbaStr(st.border, alpha);
+        ctx.fill();
+        ctx.font = badgeFont;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = pal.dark ? "#0B1220" : "#FFFFFF";
+        ctx.fillText(String(n._degree), bcx, bcy + 0.3);
+      }
+    }
+  }
+
+  // ---- 层 6：标签（胶囊底托 + 四方位贪心防重叠） ----
+  drawGraphLabels(ctx, visible, pal, zoom, textDamp);
+
+  ctx.restore();
+}
+
+/* 标签层：优先级 焦点 > 关联高亮 > 身份枢纽 > 有连接账号 > 孤立账号；
+   四方位全撞时只强显焦点与身份节点，其余在未放大时宁可不画，绝不把字叠成一团。 */
+function drawGraphLabels(ctx, visible, pal, zoom, textDamp) {
+  if (zoom < 0.36 || !visible.length) return;
+  const fontPx = 12.4 * Math.max(0.80, Math.min(1.25, 0.78 + 0.22 * zoom));
+  ctx.font = `500 ${fontPx.toFixed(1)}px "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  const occupied = [];
+  const halfMap = new Map();
+  for (const it of visible) {
+    const box = it.n._box;
+    const grow = it.n.id === graphFocalId ? 1.08 : 1;
+    const hw = (box.w / 2) * zoom * grow;
+    const hh = (box.h / 2) * zoom * grow;
+    halfMap.set(it.n.id, [hw, hh]);
+    occupied.push({ x0: it.sx - hw, y0: it.sy - hh, x1: it.sx + hw, y1: it.sy + hh });
+  }
+
+  const rank = n => {
+    if (n.id === graphFocalId) return 0;
+    if (graphWeightOf(n.id) > 0.99) return 1;
+    if (n._kind === "identity") return 2;
+    if ((n._degree || 0) > 0) return 3;
+    return 4;
+  };
+  const ordered = visible.slice().sort((a, b) => {
+    const d = rank(a.n) - rank(b.n);
+    return d !== 0 ? d : (b.n._degree || 0) - (a.n._degree || 0);
+  });
+
+  const padH = 5 * zoom;
+  const padV = 1.5 * zoom;
+  const gap = 9 * zoom;
+  const maxW = Math.max(70, 150 * zoom);
+
+  for (const it of ordered) {
+    const n = it.n;
+    const text = n._title || "";
+    if (!text) continue;
+    const wt = graphWeightOf(n.id);
+    const shown = ellipsizeCtx(ctx, text, maxW);
+    const tw = ctx.measureText(shown).width;
+    const th = fontPx * 1.25;
+    const hw = (halfMap.get(n.id) || [0, 0])[0];
+    const hh = (halfMap.get(n.id) || [0, 0])[1];
+    const bw = tw + padH * 2;
+    const bh = th + padV * 2;
+
+    const cands = [
+      { x: it.sx, y: it.sy + hh + gap + bh / 2 },
+      { x: it.sx, y: it.sy - hh - gap - bh / 2 },
+      { x: it.sx + hw + gap + bw / 2, y: it.sy },
+      { x: it.sx - hw - gap - bw / 2, y: it.sy },
+    ];
+    let placed = null;
+    for (const c of cands) {
+      const r = { x0: c.x - bw / 2, y0: c.y - bh / 2, x1: c.x + bw / 2, y1: c.y + bh / 2 };
+      let clash = false;
+      for (const o of occupied) {
+        if (r.x0 < o.x1 && r.x1 > o.x0 && r.y0 < o.y1 && r.y1 > o.y0) { clash = true; break; }
+      }
+      if (!clash) { placed = r; break; }
+    }
+    if (!placed) {
+      const mustShow = n._kind === "identity" || n.id === graphFocalId;
+      if (!mustShow && zoom < 1.05) continue;
+      const c = cands[0];
+      placed = { x0: c.x - bw / 2, y0: c.y - bh / 2, x1: c.x + bw / 2, y1: c.y + bh / 2 };
+    }
+    occupied.push(placed);
+
+    const alpha = pal.dimNodeAlpha + (1 - pal.dimNodeAlpha) * wt;
+    // 胶囊底托：干净隔断穿过文字背后的连线
+    ctx.fillStyle = rgbaStr(pal.labelBacking, pal.labelBackingAlpha * alpha);
+    const rr = Math.max(2, 4 * zoom);
+    const cx0 = placed.x0;
+    const cy0 = placed.y0;
+    const cw = placed.x1 - placed.x0;
+    const ch = placed.y1 - placed.y0;
+    ctx.beginPath();
+    ctx.moveTo(cx0 + rr, cy0);
+    ctx.lineTo(cx0 + cw - rr, cy0);
+    ctx.quadraticCurveTo(cx0 + cw, cy0, cx0 + cw, cy0 + rr);
+    ctx.lineTo(cx0 + cw, cy0 + ch - rr);
+    ctx.quadraticCurveTo(cx0 + cw, cy0 + ch, cx0 + cw - rr, cy0 + ch);
+    ctx.lineTo(cx0 + rr, cy0 + ch);
+    ctx.quadraticCurveTo(cx0, cy0 + ch, cx0, cy0 + ch - rr);
+    ctx.lineTo(cx0, cy0 + rr);
+    ctx.quadraticCurveTo(cx0, cy0, cx0 + rr, cy0);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = rgbaStr(pal.textPrimary, alpha);
+    ctx.fillText(shown, (placed.x0 + placed.x1) / 2, (placed.y0 + placed.y1) / 2 + 0.4);
+
+    // 副标题：聚焦时强显，否则放大到适配倍率 1.45 才淡入，避免默认视野堆满字
+    const subThreshold = graphFitZoom * 1.45;
+    const forcedSub = graphFocusedMode && wt > 0.99;
+    if ((forcedSub || zoom > subThreshold) && n._subtitle) {
+      const fade = forcedSub ? 1 : Math.max(0, Math.min(1, (zoom - subThreshold) / (subThreshold * 0.15)));
+      // 先切副标题字号再量宽：底托宽度必须按副标题自己的字号算，否则会短一截
+      const mainFont = ctx.font;
+      ctx.font = `500 ${(fontPx * 0.72).toFixed(1)}px "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif`;
+      const sub = ellipsizeCtx(ctx, n._subtitle, maxW * 1.2);
+      const sw = ctx.measureText(sub).width;
+      const sh = fontPx * 0.72 * 1.25;
+      const subY = placed.y1 + gap * 0.35 + sh / 2;
+      ctx.fillStyle = rgbaStr(pal.labelBacking, pal.labelBackingAlpha * alpha * fade);
+      const sr = Math.max(2, 3.4 * zoom);
+      const sx0 = (placed.x0 + placed.x1) / 2 - sw / 2 - padH;
+      const sy0 = subY - sh / 2 - padV;
+      const swFull = sw + padH * 2;
+      const shFull = sh + padV * 2;
+      ctx.beginPath();
+      ctx.moveTo(sx0 + sr, sy0);
+      ctx.lineTo(sx0 + swFull - sr, sy0);
+      ctx.quadraticCurveTo(sx0 + swFull, sy0, sx0 + swFull, sy0 + sr);
+      ctx.lineTo(sx0 + swFull, sy0 + shFull - sr);
+      ctx.quadraticCurveTo(sx0 + swFull, sy0 + shFull, sx0 + swFull - sr, sy0 + shFull);
+      ctx.lineTo(sx0 + sr, sy0 + shFull);
+      ctx.quadraticCurveTo(sx0, sy0 + shFull, sx0, sy0 + shFull - sr);
+      ctx.lineTo(sx0, sy0 + sr);
+      ctx.quadraticCurveTo(sx0, sy0, sx0 + sr, sy0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = rgbaStr(pal.textSecondary, alpha * fade);
+      ctx.fillText(sub, (placed.x0 + placed.x1) / 2, subY + 0.4);
+      ctx.font = mainFont;
+    }
+  }
+}
+
 
 /* 控件栏（上）、图例与提示（下）、筛选胶囊（左右）占住的安全内框。
    顶部必须按 DOM 实测：窄屏加右侧抽屉时胶囊会折成三行，写死 98px 会让节点钻进按钮底下。 */
@@ -2516,6 +3383,7 @@ function consumePendingGraphLocate() {
     nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: false })));
     edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
     renderGraphControlsState();
+    syncGraphHiddenFlags();
   }
   graphFocalId = nodeId;
   network.selectNodes([nodeId]);
@@ -2539,6 +3407,11 @@ function renderGraph() {
 
   _graphSig = sig;
   stopGraphFocalPulse();
+  stopGraphWeightAnim();
+  graphWeights = {};
+  graphFocusedMode = false;
+  graphHoveredId = null;
+  graphFitZoom = 1;
   if (network) { network.destroy(); network = null; }
   focusNode = null;
   graphStabilized = false;
@@ -2562,8 +3435,10 @@ function renderGraph() {
     },
     interaction: { hover: true, tooltipDelay: 180 },
     nodes: { borderWidthSelected: 3 },
-    edges: { smooth: { type: "continuous", roundness: 0.15 } },
+    // 连线也全自绘：vis 的 smooth 会把端点算成自己的曲线，与自绘贝塞尔对不上
+    edges: { smooth: { enabled: false } },
   });
+  rebuildGraphCaches();
 
   // 焦点环：拿到节点集合后再校验一次，重建图谱后旧焦点不残留
   if (graphPendingLocate) {
@@ -2572,7 +3447,21 @@ function renderGraph() {
     graphFocalId = null;
   }
 
-  network.on("beforeDrawing", ctx => drawGraphFocalHalo(ctx));
+  // 背景挂 beforeDrawing（先于节点），主场景挂 afterDrawing（后于节点，压住一切）；
+  // 两者进来时 ctx 带着 vis 的世界变换，引擎内部会自行复位到 CSS 像素坐标系。
+  network.on("beforeDrawing", ctx => drawGraphBackdrop(ctx));
+  network.on("afterDrawing", ctx => drawGraphScene(ctx));
+
+  network.on("hoverNode", p => {
+    if (graphHoveredId === p.node) return;
+    graphHoveredId = p.node;
+    requestGraphRedraw();
+  });
+  network.on("blurNode", () => {
+    if (graphHoveredId === null) return;
+    graphHoveredId = null;
+    requestGraphRedraw();
+  });
 
   network.on("zoom", () => {
     graphUserTransformed = true;
@@ -2615,6 +3504,8 @@ function renderGraph() {
     if (graphPendingLocate) {
       // 有定位请求就别 fit——fit 会把刚摆好的焦点又冲掉
       consumePendingGraphLocate();
+      // 定位入场缩放上界是 0.72（见 computeInitialFocalScale），副标题阈值以此为基准
+      graphFitZoom = 0.72;
       return;
     }
     network.fit({ animation: false });
@@ -2624,6 +3515,7 @@ function renderGraph() {
     if (Math.abs(clamped - sc) > 0.01) {
       network.moveTo({ position: network.getViewPosition(), scale: clamped, animation: false });
     }
+    graphFitZoom = clamped;
     applyGraphFilterOrHighlight();
   });
 }
@@ -2693,6 +3585,9 @@ function toggleFocus(nodeId) {
     focusNode = null;
     nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: false })));
     edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
+    syncGraphHiddenFlags();
+    // 退出隔离后回到当前筛选/选中态，而不是一律全亮（否则筛选被悄悄取消）
+    applyGraphFilterOrHighlight();
   } else {
     focusNode = nodeId;
     const keep = neighborsOf(nodeId, state.graphHops);
@@ -2701,36 +3596,23 @@ function toggleFocus(nodeId) {
       const e = edgesDS.get(id);
       return { id, hidden: !(keep.has(e.from) && keep.has(e.to)) };
     }));
+    syncGraphHiddenFlags();
+    // 隔离出的子图必须全亮：清掉进入前那次选中留下的退让权重
+    setGraphWeightTarget(null);
   }
   renderGraphControlsState();
   network.fit({ animation: { duration: 350 } });
+  network.once("animationFinished", () => {
+    if (network) graphFitZoom = network.getScale() || 1;
+  });
 }
 
+/* 退让不再批量改 DataSet：只把「谁该亮」交给绘制层，由权重插值做 200–260ms 过渡。
+   旧实现每次筛选都要 nodesDS.update + edgesDS.update 全量重写 500 条记录，
+   既触发 vis 重排重绘，又会把自绘引擎读的 color/width 冲掉。 */
 function applyDim(keep) {
   if (!nodesDS) return;
-  const isDark = state.theme === "dark";
-  const activeFont = isDark ? "#eef1f7" : "#16181f";
-  const dimFont = isDark ? "#64748b" : "#c6cbd6";
-  const dimEdge = isDark ? "#232c3d" : "#eef0f5";
-
-  nodesDS.update(nodesDS.getIds().map(id => {
-    const n = nodesDS.get(id);
-    return keep.has(id)
-      ? { id, opacity: 1, font: { ...(n.font || {}), color: activeFont } }
-      : { id, opacity: isDark ? 0.28 : 0.16, font: { ...(n.font || {}), color: dimFont } };
-  }));
-  edgesDS.update(edgesDS.getIds().map(eid => {
-    const e = edgesDS.get(eid);
-    const on = keep.has(e.from) && keep.has(e.to);
-    if (e._isReuseEdge) {
-      return { id: eid, color: on ? { color: "#dc2626" } : { color: dimEdge }, width: on ? 2.4 : 1 };
-    }
-    return {
-      id: eid,
-      color: on ? { color: "#3b82f6", highlight: "#3b82f6" } : { color: dimEdge, highlight: dimEdge },
-      width: on ? 2.1 : 1,
-    };
-  }));
+  setGraphWeightTarget(keep);
 }
 
 function highlightByQuery() {
@@ -2739,6 +3621,7 @@ function highlightByQuery() {
   if (!q) {
     nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: false, opacity: 1 })));
     edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
+    syncGraphHiddenFlags();
     applyGraphFilterOrHighlight();
     return;
   }
@@ -2746,7 +3629,8 @@ function highlightByQuery() {
   const matched = new Set();
   nodesDS.getIds().forEach(id => {
     const n = nodesDS.get(id);
-    const hay = [n.label, n.title].filter(Boolean).join(" ").toLowerCase();
+    // label 已清空（视觉自绘），搜索串走 _searchHay：已按隐私遮蔽口径裁剪
+    const hay = [n._searchHay, n.title].filter(Boolean).join(" ").toLowerCase();
     if (hay.includes(q)) matched.add(id);
   });
   matched.forEach(id => {
@@ -2759,6 +3643,8 @@ function highlightByQuery() {
   if (!matched.size) {
     nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: false, opacity: 1 })));
     edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
+    syncGraphHiddenFlags();
+    setGraphWeightTarget(null);
     return;
   }
   // 搜索筛选也不许把当前账号藏掉：它是「我此刻站在哪」的锚点
@@ -2768,24 +3654,17 @@ function highlightByQuery() {
     const e = edgesDS.get(id);
     return { id, hidden: !(keep.has(e.from) && keep.has(e.to)) };
   }));
+  syncGraphHiddenFlags();
+  setGraphWeightTarget(null);
   network.fit({ animation: { duration: 350 } });
+  network.once("animationFinished", () => {
+    if (network) graphFitZoom = network.getScale() || 1;
+  });
 }
 
 function resetHighlight() {
   if (!nodesDS) return;
-  const isDark = state.theme === "dark";
-  const fontColor = isDark ? "#eef1f7" : "#16181f";
-  const edgeNormal = isDark ? "#354159" : "#cfd6e4";
-  nodesDS.update(nodesDS.getIds().map(id => {
-    const n = nodesDS.get(id);
-    return { id, opacity: 1, font: { ...(n.font || {}), color: fontColor } };
-  }));
-  edgesDS.update(edgesDS.getIds().map(id => {
-    const e = edgesDS.get(id);
-    return e._isReuseEdge
-      ? { id, color: { color: "#dc2626" }, width: 2.3 }
-      : { id, color: { color: edgeNormal, highlight: "#3b82f6" }, width: 1.5 };
-  }));
+  setGraphWeightTarget(null);
 }
 
 /* 当前账号定位入口：从账号详情 / 列表「看关系」进来走这里。
@@ -5462,11 +6341,18 @@ document.querySelectorAll("[data-gfilter]").forEach(b => {
 $("#btn-graph-fit").onclick = () => {
   graphUserTransformed = false;
   graphUserScale = null;
-  if (network) network.fit({ animation: { duration: 350 } });
+  if (network) {
+    network.fit({ animation: { duration: 350 } });
+    // 副标题的淡入阈值以「适配倍率」为基准，必须等动画落地后再记，否则记到的是过程值
+    network.once("animationFinished", () => {
+      if (network) graphFitZoom = network.getScale() || 1;
+    });
+  }
 };
 $("#btn-graph-relayout").onclick = () => {
   graphUserTransformed = false;
   graphUserScale = null;
+  graphFitZoom = 1;
   _graphSig = "";
   renderGraph();
 };
