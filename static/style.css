@@ -624,6 +624,11 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   position: relative;
   overflow: hidden;
   background: var(--bg-app);
+  /* 必须钉在第 3 行（1fr）：workspace 是「顶栏 / 可选横幅 / 主区」三行栅格，
+     而解锁横幅默认 hidden 不占行，主区会被自动排到第 2 行（auto）→ 高度塌成 0，
+     图谱画布只能靠 canvas 自身撑高，vis 每次 setSize 又把高度按比例算进 scale（实测越滚越大）。 */
+  grid-row: 3;
+  min-height: 0;
 }
 .view { height: 100%; overflow-y: auto; padding: 18px 22px 48px; }
 #view-graph { padding: 0; overflow: hidden; }
@@ -819,7 +824,11 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   background-image: radial-gradient(var(--graph-dot) 1.2px, transparent 1.2px);
   background-size: 22px 22px;
 }
-#graph { width: 100%; height: 100%; }
+/* 图谱画布必须绝对铺满：vis 的 canvas 默认是 inline 元素，放在普通流里会带上
+   行盒基线（高度每次 setSize 多出几像素），vis 每次 setSize 又按新旧高度比重算 scale，
+   连续重绘就会把缩放比一帧帧放大。改成绝对定位 + canvas:block 后尺寸才稳定。 */
+#graph { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; }
+#graph canvas { display: block; }
 .graph-controls {
   position: absolute;
   top: 14px;

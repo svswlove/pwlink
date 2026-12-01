@@ -109,6 +109,17 @@ let nodesDS = null;
 let edgesDS = null;
 let focusNode = null;
 let _graphSig = "";
+/* 图谱焦点（「从某个账号进来，那个账号必须一眼找得到」）的单一真源。
+   设计初心：把「谁是当前账号」从 state.sel 里拆出来单独记，避免详情抽屉、
+   搜索高亮、类型筛选三套逻辑各猜一次，换账号时旧高亮残留就是这么来的。
+   下面几个量全部只在图谱段内读写，不参与任何数据契约。 */
+let graphFocalId = null;          // 当前焦点节点 id（"a12" / "i5"），null 表示无焦点
+let graphStabilized = false;       // 当前 vis.Network 是否已完成首次力导向稳定
+let graphUserTransformed = false;  // 用户是否手动平移/缩放过当前视口（是则只做微调）
+let graphUserScale = null;         // 用户手动缩放后的真实比例（切视图会触发 setSize 篡改，以此为准）
+let graphPendingLocate = null;     // 待消费的定位请求 { nodeId, pulse }
+let graphPulseState = null;        // 一次性入场脉冲 { nodeId, startMs, durationMs }
+let graphPulseRaf = null;
 let keyfileData = null;
 let unlockKeyfileData = null;
 let initWordCount = 4;
@@ -722,6 +733,12 @@ function lockUI(fromSync = false) {
   closeContextMenu();
   renderBatchBar();
   focusNode = null;
+  graphFocalId = null;
+  graphStabilized = false;
+  graphUserTransformed = false;
+  graphUserScale = null;
+  graphPendingLocate = null;
+  stopGraphFocalPulse();
   _graphSig = "";
   if (network) { network.destroy(); network = null; }
   $("#detail").hidden = true;
@@ -2233,6 +2250,248 @@ function renderGraphControlsState() {
   }
 }
 
+/* ---------------- 图谱焦点高亮：当前账号在外侧加环 + 入场脉冲 + 摆到视口合适处 ----------------
+   职责：解析「当前账号」对应的 vis 节点 id；在节点外侧自绘光环与一次性脉冲；把焦点节点摆进视口。
+   设计初心：光环走 beforeDrawing 自绘，不写节点 color/borderWidth——那几个字段被搜索高亮、
+        类型筛选、选中态三处反复覆写，写进节点必被冲掉；且 beforeDrawing 先于节点与标签绘制，
+        物理上不可能盖住节点内文案与角标。脉冲只放一次（约 0.9 秒）后自停，不做常驻闪烁。
+   数据源与口径：几何只从 nodesDS / network.getPositions / getBoundingBox 读取，不改任何节点字段；
+        配色对齐安卓端 edgeActive（浅色 #2563eb / 深色 #60a5fa）。
+   上下游：locateInGraph、图谱点击、详情抽屉联动都只设 graphPendingLocate，由本段统一消费。 */
+function resolveGraphNodeId(type, id) {
+  const { identToAcc } = computeMergedEmailMap();
+  if (type === "identity" && identToAcc[id]) return "a" + identToAcc[id];
+  return (type === "account" ? "a" : "i") + id;
+}
+
+function stopGraphFocalPulse() {
+  if (graphPulseRaf !== null) {
+    cancelAnimationFrame(graphPulseRaf);
+    graphPulseRaf = null;
+  }
+  graphPulseState = null;
+}
+
+/* 只请求重绘一帧，不走 network.redraw()。
+   原因（实测踩过）：vis 的 redraw() 会先 emit("setSize")，而 setSize → _setCameraState
+   会按新旧画布尺寸比重算 scale；脉冲每帧 redraw 一次，scale 就会被连乘放大（实测 53 帧
+   从 1.05 涨到 6.58，节点被炸成大圆、标签挤出视口）。 */
+function requestGraphRedraw() {
+  if (!network) return;
+  if (network.body && network.body.emitter) {
+    network.body.emitter.emit("_requestRedraw");
+  } else {
+    network.redraw();
+  }
+}
+
+function startGraphFocalPulse(nodeId) {
+  stopGraphFocalPulse();
+  if (!network || !nodeId) return;
+  const reduce = typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduce) { requestGraphRedraw(); return; }
+  graphPulseState = { nodeId, startMs: performance.now(), durationMs: 880 };
+  const tick = () => {
+    if (!network || !graphPulseState || graphPulseState.nodeId !== nodeId) {
+      graphPulseRaf = null;
+      return;
+    }
+    const done = performance.now() - graphPulseState.startMs >= graphPulseState.durationMs;
+    requestGraphRedraw();
+    if (done) {
+      graphPulseState = null;
+      graphPulseRaf = null;
+      return;
+    }
+    graphPulseRaf = requestAnimationFrame(tick);
+  };
+  graphPulseRaf = requestAnimationFrame(tick);
+}
+
+/* 取焦点节点的世界坐标几何。dot（账号）必须用 getPositions + size 算圆，
+   因为 vis 的 getBoundingBox 对 dot 会把下方标签一起框进去，直接用会画歪。 */
+function getFocalNodeGeom(nodeId) {
+  if (!network || !nodesDS || !nodeId) return null;
+  const n = nodesDS.get(nodeId);
+  if (!n || n.hidden) return null;
+  if (n.shape === "dot") {
+    let pos = null;
+    try { pos = network.getPositions([nodeId])[nodeId]; } catch (e) { pos = null; }
+    if (!pos) return null;
+    return { kind: "circle", x: pos.x, y: pos.y, r: (n.size || 15) + (n.borderWidth || 2) / 2 };
+  }
+  let bb = null;
+  try { bb = network.getBoundingBox(nodeId); } catch (e) { bb = null; }
+  if (!bb) return null;
+  return {
+    kind: n.shape === "ellipse" ? "ellipse" : "box",
+    x: (bb.left + bb.right) / 2,
+    y: (bb.top + bb.bottom) / 2,
+    rx: Math.max(6, (bb.right - bb.left) / 2),
+    ry: Math.max(6, (bb.bottom - bb.top) / 2),
+    corner: 8,
+  };
+}
+
+function traceFocalShape(ctx, geom, pad) {
+  if (geom.kind === "circle") {
+    ctx.beginPath();
+    ctx.arc(geom.x, geom.y, geom.r + pad, 0, Math.PI * 2);
+    return;
+  }
+  if (geom.kind === "ellipse") {
+    ctx.beginPath();
+    ctx.ellipse(geom.x, geom.y, geom.rx + pad, geom.ry + pad, 0, 0, Math.PI * 2);
+    return;
+  }
+  const hw = geom.rx + pad;
+  const hh = geom.ry + pad;
+  const r = Math.max(0, Math.min(geom.corner + pad, hw, hh));
+  const x0 = geom.x - hw;
+  const y0 = geom.y - hh;
+  const x1 = geom.x + hw;
+  const y1 = geom.y + hh;
+  ctx.beginPath();
+  ctx.moveTo(x0 + r, y0);
+  ctx.lineTo(x1 - r, y0);
+  ctx.quadraticCurveTo(x1, y0, x1, y0 + r);
+  ctx.lineTo(x1, y1 - r);
+  ctx.quadraticCurveTo(x1, y1, x1 - r, y1);
+  ctx.lineTo(x0 + r, y1);
+  ctx.quadraticCurveTo(x0, y1, x0, y1 - r);
+  ctx.lineTo(x0, y0 + r);
+  ctx.quadraticCurveTo(x0, y0, x0 + r, y0);
+  ctx.closePath();
+}
+
+function drawGraphFocalHalo(ctx) {
+  if (!graphFocalId || !network || !nodesDS) return;
+  const geom = getFocalNodeGeom(graphFocalId);
+  if (!geom) return;
+  const isDark = state.theme === "dark";
+  const rgb = isDark ? "96, 165, 250" : "37, 99, 235";
+  // 缩放补偿：缩到 500 节点的全局视野时环仍看得见，放大时不会粗成色块
+  const px = 1 / Math.max(0.35, Math.min(1.6, network.getScale() || 1));
+  ctx.save();
+  ctx.lineJoin = "round";
+  // 1) 柔和外晕：提示「这里有东西」，但不抢节点本体
+  traceFocalShape(ctx, geom, 6 * px);
+  ctx.strokeStyle = `rgba(${rgb}, ${isDark ? 0.24 : 0.18})`;
+  ctx.lineWidth = 8 * px;
+  ctx.stroke();
+  // 2) 常驻外描边环：一眼可辨的标识
+  traceFocalShape(ctx, geom, 4.5 * px);
+  ctx.strokeStyle = `rgba(${rgb}, ${isDark ? 0.95 : 0.92})`;
+  ctx.lineWidth = 2.4 * px;
+  ctx.stroke();
+  // 3) 入场脉冲：一次性外扩淡出，放完自停
+  if (graphPulseState && graphPulseState.nodeId === graphFocalId) {
+    const t = Math.min(1, (performance.now() - graphPulseState.startMs) / graphPulseState.durationMs);
+    const ease = 1 - Math.pow(1 - t, 3);
+    traceFocalShape(ctx, geom, (3 + 23 * ease) * px);
+    ctx.strokeStyle = `rgba(${rgb}, ${0.72 * (1 - t)})`;
+    ctx.lineWidth = (2.8 - 1.6 * t) * px;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* 控件栏（上）、图例与提示（下）、筛选胶囊（左右）占住的安全内框。
+   顶部必须按 DOM 实测：窄屏加右侧抽屉时胶囊会折成三行，写死 98px 会让节点钻进按钮底下。 */
+function graphSafeInsets(w, h) {
+  let ctrlBottom = 64;
+  const view = $("#view-graph");
+  if (view) {
+    const ctrl = view.querySelector(".graph-controls");
+    if (ctrl) ctrlBottom = Math.max(ctrlBottom, ctrl.offsetTop + ctrl.offsetHeight);
+    const banner = $("#graph-focus-banner");
+    if (banner && !banner.hidden) ctrlBottom = Math.max(ctrlBottom, banner.offsetTop + banner.offsetHeight);
+  }
+  // 底部：图例/提示条约 40px，再给节点下方两行标签留 54px
+  const sidePad = Math.min(72, w * 0.12);
+  return {
+    left: sidePad,
+    right: w - sidePad,
+    top: Math.min(h * 0.45, ctrlBottom + 28),
+    bottom: Math.max(h * 0.55, h - 94),
+  };
+}
+
+function positionViewportForFocal(nodeId) {
+  if (!network || !nodesDS) return;
+  const el = $("#graph");
+  if (!el) return;
+  // 从隐藏视图切回、或 #detail 展开/收起后，先把画布尺寸对齐当前 DOM，
+  // 否则会按旧尺寸算偏移，节点被摆到错的位置。
+  try { network.setSize("100%", "100%"); } catch (e) {}
+  const w = el.clientWidth;
+  const h = el.clientHeight;
+  if (!w || !h) return;
+  const pos = (network.getPositions([nodeId]) || {})[nodeId];
+  if (!pos) return;
+  const s = graphSafeInsets(w, h);
+
+  if (!graphUserTransformed) {
+    // 首次进入：放到无遮挡区的中上位置（offset 是画布像素位移，负值 = 节点上移）
+    const targetY = s.top + (s.bottom - s.top) * 0.44;
+    const offsetY = Math.round(targetY - h * 0.5);
+    network.focus(nodeId, {
+      scale: 1.05,
+      offset: { x: 0, y: offsetY },
+      animation: { duration: 350, easingFunction: "easeInOutQuad" },
+    });
+    return;
+  }
+
+  // 已有手动平移/缩放：以用户手动操作时的比例为准，先修掉 setSize 造成的比例漂移
+  const wantScale = (graphUserScale && graphUserScale > 0) ? graphUserScale : (network.getScale() || 1);
+  if (Math.abs((network.getScale() || 1) - wantScale) > 0.005) {
+    network.moveTo({ position: network.getViewPosition(), scale: wantScale, animation: false });
+  }
+  const view = network.getViewPosition();
+  const dom = network.canvasToDOM({ x: pos.x, y: pos.y });
+  const cushionX = Math.min(36, w * 0.05);
+  const cushionY = Math.min(28, h * 0.04);
+  const loX = Math.min(s.left + cushionX, s.right - cushionX);
+  const hiX = Math.max(s.left + cushionX, s.right - cushionX);
+  const loY = Math.min(s.top + cushionY, s.bottom - cushionY);
+  const hiY = Math.max(s.top + cushionY, s.bottom - cushionY);
+  const targetX = Math.min(Math.max(dom.x, loX), hiX);
+  const targetY = Math.min(Math.max(dom.y, loY), hiY);
+  if (Math.abs(targetX - dom.x) < 1 && Math.abs(targetY - dom.y) < 1) {
+    requestGraphRedraw();
+    return;
+  }
+  network.moveTo({
+    position: { x: view.x + (dom.x - targetX) / wantScale, y: view.y + (dom.y - targetY) / wantScale },
+    scale: wantScale,
+    animation: { duration: 280, easingFunction: "easeInOutQuad" },
+  });
+}
+
+/* 消费一次定位请求。力导向没稳定前不消费——那时节点坐标还在乱跑，focus 会被后续 fit 覆盖。 */
+function consumePendingGraphLocate() {
+  if (!network || !nodesDS || !graphStabilized || !graphPendingLocate) return;
+  const { nodeId, pulse } = graphPendingLocate;
+  graphPendingLocate = null;
+  const n = nodesDS.get(nodeId);
+  if (!n) return;
+  // 双击聚焦的子图隔离里目标被藏起来时先退出隔离，否则「定位到看不见的节点」
+  if (n.hidden && focusNode) {
+    focusNode = null;
+    nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: false })));
+    edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
+    renderGraphControlsState();
+  }
+  graphFocalId = nodeId;
+  network.selectNodes([nodeId]);
+  applyGraphFilterOrHighlight();
+  positionViewportForFocal(nodeId);
+  if (pulse) startGraphFocalPulse(nodeId);
+  else requestGraphRedraw();
+}
+
 function renderGraph() {
   renderGraphControlsState();
   const el = $("#graph");
@@ -2240,13 +2499,18 @@ function renderGraph() {
   const sig = state.theme + "|" + (state.privacyMask ? "1" : "0") + "|" + JSON.stringify(state.maskFields) + "|" + state.graphFilter + "|" + data.nodes.map(n => n.id).join(",") + "|" + data.edges.map(e => e.id).join(",");
 
   if (network && sig === _graphSig) {
+    if (!graphFocalId && state.sel) graphFocalId = resolveGraphNodeId(state.sel.type, state.sel.id);
     applyGraphFilterOrHighlight();
     return;
   }
 
   _graphSig = sig;
+  stopGraphFocalPulse();
   if (network) { network.destroy(); network = null; }
   focusNode = null;
+  graphStabilized = false;
+  graphUserTransformed = false;
+  graphUserScale = null;
 
   nodesDS = new vis.DataSet(data.nodes);
   edgesDS = new vis.DataSet(data.edges);
@@ -2268,16 +2532,43 @@ function renderGraph() {
     edges: { smooth: { type: "continuous", roundness: 0.15 } },
   });
 
+  // 焦点环：拿到节点集合后再校验一次，重建图谱后旧焦点不残留
+  if (graphPendingLocate) {
+    graphFocalId = graphPendingLocate.nodeId;
+  } else if (graphFocalId && !nodesDS.get(graphFocalId)) {
+    graphFocalId = null;
+  }
+
+  network.on("beforeDrawing", ctx => drawGraphFocalHalo(ctx));
+
+  network.on("zoom", () => {
+    graphUserTransformed = true;
+    graphUserScale = network.getScale();
+  });
+
+  network.on("dragEnd", params => {
+    if (!params.nodes || !params.nodes.length) {
+      graphUserTransformed = true;
+      graphUserScale = network.getScale();
+    }
+  });
+
   network.on("click", params => {
     if (params.nodes.length) {
       const n = nodesDS.get(params.nodes[0]);
+      graphFocalId = n.id;
+      stopGraphFocalPulse();
       state.sel = { type: n._kind, id: n._id };
       highlightFrom(n);
       renderDetail();
+      requestGraphRedraw();
     } else {
       state.sel = null;
+      graphFocalId = null;
+      stopGraphFocalPulse();
       applyGraphFilterOrHighlight();
       renderDetail();
+      requestGraphRedraw();
     }
   });
 
@@ -2286,10 +2577,19 @@ function renderGraph() {
   });
 
   network.once("stabilizationIterationsDone", () => {
+    graphStabilized = true;
     network.setOptions({ physics: { enabled: false } });
+    if (graphPendingLocate) {
+      // 有定位请求就别 fit——fit 会把刚摆好的焦点又冲掉
+      consumePendingGraphLocate();
+      return;
+    }
     network.fit({ animation: false });
-    if (network.getScale() < 0.55) {
-      network.moveTo({ position: network.getViewPosition(), scale: 0.55, animation: false });
+    // 夹一下：小图 fit 会放大到 2.4 倍（节点变巨圆、标签互相压），500 节点又可能缩得看不清
+    const sc = network.getScale();
+    const clamped = Math.min(1.25, Math.max(0.55, sc));
+    if (Math.abs(clamped - sc) > 0.01) {
+      network.moveTo({ position: network.getViewPosition(), scale: clamped, animation: false });
     }
     applyGraphFilterOrHighlight();
   });
@@ -2316,15 +2616,17 @@ function applyGraphFilterOrHighlight() {
       }
     });
     if (keep.size) {
+      // 焦点节点始终保留：筛选把当前账号排除时也不许把它淡掉（其余照筛选走）
+      if (graphFocalId && nodesDS.get(graphFocalId)) keep.add(graphFocalId);
       applyDim(keep);
       return;
     }
   }
 
   if (state.sel) {
-    const key = (state.sel.type === "account" ? "a" : "i") + state.sel.id;
+    const key = resolveGraphNodeId(state.sel.type, state.sel.id);
     const n = nodesDS.get(key);
-    if (n) { highlightFrom(n); return; }
+    if (n) { graphFocalId = key; highlightFrom(n); return; }
   }
   resetHighlight();
 }
@@ -2426,6 +2728,8 @@ function highlightByQuery() {
     edgesDS.update(edgesDS.getIds().map(id => ({ id, hidden: false })));
     return;
   }
+  // 搜索筛选也不许把当前账号藏掉：它是「我此刻站在哪」的锚点
+  if (graphFocalId && nodesDS.get(graphFocalId)) keep.add(graphFocalId);
   nodesDS.update(nodesDS.getIds().map(id => ({ id, hidden: !keep.has(id), opacity: 1 })));
   edgesDS.update(edgesDS.getIds().map(id => {
     const e = edgesDS.get(id);
@@ -2451,22 +2755,22 @@ function resetHighlight() {
   }));
 }
 
+/* 当前账号定位入口：从账号详情 / 列表「看关系」进来走这里。
+   设计初心：原来靠 setTimeout 150ms 赌图谱已建好，节点多时渲染慢就会点空；
+   改成「记一笔待定位请求（graphPendingLocate），由图谱在真正就绪后自己消费」，
+   不管重建与否、物理稳定与否都不丢，也不会把旧高亮的残留留在屏幕上。 */
 function locateInGraph(type, id) {
   state.sel = { type, id };
   state.nav = "graph";
   state.graphFilter = "all";
+  const mappedId = resolveGraphNodeId(type, id);
+  stopGraphFocalPulse();
+  graphFocalId = mappedId;
+  graphPendingLocate = { nodeId: mappedId, pulse: true };
   render();
-  setTimeout(() => {
-    if (!network || !nodesDS) return;
-    const { identToAcc } = computeMergedEmailMap();
-    const mappedId = type === "identity" && identToAcc[id] ? ("a" + identToAcc[id]) : ((type === "account" ? "a" : "i") + id);
-    const n = nodesDS.get(mappedId);
-    if (n) {
-      network.selectNodes([mappedId]);
-      network.focus(mappedId, { scale: 1.15, animation: { duration: 350 } });
-      highlightFrom(n);
-    }
-  }, 150);
+  if (graphStabilized && network && nodesDS) {
+    requestAnimationFrame(() => consumePendingGraphLocate());
+  }
 }
 
 /* ---------------- 2FA 验证器 ---------------- */
@@ -2964,7 +3268,14 @@ function renderDetail() {
 
   el.querySelectorAll("[data-close]").forEach(b => b.onclick = () => {
     state.sel = null;
-    if (state.nav === "graph") applyGraphFilterOrHighlight();
+    // 关详情＝离开这个账号，焦点环一起收掉，避免「人走了环还留着」
+    graphFocalId = null;
+    graphPendingLocate = null;
+    stopGraphFocalPulse();
+    if (state.nav === "graph") {
+      applyGraphFilterOrHighlight();
+      requestGraphRedraw();
+    }
     render();
   });
   el.querySelectorAll(".rel-item").forEach(item => {
@@ -2972,9 +3283,13 @@ function renderDetail() {
       state.sel = { type: item.dataset.idtype, id: Number(item.dataset.id) };
       render();
       if (state.nav === "graph" && network) {
-        const key = (item.dataset.idtype === "account" ? "a" : "i") + item.dataset.id;
-        const n = nodesDS.get(key);
-        if (n) { network.selectNodes([key]); network.focus(key, { scale: 1.15, animation: true }); highlightFrom(n); }
+        // 走和「看关系」同一条定位通道：换焦点、清旧环、尊重手动缩放，三条路径一套逻辑
+        const key = resolveGraphNodeId(item.dataset.idtype, Number(item.dataset.id));
+        if (nodesDS && nodesDS.get(key)) {
+          graphFocalId = key;
+          graphPendingLocate = { nodeId: key, pulse: true };
+          if (graphStabilized) requestAnimationFrame(() => consumePendingGraphLocate());
+        }
       }
     };
   });
@@ -5111,8 +5426,17 @@ document.querySelectorAll("[data-gfilter]").forEach(b => {
     else { renderGraphControlsState(); applyGraphFilterOrHighlight(); }
   };
 });
-$("#btn-graph-fit").onclick = () => { if (network) network.fit({ animation: { duration: 350 } }); };
-$("#btn-graph-relayout").onclick = () => { _graphSig = ""; renderGraph(); };
+$("#btn-graph-fit").onclick = () => {
+  graphUserTransformed = false;
+  graphUserScale = null;
+  if (network) network.fit({ animation: { duration: 350 } });
+};
+$("#btn-graph-relayout").onclick = () => {
+  graphUserTransformed = false;
+  graphUserScale = null;
+  _graphSig = "";
+  renderGraph();
+};
 
 $("#btn-add-account").onclick = () => openAccountModal(null);
 $("#btn-add-identity").onclick = () => openIdentityModal(null);
