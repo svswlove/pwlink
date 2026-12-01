@@ -11,12 +11,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -65,7 +59,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -75,16 +68,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.pwgraph.android.BuildConfig
@@ -95,6 +84,7 @@ import com.pwgraph.android.core.update.UpdateResult
 import com.pwgraph.android.core.update.fetchLatestRelease
 import com.pwgraph.android.platform.QrCodeScanner
 import com.pwgraph.android.ui.AppTab
+import com.pwgraph.android.ui.common.QrCameraDialog
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.theme.ColoredPasswordText
 import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
@@ -106,7 +96,6 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.Executors
 
 /** 密钥文件生成时间与当前主钥匙出生时间（都是毫秒字符串）转本地日期；没有时间戳的老库返回 null。 */
 private fun keyfileDateLabel(raw: String?): String? {
@@ -359,13 +348,23 @@ private fun TotpVerifierTab(
     }
 
     if (showCameraScanner) {
-        OfflineCameraQrDialog(
-            onDismiss = { showCameraScanner = false },
+        QrCameraDialog(
+            title = "离线扫描 2FA 二维码",
+            validate = { raw ->
+                try {
+                    TotpEngine.parseTotpSecret(raw)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            },
+            invalidHint = "这不是有效的 2FA 二维码",
             onScanned = { raw ->
                 showCameraScanner = false
                 vm.evaluateTotpPreview(raw)
                 vm.showToast("已离线扫码解析 2FA")
             },
+            onDismiss = { showCameraScanner = false },
         )
     }
 
@@ -401,79 +400,6 @@ private fun TotpVerifierTab(
             dismissButton = { TextButton(onClick = { showSavePreviewDialog = false }) { Text("取消") } },
         )
     }
-}
-
-@Composable
-private fun OfflineCameraQrDialog(
-    onDismiss: () -> Unit,
-    onScanned: (String) -> Unit,
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val executor = remember { Executors.newSingleThreadExecutor() }
-    var handled by remember { mutableStateOf(false) }
-    var camError by remember { mutableStateOf<String?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose { executor.shutdown() }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("离线扫描 2FA 二维码") },
-        text = {
-            Box(modifier = Modifier.fillMaxWidth().height(280.dp).clip(RoundedCornerShape(12.dp))) {
-                AndroidView(
-                    factory = { ctx ->
-                        val previewView = PreviewView(ctx)
-                        val future = ProcessCameraProvider.getInstance(ctx)
-                        future.addListener({
-                            try {
-                                val provider = future.get()
-                                val preview = Preview.Builder().build().also {
-                                    it.setSurfaceProvider(previewView.surfaceProvider)
-                                }
-                                val analysis = ImageAnalysis.Builder()
-                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                    .build()
-                                analysis.setAnalyzer(executor) { imageProxy ->
-                                    if (!handled) {
-                                        val text = QrCodeScanner.decodeCameraImageProxy(imageProxy)
-                                        if (!text.isNullOrBlank()) {
-                                            try {
-                                                TotpEngine.parseTotpSecret(text)
-                                                handled = true
-                                                ContextCompat.getMainExecutor(ctx).execute { onScanned(text) }
-                                            } catch (_: Exception) {
-                                            }
-                                        }
-                                    }
-                                    imageProxy.close()
-                                }
-                                provider.unbindAll()
-                                provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-                            } catch (_: Exception) {
-                                // 无后置相机 / 相机被占用 / 初始化失败：提示改用其他方式，不让主线程崩
-                                camError = "相机不可用（这台设备可能没有后置摄像头），请改用「粘贴密钥或链接」导入"
-                            }
-                        }, ContextCompat.getMainExecutor(ctx))
-                        previewView
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-                camError?.let { msg ->
-                    Box(
-                        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(msg, color = Color.White, modifier = Modifier.padding(24.dp))
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
-    )
 }
 
 @Composable

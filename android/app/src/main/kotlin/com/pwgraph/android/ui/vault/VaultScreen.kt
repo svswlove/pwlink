@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
@@ -137,6 +138,7 @@ import com.pwgraph.android.core.model.TotpCodeResult
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.core.storage.VaultRepository
 import com.pwgraph.android.platform.QrCodeScanner
+import com.pwgraph.android.ui.common.QrCameraDialog
 import com.pwgraph.android.ui.AccountFullDetail
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.VaultLayoutMode
@@ -1565,6 +1567,7 @@ internal fun AccountEditorDialog(
     var quickOtherOwnership by remember { mutableStateOf(false) }
 
     var showPwGenPanel by remember { mutableStateOf(false) }
+    var showQrCamera by remember { mutableStateOf(false) }
     var genLength by remember { mutableFloatStateOf(16f) }
     var genSegments by remember { mutableStateOf(false) }
 
@@ -1681,11 +1684,17 @@ internal fun AccountEditorDialog(
                     },
                     label = { Text("2FA 密钥（Base32 或 otpauth://）") },
                     trailingIcon = {
-                        IconButton(onClick = {
-                            vm.suppressShieldForPicker()
-                            qrPhotoLauncher.launch("image/*")
-                        }) {
-                            Icon(Icons.Default.QrCodeScanner, contentDescription = "从图片识别 2FA 二维码")
+                        // 相机扫码与相册选图各给一个入口：默认手边就是码，扫一扫最快；相册留给屏幕截图
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { showQrCamera = true }) {
+                                Icon(Icons.Default.CameraAlt, contentDescription = "打开相机扫 2FA 二维码")
+                            }
+                            IconButton(onClick = {
+                                vm.suppressShieldForPicker()
+                                qrPhotoLauncher.launch("image/*")
+                            }) {
+                                Icon(Icons.Default.QrCodeScanner, contentDescription = "从图片识别 2FA 二维码")
+                            }
                         }
                     },
                     singleLine = true,
@@ -1789,6 +1798,29 @@ internal fun AccountEditorDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
+
+    if (showQrCamera) {
+        QrCameraDialog(
+            title = "扫描 2FA 二维码",
+            validate = { raw ->
+                try {
+                    TotpEngine.parseTotpSecret(raw)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            },
+            invalidHint = "这不是有效的 2FA 二维码",
+            onScanned = { raw ->
+                showQrCamera = false
+                totpSecret = raw
+                totpLoaded = true
+                vm.showToast("已识别 2FA 二维码")
+            },
+            onDismiss = { showQrCamera = false },
+            fallbackHint = "相机不可用（这台设备可能没有后置摄像头），请改用旁边的相册图标或手动输入",
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
