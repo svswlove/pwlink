@@ -1503,6 +1503,7 @@ function renderAccountCardHtml(a) {
           <span class="plat-name" data-priv="platform">${escapeHtml(a.platform)}</span>
           ${a.pinned ? `<span style="color:var(--warning)" title="已置顶">★</span>` : ""}
           ${a.has_totp ? `<span class="badge success">2FA</span>` : ""}
+          ${a.recovery_codes_count > 0 ? `<span class="badge neutral">备用码 ${a.recovery_codes_count}</span>` : ""}
           ${accountRiskBadge(a.id)}
         </div>
         <div class="acc-card-user">
@@ -1680,6 +1681,7 @@ function renderAccountsView() {
           <span class="plat-name" data-priv="platform">${escapeHtml(a.platform)}</span>
           ${a.pinned ? `<span style="color:var(--warning)" title="已置顶">★</span>` : ""}
           ${a.has_totp ? `<span class="badge success">2FA</span>` : ""}
+          ${a.recovery_codes_count > 0 ? `<span class="badge neutral">备用码 ${a.recovery_codes_count}</span>` : ""}
           ${accountRiskBadge(a.id)}
         </div>
         <div class="acc-sub">
@@ -4033,7 +4035,10 @@ function renderDetail() {
         <div class="cred-row">
           <div class="cred-label">
             <span>密码</span>
-            ${a.has_password ? strengthBadgeHtml(h.score) : ""}
+            <span style="display:inline-flex;align-items:center;gap:6px">
+              ${a.has_password ? strengthBadgeHtml(h.score) : ""}
+              <button type="button" class="sm ghost" id="d-update-pw" style="padding:1px 7px;font-size:11px">更新</button>
+            </span>
           </div>
           <div class="cred-val" id="d-pw-val">
             ${a.has_password
@@ -4071,6 +4076,17 @@ function renderDetail() {
         </div>` : ""}
       </div>
 
+      <div id="d-rc-section">
+        <div class="sec-title">
+          <span>备用验证码 <span id="d-rc-count">${a.recovery_codes_count > 0 ? `(剩余 ${a.recovery_codes_count} 条)` : ""}</span></span>
+          <div class="rc-toolbar">
+            ${a.has_recovery_codes ? `<button type="button" class="sm ghost" id="d-rc-toggle-all" title="显示/隐藏全部">显示全部</button>` : ""}
+            <button type="button" class="sm" id="d-rc-manage">+ 导入/管理</button>
+          </div>
+        </div>
+        <div id="d-rc-wrap">${a.has_recovery_codes ? '<div class="muted small">加载中…</div>' : (a.has_totp ? '<div class="muted small">尚未保存备用验证码，点右上角「+ 导入/管理」直接粘贴即可自动拆串</div>' : "")}</div>
+      </div>
+
       ${a.has_custom_fields ? `
       <div>
         <div class="sec-title">自定义字段</div>
@@ -4078,7 +4094,10 @@ function renderDetail() {
       </div>` : ""}
 
       <div>
-        <div class="sec-title">绑定邮箱 / 手机号 (${ids.length})</div>
+        <div class="sec-title">
+          <span>绑定邮箱 / 手机号 (${ids.length})</span>
+          <button type="button" class="sm ghost" id="d-update-ident" style="margin-left:auto">更新/换绑</button>
+        </div>
         <div class="rel-list">
           ${ids.map(i => `<div class="rel-item" data-idtype="identity" data-id="${i.id}">
             <span class="grow">${escapeHtml(i.label ? `${i.label} · ${i.value}` : i.value)}</span>
@@ -4103,7 +4122,7 @@ function renderDetail() {
 
       ${a.history_count > 0 ? `
       <div>
-        <div class="sec-title">历史密码 (${a.history_count}) <button type="button" class="sm ghost" id="d-load-hist" style="margin-left:auto">展开查看</button></div>
+        <div class="sec-title">账号历史记录 (${a.history_count}) <button type="button" class="sm ghost" id="d-load-hist" style="margin-left:auto">展开查看</button></div>
         <div id="d-hist-wrap"></div>
       </div>` : ""}
 
@@ -4113,7 +4132,10 @@ function renderDetail() {
 
       <div class="detail-foot">
         <button type="button" class="danger" id="d-del-acc">删除账号</button>
-        <button type="button" class="primary" id="d-edit-acc">${ICONS.edit} 编辑</button>
+        <div style="display:flex;gap:6px">
+          <button type="button" id="d-update-cred">🔄 更新凭据</button>
+          <button type="button" class="primary" id="d-edit-acc">${ICONS.edit} 编辑</button>
+        </div>
       </div>
     `;
 
@@ -4218,6 +4240,22 @@ function bindAccountDetailEvents(el, a) {
   };
   $("#d-locate", el).onclick = () => locateInGraph("account", a.id);
   $("#d-edit-acc", el).onclick = () => openAccountModal(a.id);
+  const upPw = $("#d-update-pw", el);
+  if (upPw) upPw.onclick = () => openUpdateCredentialModal(a.id, "password");
+  const upCred = $("#d-update-cred", el);
+  if (upCred) upCred.onclick = () => openUpdateCredentialModal(a.id, "password");
+  const upIdent = $("#d-update-ident", el);
+  if (upIdent) {
+    upIdent.onclick = () => {
+      const bound = identitiesOf(a.id);
+      const prefer = bound.some(x => x.kind === "email")
+        ? "email"
+        : (bound.some(x => x.kind === "phone") ? "phone" : "email");
+      openUpdateCredentialModal(a.id, prefer);
+    };
+  }
+  const rcManage = $("#d-rc-manage", el);
+  if (rcManage) rcManage.onclick = () => openRecoveryCodesModal(a.id);
   $("#d-del-acc", el).onclick = async () => {
     if (!(await confirmDialog("删除账号", `确定删除「${a.platform}」？关联的密码历史与绑定关系也会删除。`, "确认删除"))) return;
     await api("/api/account_delete", { id: a.id });
@@ -4260,6 +4298,7 @@ function bindAccountDetailEvents(el, a) {
 
   if (a.has_totp) startDetailTotp(el, a.id);
   if (a.has_custom_fields) loadDetailCustomFields(el, a.id);
+  if (a.has_recovery_codes) loadDetailRecoveryCodes(el, a);
 
   const histBtn = $("#d-load-hist", el);
   if (histBtn) {
@@ -4271,21 +4310,54 @@ function bindAccountDetailEvents(el, a) {
         histBtn.textContent = "展开查看";
         return;
       }
+      const renderHistoryItems = list => {
+        if (!list.length) {
+          wrap.innerHTML = '<div class="muted small">暂无历史记录</div>';
+          return;
+        }
+        wrap.innerHTML = `<div class="history-list">${list.map(it => {
+          const kind = it.kind === "email" || it.kind === "phone" ? it.kind : "password";
+          const val = it.value != null ? it.value : (it.password || "");
+          const kindName = kind === "email" ? "邮箱" : (kind === "phone" ? "手机" : "密码");
+          const valHtml = kind === "password"
+            ? renderColoredPassword(val)
+            : `<span class="mono">${escapeHtml(val)}</span>`;
+          const meta = [it.label ? `原标签: ${it.label}` : "", (it.changed_at || "").replace("T", " ")]
+            .filter(Boolean).join(" · ");
+          return `
+            <div class="history-item">
+              <div style="min-width:0;flex:1">
+                <div><span class="hist-kind ${kind}">${kindName}</span>${valHtml}</div>
+                <div class="muted small">${escapeHtml(meta)}</div>
+              </div>
+              <div class="history-item-ops">
+                <button type="button" class="icon-btn" data-copy-hist="${escapeAttr(val)}" data-copy-kind="${kind}" title="复制">${ICONS.copy}</button>
+                <button type="button" class="icon-btn" data-del-hist="${it.id}" title="删除此条历史">${ICONS.trash}</button>
+              </div>
+            </div>`;
+        }).join("")}</div>`;
+        wrap.querySelectorAll("[data-copy-hist]").forEach(b => {
+          const k = b.dataset.copyKind;
+          const lbl = k === "email" ? "历史邮箱" : (k === "phone" ? "历史手机" : "历史密码");
+          b.onclick = () => copyText(b.dataset.copyHist, lbl, k === "password");
+        });
+        wrap.querySelectorAll("[data-del-hist]").forEach(b => {
+          b.onclick = async () => {
+            const hid = Number(b.dataset.delHist);
+            await api("/api/history_delete", { id: hid });
+            list = list.filter(x => x.id !== hid);
+            renderHistoryItems(list);
+            const acc = state.accounts.find(x => x.id === a.id);
+            if (acc) acc.history_count = list.length;
+            toast("已删除历史记录", "success", 1600);
+          };
+        });
+      };
       const r = await api("/api/history?id=" + a.id);
-      const list = r.history || [];
+      let list = r.history || [];
       wrap.dataset.loaded = "1";
       histBtn.textContent = "收起";
-      wrap.innerHTML = `<div class="history-list">${list.map(it => `
-        <div class="history-item">
-          <div>
-            <div>${renderColoredPassword(it.password)}</div>
-            <div class="muted small">${escapeHtml((it.changed_at || "").replace("T", " "))}</div>
-          </div>
-          <button type="button" class="icon-btn" data-copy-hist="${escapeAttr(it.password)}" title="复制旧密码">${ICONS.copy}</button>
-        </div>`).join("")}</div>`;
-      wrap.querySelectorAll("[data-copy-hist]").forEach(b => {
-        b.onclick = () => copyText(b.dataset.copyHist, "历史密码", true);
-      });
+      renderHistoryItems(list);
     };
   }
 }
@@ -4385,6 +4457,185 @@ async function loadDetailCustomFields(el, aid) {
   } catch (e) { /* ignore */ }
 }
 
+/**
+ * 2FA 备用验证码本地解析器（口径与后端 vault_db.parse_recovery_codes 完全一致）：
+ * - 支持带序号、项目符号、逗号/空格/换行分隔，以及 Google "1234 5678" 格式；
+ * - 若粘贴内容无分隔符粘连成一整串，自动尝试 8/10/6/12/9/7 位均分或按连字符组切分，也支持手动指定位宽。
+ */
+function parseRecoveryCodesLocal(rawText, chunkLen = 0) {
+  const text = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+  if (!text) return { codes: [], autoChunk: 0 };
+
+  const dedup = arr => {
+    const out = [];
+    const seen = new Set();
+    for (const item of arr) {
+      const s = String(item || "").trim().slice(0, 64);
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+      if (out.length >= 200) break;
+    }
+    return out;
+  };
+
+  const req = Number(chunkLen) || 0;
+  if (req > 0) {
+    const w = Math.max(4, Math.min(32, Math.floor(req)));
+    const stripped = text.replace(/[^A-Za-z0-9]/g, "");
+    const parts = [];
+    for (let i = 0; i < stripped.length; i += w) {
+      parts.push(stripped.slice(i, i + w));
+    }
+    return { codes: dedup(parts), autoChunk: w };
+  }
+
+  const linePrefixRe = /^(?:\d{1,2}[.)、:：\]]|[-•*·●▪])\s*/;
+  const twoGroupRe = /^([A-Za-z0-9]{3,6})\s+([A-Za-z0-9]{3,6})$/;
+  let tokens = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim().replace(linePrefixRe, "").trim();
+    if (!line) continue;
+    if (line.replace(/[^A-Za-z0-9]/g, "").length < 4) continue;
+    const mTwo = line.match(twoGroupRe);
+    if (mTwo) {
+      tokens.push(`${mTwo[1]} ${mTwo[2]}`);
+      continue;
+    }
+    for (const seg of line.split(/[,;|，；\s]+/)) {
+      let tok = seg.trim().replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+      tok = tok.replace(linePrefixRe, "");
+      if (!tok || tok.replace(/[^A-Za-z0-9]/g, "").length < 4) continue;
+      tokens.push(tok);
+    }
+  }
+
+  let autoChunk = 0;
+  if (tokens.length === 1 && tokens[0].length >= 16) {
+    const single = tokens[0];
+    // 只处理「成对连字符组被粘连」的情形（如 abcd-1234 紧跟 efgh-5678 中间没有分隔符），
+    // 单条多段连字符恢复码整体保留为一条，绝不拆散。
+    for (const pairRe of [/[A-Za-z0-9]{4}-[A-Za-z0-9]{4}/g, /[A-Za-z0-9]{5}-[A-Za-z0-9]{5}/g]) {
+      const hyphParts = single.match(pairRe) || [];
+      if (hyphParts.length >= 2 && hyphParts.join("") === single) {
+        tokens = hyphParts;
+        break;
+      }
+    }
+    if (tokens.length === 1 && /^[A-Za-z0-9]+$/.test(single)) {
+      const L = single.length;
+      for (const k of [8, 10, 6, 12, 9, 7]) {
+        if (L % k === 0 && L / k >= 2 && L / k <= 32) {
+          tokens = [];
+          for (let i = 0; i < L; i += k) tokens.push(single.slice(i, i + k));
+          autoChunk = k;
+          break;
+        }
+      }
+    }
+  }
+  return { codes: dedup(tokens), autoChunk };
+}
+
+async function loadDetailRecoveryCodes(el, a) {
+  const wrap = $("#d-rc-wrap", el);
+  if (!wrap) return;
+  try {
+    const r = await api("/api/recovery_codes?id=" + a.id);
+    let codes = r.codes || [];
+    let allShown = false;
+    const revealedSet = new Set();
+
+    const syncCountBadge = () => {
+      const cntEl = $("#d-rc-count", el);
+      if (cntEl) cntEl.textContent = codes.length > 0 ? `(剩余 ${codes.length} 条)` : "";
+      const toggleBtn = $("#d-rc-toggle-all", el);
+      if (toggleBtn) toggleBtn.hidden = codes.length === 0;
+      const acc = state.accounts.find(x => x.id === a.id);
+      if (acc) {
+        acc.has_recovery_codes = codes.length > 0;
+        acc.recovery_codes_count = codes.length;
+      }
+    };
+
+    const drawGrid = () => {
+      syncCountBadge();
+      if (!codes.length) {
+        wrap.innerHTML = '<div class="muted small">备用验证码已全部用完或清空，可点右上角「+ 导入/管理」补充</div>';
+        return;
+      }
+      wrap.innerHTML = `<div class="rc-grid">${codes.map((code, idx) => {
+        const shown = allShown || revealedSet.has(idx);
+        const masked = "•".repeat(Math.min(10, Math.max(6, code.length)));
+        return `
+          <div class="rc-chip" data-rc-idx="${idx}">
+            <span class="rc-chip-code ${shown ? "" : "masked"}" data-rc-peek="${idx}" title="点击显示/隐藏">${shown ? escapeHtml(code) : masked}</span>
+            <div class="rc-chip-ops">
+              <button type="button" class="icon-btn" data-rc-copy="${idx}" title="复制此备用码">${ICONS.copy}</button>
+              <button type="button" class="icon-btn" data-rc-del="${idx}" title="已用完，删除">✕</button>
+            </div>
+          </div>`;
+      }).join("")}</div>`;
+
+      wrap.querySelectorAll("[data-rc-peek]").forEach(span => {
+        span.onclick = () => {
+          const idx = Number(span.dataset.rcPeek);
+          if (revealedSet.has(idx)) revealedSet.delete(idx);
+          else revealedSet.add(idx);
+          drawGrid();
+        };
+      });
+      wrap.querySelectorAll("[data-rc-copy]").forEach(btn => {
+        btn.onclick = () => {
+          const code = codes[Number(btn.dataset.rcCopy)];
+          if (code) copyText(code, "备用验证码", true);
+        };
+      });
+      wrap.querySelectorAll("[data-rc-del]").forEach(btn => {
+        let armTimer = null;
+        btn.onclick = async () => {
+          const idx = Number(btn.dataset.rcDel);
+          if (!btn.classList.contains("btn-confirm-del")) {
+            btn.classList.add("btn-confirm-del");
+            btn.textContent = "确认删";
+            armTimer = setTimeout(() => {
+              if (btn.isConnected) {
+                btn.classList.remove("btn-confirm-del");
+                btn.textContent = "✕";
+              }
+            }, 3000);
+            return;
+          }
+          if (armTimer) clearTimeout(armTimer);
+          const next = codes.filter((_, i) => i !== idx);
+          const resp = await api("/api/recovery_codes", { account_id: a.id, codes: next });
+          if (resp && resp.error) return toast(resp.error, "error");
+          codes = resp.codes || next;
+          revealedSet.clear();
+          drawGrid();
+          renderAccountsViewIfActive();
+          toast("已删除已用备用验证码", "success", 1600);
+        };
+      });
+    };
+
+    const toggleAllBtn = $("#d-rc-toggle-all", el);
+    if (toggleAllBtn) {
+      toggleAllBtn.onclick = () => {
+        allShown = !allShown;
+        if (!allShown) revealedSet.clear();
+        toggleAllBtn.textContent = allShown ? "隐藏全部" : "显示全部";
+        drawGrid();
+      };
+    }
+    drawGrid();
+  } catch (e) { /* ignore */ }
+}
+
+function renderAccountsViewIfActive() {
+  if (state.nav === "all" || state.nav === "pinned") renderAccountsView();
+}
+
 function strengthBadgeHtml(score) {
   const map = {
     0: ["neutral", "未设"],
@@ -4462,13 +4713,18 @@ async function openAccountModal(id, prefill = {}) {
   const bound = id ? identitiesOf(id).map(i => i.id) : [];
   let initTotp = prefill.totp || "";
   let initCustomFields = [];
+  let initRecoveryCodes = [];
   let totpLoaded = !(id && a.has_totp);
   let cfLoaded = !(id && a.has_custom_fields);
+  let rcLoaded = !(id && a.has_recovery_codes);
   if (id && a.has_totp) {
     try { const r = await api(`/api/totp?id=${id}&secret=1`); initTotp = r.secret || ""; totpLoaded = true; } catch (e) {}
   }
   if (id && a.has_custom_fields) {
     try { const r = await api(`/api/custom_fields?id=${id}`); initCustomFields = r.fields || []; cfLoaded = true; } catch (e) {}
+  }
+  if (id && a.has_recovery_codes) {
+    try { const r = await api(`/api/recovery_codes?id=${id}`); initRecoveryCodes = r.codes || []; rcLoaded = true; } catch (e) {}
   }
   // 编辑时载入当前密码，避免密码框空白导致误以为密码丢失
   let initPw = "";
@@ -4504,8 +4760,12 @@ async function openAccountModal(id, prefill = {}) {
         <span>密码${initPw ? "（已载入当前密码，改完保存即更新）" : (id && a.has_password ? "（留空表示保留原密码）" : "")}</span>
         <button type="button" class="sm" id="f-toggle-gen">🎲 生成强密码</button>
       </label>
-      <input id="f-password" type="password" value="${escapeAttr(initPw)}" placeholder="${initPw ? "已载入当前密码，点右侧眼睛可查看" : (id && a.has_password ? "留空不改；输入新密码将自动保存旧密码到历史" : "输入密码")}" autocomplete="off" spellcheck="false">
+      <input id="f-password" type="password" value="${escapeAttr(initPw)}" placeholder="${initPw ? "已载入当前密码，点右侧眼睛可查看" : (id && a.has_password ? "留空不改；输入新密码可可选保存旧密码到历史" : "输入密码")}" autocomplete="off" spellcheck="false">
       <div class="strength-bar" id="f-pw-bar"><span></span><span></span><span></span><span></span></div>
+      ${id && a.has_password ? `
+      <div class="check-row" style="margin-top:2px">
+        <label><input type="checkbox" id="f-pw-record-hist" checked> 修改密码时将旧密码存入账号历史库</label>
+      </div>` : ""}
       <div class="gen-inline" id="f-gen-box" hidden>
         <div class="row">
           <span class="muted small" style="white-space:nowrap">长度：<strong id="fg-len-v">16</strong></span>
@@ -4521,8 +4781,27 @@ async function openAccountModal(id, prefill = {}) {
     </div>
 
     <div class="field">
-      <label>2FA 动态口令密钥（可选，支持 otpauth:// 或 Base32）</label>
+      <label>
+        <span>2FA 动态口令密钥（可选，支持 otpauth:// 或 Base32）</span>
+        <button type="button" class="sm" id="f-toggle-rc">备用验证码 (<span id="f-rc-count">${initRecoveryCodes.length}</span>)</button>
+      </label>
       <input id="f-totp" type="password" class="mono" value="${escapeAttr(initTotp)}" placeholder="例如 JBSWY3DPEHPK3PXP 或 otpauth://totp/..." autocomplete="off" spellcheck="false">
+      <div class="gen-inline" id="f-rc-box" hidden>
+        <div class="row" style="justify-content:space-between">
+          <span class="muted small">粘贴 2FA 一次性备用验证码（支持乱序换行、或无分隔符整串自动切分）</span>
+          <button type="button" class="sm ghost" id="f-rc-clear">清空</button>
+        </div>
+        <textarea id="f-rc-raw" rows="3" class="mono" placeholder="支持多行、逗号空格分隔，或粘连成一串后选下方位宽切分">${escapeHtml(initRecoveryCodes.join("\n"))}</textarea>
+        <div class="rc-chunk-bar" id="f-rc-chunks">
+          <button type="button" class="sm on" data-rc-chunk="0">自动识别</button>
+          <button type="button" class="sm" data-rc-chunk="6">按 6 位</button>
+          <button type="button" class="sm" data-rc-chunk="8">按 8 位</button>
+          <button type="button" class="sm" data-rc-chunk="10">按 10 位</button>
+          <input id="f-rc-custom-len" type="number" min="4" max="32" placeholder="自定义位宽" style="width:96px;padding:3px 7px;font-size:12px">
+        </div>
+        <div id="f-rc-hint" class="muted small"></div>
+        <div class="rc-preview-wrap" id="f-rc-preview"></div>
+      </div>
     </div>
 
     <div class="field">
@@ -4544,7 +4823,7 @@ async function openAccountModal(id, prefill = {}) {
     </div>
 
     <div class="field">
-      <label><span>自定义字段（如安全问题、PIN、恢复码）</span><button type="button" class="sm" id="f-add-cf">+ 添加字段</button></label>
+      <label><span>自定义字段（如安全问题、PIN、其他说明）</span><button type="button" class="sm" id="f-add-cf">+ 添加字段</button></label>
       <div id="f-cf-list" style="display:grid;gap:6px"></div>
     </div>
 
@@ -4566,6 +4845,7 @@ async function openAccountModal(id, prefill = {}) {
       secret: row.querySelector(".cf-sec").checked,
     }));
 
+    const recHistCb = $("#f-pw-record-hist");
     const payload = {
       id: id || undefined,
       platform,
@@ -4575,10 +4855,12 @@ async function openAccountModal(id, prefill = {}) {
       note: $("#f-note").value.trim(),
       identity_ids,
       new_identities,
+      record_password_history: recHistCb ? recHistCb.checked : true,
     };
     const totpVal = $("#f-totp").value.trim();
     if (totpLoaded || totpVal) payload.totp_secret = totpVal;
     if (cfLoaded || custom_fields.length) payload.custom_fields = custom_fields;
+    if (rcLoaded || rcTouched) payload.recovery_codes = workingRecoveryCodes;
     const pw = $("#f-password").value;
     if (pw) payload.password = pw;
 
@@ -4592,6 +4874,72 @@ async function openAccountModal(id, prefill = {}) {
   }, { wide: true });
 
   const body = $("#modal-body");
+  let workingRecoveryCodes = initRecoveryCodes.slice();
+  let rcChunkLen = 0;
+  let rcTouched = false;
+  const rcRaw = $("#f-rc-raw", body);
+  const rcCountEl = $("#f-rc-count", body);
+  const rcHintEl = $("#f-rc-hint", body);
+  const rcPrevEl = $("#f-rc-preview", body);
+
+  const renderInlineRcPreview = () => {
+    rcCountEl.textContent = workingRecoveryCodes.length;
+    if (!workingRecoveryCodes.length) {
+      rcPrevEl.innerHTML = '<span class="muted small">暂无条目，请在上方粘贴或清空后输入</span>';
+      return;
+    }
+    rcPrevEl.innerHTML = workingRecoveryCodes.map((c, idx) =>
+      `<span class="rc-preview-chip"><span>${escapeHtml(c)}</span><button type="button" data-rc-rm="${idx}" title="剔除">✕</button></span>`
+    ).join("");
+    rcPrevEl.querySelectorAll("[data-rc-rm]").forEach(b => {
+      b.onclick = () => {
+        rcTouched = true;
+        workingRecoveryCodes.splice(Number(b.dataset.rcRm), 1);
+        rcRaw.value = workingRecoveryCodes.join("\n");
+        renderInlineRcPreview();
+      };
+    });
+  };
+  const reparseInlineRc = () => {
+    rcTouched = true;
+    const { codes, autoChunk } = parseRecoveryCodesLocal(rcRaw.value, rcChunkLen);
+    workingRecoveryCodes = codes;
+    if (rcChunkLen === 0 && autoChunk > 0) {
+      rcHintEl.textContent = `检测到粘连串，已自动按 ${autoChunk} 位拆出 ${codes.length} 条`;
+    } else if (rcChunkLen > 0) {
+      rcHintEl.textContent = `已按 ${rcChunkLen} 位定长切分出 ${codes.length} 条`;
+    } else {
+      rcHintEl.textContent = codes.length ? `已识别 ${codes.length} 条备用验证码` : "";
+    }
+    renderInlineRcPreview();
+  };
+  $("#f-toggle-rc", body).onclick = () => {
+    const box = $("#f-rc-box", body);
+    box.hidden = !box.hidden;
+    if (!box.hidden) renderInlineRcPreview();
+  };
+  rcRaw.oninput = reparseInlineRc;
+  $("#f-rc-clear", body).onclick = () => {
+    rcRaw.value = "";
+    rcChunkLen = 0;
+    body.querySelectorAll("#f-rc-chunks button").forEach(x => x.classList.toggle("on", x.dataset.rcChunk === "0"));
+    $("#f-rc-custom-len", body).value = "";
+    reparseInlineRc();
+  };
+  body.querySelectorAll("#f-rc-chunks button").forEach(btn => {
+    btn.onclick = () => {
+      rcChunkLen = Number(btn.dataset.rcChunk) || 0;
+      $("#f-rc-custom-len", body).value = "";
+      body.querySelectorAll("#f-rc-chunks button").forEach(x => x.classList.toggle("on", x === btn));
+      reparseInlineRc();
+    };
+  });
+  $("#f-rc-custom-len", body).oninput = e => {
+    const v = Number(e.target.value);
+    rcChunkLen = (v >= 4 && v <= 32) ? Math.floor(v) : 0;
+    body.querySelectorAll("#f-rc-chunks button").forEach(x => x.classList.remove("on"));
+    reparseInlineRc();
+  };
   const pwInput = $("#f-password", body);
   const pwBar = $("#f-pw-bar", body);
   pwInput.oninput = () => {
@@ -4640,6 +4988,308 @@ async function openAccountModal(id, prefill = {}) {
   };
   initCustomFields.forEach(appendCfRow);
   $("#f-add-cf", body).onclick = () => appendCfRow();
+}
+
+/**
+ * 2FA 备用验证码管理弹窗：粘贴整段文本 → 本地拆串（粘连串自动/指定位宽切分）→ 追加或替换保存。
+ * 与账号编辑弹窗内的内联区块共用 parseRecoveryCodesLocal，口径与后端 vault_db.parse_recovery_codes 一致。
+ */
+async function openRecoveryCodesModal(accountId) {
+  const a = state.accounts.find(x => x.id === accountId);
+  if (!a) return toast("账号不存在", "warn");
+  let existing = [];
+  try {
+    const r = await api(`/api/recovery_codes?id=${accountId}`);
+    existing = r.codes || [];
+  } catch (e) { /* 读不到按空处理，保存时覆盖写 */ }
+
+  let working = [];
+  let chunkLen = 0;
+
+  openModal(`2FA 备用验证码 · ${a.platform}`, `
+    <div class="field">
+      <label>
+        <span>粘贴 2FA 一次性备用验证码（支持乱序换行，或无分隔符整串自动切分）</span>
+        <button type="button" class="sm ghost" id="rcm-clear">清空</button>
+      </label>
+      <textarea id="rcm-raw" rows="4" class="mono" placeholder="支持多行、逗号/空格分隔，或粘连成一串后选下方位宽切分"></textarea>
+      <div class="rc-chunk-bar" id="rcm-chunks">
+        <button type="button" class="sm on" data-rc-chunk="0">自动识别</button>
+        <button type="button" class="sm" data-rc-chunk="6">按 6 位</button>
+        <button type="button" class="sm" data-rc-chunk="8">按 8 位</button>
+        <button type="button" class="sm" data-rc-chunk="10">按 10 位</button>
+        <input id="rcm-custom-len" type="number" min="4" max="32" placeholder="自定义位宽" style="width:96px;padding:3px 7px;font-size:12px">
+      </div>
+      <div id="rcm-hint" class="muted small"></div>
+      <div class="rc-preview-wrap" id="rcm-preview"></div>
+    </div>
+    ${existing.length ? `
+    <div class="field">
+      <label><span>账号内已有 ${existing.length} 条备用码</span></label>
+      <div class="check-row">
+        <label><input type="radio" name="rcm-merge" value="append" checked> 追加到已有（自动去重）</label>
+        <label><input type="radio" name="rcm-merge" value="replace"> 替换全部</label>
+      </div>
+    </div>` : ""}
+  `, async () => {
+    const mergeEl = document.querySelector('input[name="rcm-merge"]:checked');
+    const mergeMode = mergeEl ? mergeEl.value : "replace";
+    const { codes } = parseRecoveryCodesLocal($("#rcm-raw").value, chunkLen);
+    let finalCodes = codes;
+    if (!codes.length) {
+      // 「替换全部」且原库有条目时，允许存空列表＝清空；其余情况视为误操作
+      if (!(existing.length && mergeMode === "replace")) return toast("没有识别到可保存的备用验证码", "warn");
+      finalCodes = [];
+    } else if (existing.length && mergeMode === "append") {
+      const seen = new Set();
+      finalCodes = [];
+      for (const c of existing.concat(codes)) {
+        if (seen.has(c)) continue;
+        seen.add(c);
+        finalCodes.push(c);
+      }
+    }
+    const r = await api("/api/recovery_codes", { account_id: accountId, codes: finalCodes });
+    if (r.error) return toast(r.error, "error");
+    closeModal();
+    toast(finalCodes.length ? `已保存 ${finalCodes.length} 条备用验证码` : "备用验证码已清空", "success");
+    await loadData();
+    broadcastSync("reload");
+  }, { wide: true, saveText: "保存备用码" });
+
+  const body = $("#modal-body");
+  const rawEl = $("#rcm-raw", body);
+  const hintEl = $("#rcm-hint", body);
+  const prevEl = $("#rcm-preview", body);
+
+  const renderPreview = () => {
+    if (!working.length) {
+      prevEl.innerHTML = '<span class="muted small">粘贴后这里会显示拆好的验证码，可单条剔除</span>';
+      return;
+    }
+    prevEl.innerHTML = working.map((c, i) =>
+      `<span class="rc-preview-chip"><span>${escapeHtml(c)}</span><button type="button" data-rc-rm="${i}" title="剔除">✕</button></span>`
+    ).join("");
+    prevEl.querySelectorAll("[data-rc-rm]").forEach(b => {
+      b.onclick = () => {
+        working.splice(Number(b.dataset.rcRm), 1);
+        rawEl.value = working.join("\n");
+        renderPreview();
+      };
+    });
+  };
+
+  const reparse = () => {
+    const { codes, autoChunk } = parseRecoveryCodesLocal(rawEl.value, chunkLen);
+    working = codes;
+    if (chunkLen > 0) hintEl.textContent = `已按 ${chunkLen} 位定长切分出 ${codes.length} 条`;
+    else if (autoChunk > 0) hintEl.textContent = `检测到粘连串，已自动按 ${autoChunk} 位拆出 ${codes.length} 条`;
+    else hintEl.textContent = codes.length ? `已识别 ${codes.length} 条备用验证码` : "";
+    renderPreview();
+  };
+
+  rawEl.oninput = reparse;
+  $("#rcm-clear", body).onclick = () => {
+    rawEl.value = "";
+    chunkLen = 0;
+    body.querySelectorAll("#rcm-chunks button").forEach(x => x.classList.toggle("on", x.dataset.rcChunk === "0"));
+    $("#rcm-custom-len", body).value = "";
+    reparse();
+  };
+  body.querySelectorAll("#rcm-chunks button").forEach(btn => {
+    btn.onclick = () => {
+      chunkLen = Number(btn.dataset.rcChunk) || 0;
+      $("#rcm-custom-len", body).value = "";
+      body.querySelectorAll("#rcm-chunks button").forEach(x => x.classList.toggle("on", x === btn));
+      reparse();
+    };
+  });
+  $("#rcm-custom-len", body).oninput = e => {
+    const v = Number(e.target.value);
+    chunkLen = (v >= 4 && v <= 32) ? Math.floor(v) : 0;
+    body.querySelectorAll("#rcm-chunks button").forEach(x => x.classList.remove("on"));
+    reparse();
+  };
+  renderPreview();
+}
+
+/**
+ * 「更新凭据」弹窗：密码 / 邮箱 / 手机三页签，更新后可按勾选把旧值归档到账号历史库。
+ * 换绑邮箱/手机时只解除该账号与旧身份的 links，不删除 identities 本体（其他账号可能仍在用）。
+ */
+async function openUpdateCredentialModal(accountId, initialKind = "password") {
+  const a = state.accounts.find(x => x.id === accountId);
+  if (!a) return toast("账号不存在", "warn");
+  let ucKind = ["password", "email", "phone"].includes(initialKind) ? initialKind : "password";
+  const bound = identitiesOf(accountId);
+
+  let oldPw = "";
+  if (a.has_password) {
+    try { const r = await api(`/api/reveal?id=${accountId}`); if (r.password != null) oldPw = r.password; } catch (e) {}
+  }
+
+  const boundOf = k => bound.filter(x => x.kind === k);
+  const poolOf = k => state.identities.filter(x => x.kind === k && !bound.some(b => b.id === x.id));
+
+  const identPanel = k => {
+    const cur = boundOf(k);
+    const pool = poolOf(k);
+    const kindLabel = k === "email" ? "邮箱" : "手机号";
+    const oldOpts = [
+      ...cur.map((x, idx) => `<option value="${x.id}" ${idx === 0 ? "selected" : ""}>${escapeHtml(x.label ? `${x.label} · ${x.value}` : x.value)}</option>`),
+      `<option value="">不替换旧项，仅新增绑定</option>`,
+    ].join("");
+    return `
+      <div class="field">
+        <label><span>当前绑定的${kindLabel}</span></label>
+        <select id="uc-${k}-old">${oldOpts}</select>
+        ${cur.length ? "" : `<div class="muted small">当前没有绑定${kindLabel}，下面填写后只会新增绑定。</div>`}
+      </div>
+      <div class="field">
+        <label><span>新的${kindLabel}</span></label>
+        <input id="uc-${k}-new" list="uc-${k}-list" placeholder="${k === "email" ? "xxx@example.com" : "13800138000"}" autocomplete="off">
+        <datalist id="uc-${k}-list">${pool.map(x => `<option value="${escapeAttr(x.value)}">`).join("")}</datalist>
+      </div>
+      ${pool.length ? `<div class="ident-quick-pills">${pool.map(x => `<button type="button" class="sm ghost" data-uc-pick="${k}" data-uc-val="${escapeAttr(x.value)}">${escapeHtml(x.value)}</button>`).join("")}</div>` : ""}
+      <div class="field"><label><span>标签（可选）</span></label><input id="uc-${k}-label" placeholder="例如 主力邮箱 / 备用手机"></div>
+      <div class="check-row">
+        <label><input type="checkbox" id="uc-${k}-save-hist" checked> 将旧${kindLabel}存入账号历史</label>
+      </div>`;
+  };
+
+  openModal(`更新凭据 · ${a.platform}`, `
+    <div class="tabs" id="uc-tabs">
+      <button type="button" data-uc-tab="password" class="${ucKind === "password" ? "on" : ""}">登录密码</button>
+      <button type="button" data-uc-tab="email" class="${ucKind === "email" ? "on" : ""}">绑定邮箱</button>
+      <button type="button" data-uc-tab="phone" class="${ucKind === "phone" ? "on" : ""}">绑定手机</button>
+    </div>
+    <div id="uc-panel-password" ${ucKind === "password" ? "" : "hidden"}>
+      <div class="field">
+        <label><span>当前密码（仅供核对）</span></label>
+        <div class="cred-val">
+          <span class="mono" id="uc-old-pw">${oldPw ? "••••••••••••" : "未设置密码"}</span>
+          ${oldPw ? `<div class="cred-ops"><button type="button" class="icon-btn" id="uc-pw-eye" title="显示原密码">${ICONS.eye}</button></div>` : ""}
+        </div>
+      </div>
+      <div class="field">
+        <label><span>新密码</span><button type="button" class="sm" id="uc-toggle-gen">🎲 生成强密码</button></label>
+        <input id="uc-new-pw" type="password" placeholder="输入新密码" autocomplete="off" spellcheck="false">
+        <div class="strength-bar" id="uc-pw-bar"><span></span><span></span><span></span><span></span></div>
+        <div class="gen-inline" id="uc-gen-box" hidden>
+          <div class="row">
+            <span class="muted small" style="white-space:nowrap">长度：<strong id="ucg-len-v">16</strong></span>
+            <input type="range" id="ucg-len" min="8" max="40" value="16" style="padding:0">
+            <button type="button" class="sm primary" id="ucg-roll">换一个并填入</button>
+          </div>
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="uc-pw-save-hist" ${oldPw ? "checked" : "disabled"}> 将旧密码存入账号历史库</label>
+      </div>
+    </div>
+    <div id="uc-panel-email" ${ucKind === "email" ? "" : "hidden"}>${identPanel("email")}</div>
+    <div id="uc-panel-phone" ${ucKind === "phone" ? "" : "hidden"}>${identPanel("phone")}</div>
+  `, async () => {
+    if (ucKind === "password") {
+      const pw = $("#uc-new-pw").value;
+      if (!pw) return toast("请输入新密码", "warn");
+      const histCb = $("#uc-pw-save-hist");
+      const r = await api("/api/account_update_credential", {
+        account_id: accountId,
+        kind: "password",
+        new_password: pw,
+        save_old_to_history: !!(oldPw && histCb && !histCb.disabled && histCb.checked),
+      });
+      if (r.error) return toast(r.error, "error");
+      closeModal();
+      toast("密码已更新" + (r.archived_old ? "，旧密码已存入历史" : ""), "success");
+    } else {
+      const oldSel = $(`#uc-${ucKind}-old`);
+      const newVal = $(`#uc-${ucKind}-new`).value.trim();
+      if (!newVal) return toast(ucKind === "email" ? "请输入新邮箱" : "请输入新手机号", "warn");
+      const histCb = $(`#uc-${ucKind}-save-hist`);
+      const payload = { account_id: accountId, kind: ucKind, new_value: newVal };
+      if (oldSel && oldSel.value) payload.old_identity_id = Number(oldSel.value);
+      const lbl = $(`#uc-${ucKind}-label`).value.trim();
+      if (lbl) payload.new_label = lbl;
+      payload.save_old_to_history = !!(oldSel && oldSel.value && histCb && !histCb.disabled && histCb.checked);
+      const r = await api("/api/account_update_credential", payload);
+      if (r.error) return toast(r.error, "error");
+      closeModal();
+      toast((ucKind === "email" ? "邮箱" : "手机号") + "已更新" + (r.archived_old ? "，旧值已存入历史" : ""), "success");
+    }
+    await loadData();
+    broadcastSync("reload");
+  }, { wide: true, saveText: "确认更新" });
+
+  const body = $("#modal-body");
+  const setKind = k => {
+    ucKind = k;
+    body.querySelectorAll("#uc-tabs button").forEach(b => b.classList.toggle("on", b.dataset.ucTab === k));
+    ["password", "email", "phone"].forEach(x => {
+      const panel = $(`#uc-panel-${x}`, body);
+      if (panel) panel.hidden = x !== k;
+    });
+  };
+  body.querySelectorAll("#uc-tabs button").forEach(b => { b.onclick = () => setKind(b.dataset.ucTab); });
+
+  // 密码页：强度、生成器、原密码显隐
+  const pwIn = $("#uc-new-pw", body);
+  const pwBar = $("#uc-pw-bar", body);
+  pwIn.oninput = () => {
+    const s = localEvaluateScore(pwIn.value);
+    pwBar.className = "strength-bar" + (s ? " s" + s : "");
+  };
+  $("#uc-toggle-gen", body).onclick = () => {
+    const box = $("#uc-gen-box", body);
+    box.hidden = !box.hidden;
+    if (!box.hidden && !pwIn.value) $("#ucg-roll", body).click();
+  };
+  $("#ucg-len", body).oninput = e => { $("#ucg-len-v", body).textContent = e.target.value; };
+  $("#ucg-roll", body).onclick = async () => {
+    const r = await api("/api/generate_password", {
+      length: Number($("#ucg-len", body).value),
+      symbols: true,
+      mode: "random",
+      exclude_ambiguous: true,
+    });
+    if (r.password) {
+      pwIn.value = r.password;
+      pwIn.dispatchEvent(new Event("input"));
+    }
+  };
+  const eyeBtn = $("#uc-pw-eye", body);
+  if (eyeBtn) {
+    let shown = false;
+    eyeBtn.onclick = () => {
+      shown = !shown;
+      $("#uc-old-pw", body).textContent = shown ? oldPw : "••••••••••••";
+      eyeBtn.innerHTML = shown ? ICONS.eyeOff : ICONS.eye;
+    };
+  }
+
+  // 邮箱/手机页：旧项选空时禁止勾选「存入历史」
+  ["email", "phone"].forEach(k => {
+    const sel = $(`#uc-${k}-old`, body);
+    const cb = $(`#uc-${k}-save-hist`, body);
+    if (sel && cb) {
+      const sync = () => {
+        const hasOld = !!sel.value;
+        if (hasOld && cb.disabled) cb.checked = true;
+        cb.disabled = !hasOld;
+        if (!hasOld) cb.checked = false;
+      };
+      sel.onchange = sync;
+      sync();
+    }
+    body.querySelectorAll(`[data-uc-pick="${k}"]`).forEach(btn => {
+      btn.onclick = () => {
+        const inp = $(`#uc-${k}-new`, body);
+        inp.value = btn.dataset.ucVal;
+        inp.focus();
+      };
+    });
+  });
 }
 
 function openIdentityModal(id) {

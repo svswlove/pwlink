@@ -514,7 +514,7 @@ _IDLE_UNIT = float(os.environ.get("PWGRAPH_IDLE_SECONDS_PER_MIN", "60") or "60")
 # 用白名单而不是黑名单：否则任何未知路径（包 404）都能拿来无限续命。
 _ACTIVITY_GET = {
     "/api/graph", "/api/reveal", "/api/totp", "/api/totp_all",
-    "/api/custom_fields", "/api/history", "/api/backup_db",
+    "/api/custom_fields", "/api/recovery_codes", "/api/history", "/api/backup_db",
     "/api/pending_list", "/api/sync/status",
 }
 # 这些 GET 不代表"人在操作"：探活、状态轮询、页面壳体、静态资源
@@ -1498,6 +1498,22 @@ class Handler(SimpleHTTPRequestHandler):
             if fields is None:
                 return self._json({"error": "not found"}, 404)
             return self._json({"fields": fields})
+
+        if path == "/api/recovery_codes":
+            key = self._require_key()
+            if key is None:
+                return
+            try:
+                aid = int(qs.get("id", [""])[0])
+            except ValueError:
+                return self._json({"error": "invalid id"}, 400)
+            try:
+                codes = REPO.get_recovery_codes(key, aid)
+            except Exception:
+                return self._json({"error": "decrypt failed"}, 500)
+            if codes is None:
+                return self._json({"error": "not found"}, 404)
+            return self._json({"codes": codes})
 
         if path == "/api/history":
             key = self._require_key()
@@ -2521,6 +2537,37 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError as exc:
                 return self._json({"error": str(exc)}, 400)
             return self._json({"ok": True, "id": aid})
+
+        if path == "/api/account_update_credential":
+            key = self._require_key()
+            if key is None:
+                return
+            try:
+                res = REPO.update_account_credential(key, body)
+            except LookupError as exc:
+                return self._json({"error": str(exc)}, 404)
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json(res)
+
+        if path == "/api/recovery_codes":
+            key = self._require_key()
+            if key is None:
+                return
+            try:
+                aid = int(body.get("account_id"))
+            except (TypeError, ValueError):
+                return self._json({"error": "缺少有效账号 id"}, 400)
+            raw_codes = body.get("codes")
+            if not isinstance(raw_codes, list):
+                return self._json({"error": "备用验证码列表格式无效"}, 400)
+            try:
+                saved = REPO.save_recovery_codes(key, aid, raw_codes)
+            except LookupError as exc:
+                return self._json({"error": str(exc)}, 404)
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({"ok": True, "codes": saved})
 
         if path == "/api/account_pin":
             if self._require_key() is None:

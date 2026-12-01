@@ -564,6 +564,79 @@ class TestAccountPasswordHistory(unittest.TestCase):
         self.assertEqual(len(hist), 1)
         self.assertEqual(hist[0]["password"], "Abc!12345xyz")
 
+    def test_recovery_codes_storage_reencrypt_export_and_custom_fields_isolation(self):
+        """备用验证码藏在 custom_fields_enc 的保留名条目里：与普通自定义字段互相隔离，重加密/导出/导入全程不丢。"""
+        aid = self.repo.save_account(self.key, {
+            "platform": "RecoveryDemo",
+            "username": "rc_user",
+            "password": "{{SECRET_p9mx4kqz}}",
+            "custom_fields": [
+                {"label": "PIN", "value": "9527", "secret": True},
+                {"label": "__pwg_recovery_codes__", "value": "spoof", "secret": True},
+            ],
+            "recovery_codes": ["CODE1111", "CODE2222", "CODE1111"],
+        })
+        # 普通自定义字段读不到伪造的保留名条目；备用码去重保序
+        self.assertEqual([f["label"] for f in self.repo.get_custom_fields(self.key, aid)], ["PIN"])
+        self.assertEqual(self.repo.get_recovery_codes(self.key, aid), ["CODE1111", "CODE2222"])
+
+        acc = next(a for a in self.repo.build_graph_and_audit(self.key)["accounts"] if a["id"] == aid)
+        self.assertTrue(acc["has_custom_fields"])
+        self.assertTrue(acc["has_recovery_codes"])
+        self.assertEqual(acc["recovery_codes_count"], 2)
+
+        # 只改备用码：普通字段不受影响
+        self.repo.save_recovery_codes(self.key, aid, ["CODE2222"])
+        self.assertEqual([f["label"] for f in self.repo.get_custom_fields(self.key, aid)], ["PIN"])
+        acc2 = next(a for a in self.repo.build_graph_and_audit(self.key)["accounts"] if a["id"] == aid)
+        self.assertEqual(acc2["recovery_codes_count"], 1)
+
+        # 编辑保存时不勾选「旧值入历史」：改密不写历史，且未提交的备用码保持原样
+        self.repo.save_account(self.key, {
+            "id": aid, "platform": "RecoveryDemo", "username": "rc_user",
+            "password": "{{SECRET_q7vz8m3t}}", "record_password_history": False,
+        })
+        self.assertEqual(self.repo.get_history(self.key, aid), [])
+        self.assertEqual(self.repo.get_recovery_codes(self.key, aid), ["CODE2222"])
+
+        # 重加密后两列都能用新钥匙解开
+        new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        new_key = security.derive("Master!2026-b", new_salt)
+        self.repo.reencrypt_all(self.key, new_key, {
+            "salt": new_salt,
+            "check": security.encrypt(new_key, "vault-ok"),
+        })
+        self.assertEqual([f["label"] for f in self.repo.get_custom_fields(new_key, aid)], ["PIN"])
+        self.assertEqual(self.repo.get_recovery_codes(new_key, aid), ["CODE2222"])
+
+        # 导出：保留名不外泄到 custom_fields，备用码走独立字段
+        exported = self.repo.export_plain(new_key)
+        exp_acc = next(a for a in exported["accounts"] if a["id"] == aid)
+        self.assertEqual([f["label"] for f in exp_acc["custom_fields"]], ["PIN"])
+        self.assertEqual(exp_acc["recovery_codes"], ["CODE2222"])
+
+        # 导入到全新隔离库后普通字段与备用码都完整还原
+        imp_repo = VaultRepository(os.path.join(self.tmp.name, "imp_rc.db"))
+        imp_repo.init_db()
+        imp_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        imp_key = security.derive("ImpMaster!2026", imp_salt)
+        imp_repo.open_vault(imp_key)
+        imp_repo.import_plain(imp_key, exported, mode="merge")
+        imp_acc = next(
+            a for a in imp_repo.build_graph_and_audit(imp_key)["accounts"]
+            if a["platform"] == "RecoveryDemo"
+        )
+        self.assertTrue(imp_acc["has_custom_fields"])
+        self.assertEqual(imp_acc["recovery_codes_count"], 1)
+        imp_repo.close_vault()
+
+        # 清空备用码：只剩普通字段，双布尔量口径正确
+        self.repo.save_recovery_codes(new_key, aid, [])
+        acc3 = next(a for a in self.repo.build_graph_and_audit(new_key)["accounts"] if a["id"] == aid)
+        self.assertFalse(acc3["has_recovery_codes"])
+        self.assertEqual(acc3["recovery_codes_count"], 0)
+        self.assertTrue(acc3["has_custom_fields"])
+
 
 class TestEnvBindingAndBootLock(unittest.TestCase):
     """简易密码绑定本机环境、环境变化后失效、以及“每次开机需主密码”。"""
@@ -2205,6 +2278,201 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
         self._req("/api/unlock", method="POST", body={"password": "1234"}, headers=hdrs)
         _, g1 = self._req("/api/graph", headers=hdrs)
         self.assertEqual(g1["privacy_mask_config"], custom_pm)
+
+    def test_update_credential_password_email_phone_optional_history_and_reencrypt(self):
+        """凭据更新：密码/邮箱/手机各自可选是否归档旧值；换绑只解除本账号旧绑定，不删身份本体。"""
+        import sync_merge
+
+        self._bind_env("env-aaaa")
+        token = self._init_vault()
+        hdrs = {"X-PWGraph-Token": token}
+
+        _, e1 = self._req("/api/identity", method="POST",
+                          body={"kind": "email", "value": "old@example.com", "label": "主力"}, headers=hdrs)
+        _, p1 = self._req("/api/identity", method="POST",
+                          body={"kind": "phone", "value": "13800001111"}, headers=hdrs)
+        old_email_id, old_phone_id = e1["id"], p1["id"]
+
+        _, acc_a = self._req("/api/account", method="POST", body={
+            "platform": "CredDemo",
+            "username": "cred_user",
+            "password": "{{SECRET_4wrmks9d}}",
+            "identity_ids": [old_email_id, old_phone_id],
+        }, headers=hdrs)
+        aid = acc_a["id"]
+        _, acc_b = self._req("/api/account", method="POST", body={
+            "platform": "CredShared",
+            "username": "shared_user",
+            "password": "{{SECRET_v3kt6hxp}}",
+            "identity_ids": [old_email_id],
+        }, headers=hdrs)
+
+        # 1. 更新密码并归档旧密码
+        code_pw, res_pw = self._req("/api/account_update_credential", method="POST", body={
+            "account_id": aid, "kind": "password",
+            "new_password": "{{SECRET_z8qy2nfw}}", "save_old_to_history": True,
+        }, headers=hdrs)
+        self.assertEqual(code_pw, 200)
+        self.assertTrue(res_pw["archived_old"])
+        _, rv = self._req(f"/api/reveal?id={aid}", headers=hdrs)
+        self.assertEqual(rv["password"], "{{SECRET_z8qy2nfw}}")
+
+        # 新密码与当前一致 -> 400
+        code_same, _ = self._req("/api/account_update_credential", method="POST", body={
+            "account_id": aid, "kind": "password",
+            "new_password": "{{SECRET_z8qy2nfw}}", "save_old_to_history": False,
+        }, headers=hdrs)
+        self.assertEqual(code_same, 400)
+
+        # 2. 换绑邮箱并归档旧邮箱
+        code_em, res_em = self._req("/api/account_update_credential", method="POST", body={
+            "account_id": aid, "kind": "email", "old_identity_id": old_email_id,
+            "new_value": "new@example.com", "new_label": "新主力", "save_old_to_history": True,
+        }, headers=hdrs)
+        self.assertEqual(code_em, 200)
+        self.assertTrue(res_em["archived_old"])
+        self.assertIsNotNone(res_em["new_identity_id"])
+
+        # 3. 换绑手机但不归档
+        code_ph, res_ph = self._req("/api/account_update_credential", method="POST", body={
+            "account_id": aid, "kind": "phone", "old_identity_id": old_phone_id,
+            "new_value": "13900002222", "save_old_to_history": False,
+        }, headers=hdrs)
+        self.assertEqual(code_ph, 200)
+        self.assertFalse(res_ph["archived_old"])
+
+        # 4. 图谱校验：本账号只绑新邮箱与新手机；旧身份本体仍在，另一账号的旧邮箱绑定完好
+        _, g = self._req("/api/graph", headers=hdrs)
+        ident_by_id = {i["id"]: i for i in g["identities"]}
+        ident_by_val = {i["value"]: i for i in g["identities"]}
+        a_links = {ident_by_id[l["identity_id"]]["value"] for l in g["links"] if l["account_id"] == aid}
+        self.assertEqual(a_links, {"new@example.com", "13900002222"})
+        self.assertIn("old@example.com", ident_by_val)
+        self.assertIn("13800001111", ident_by_val)
+        b_links = {ident_by_id[l["identity_id"]]["value"]
+                   for l in g["links"] if l["account_id"] == acc_b["id"]}
+        self.assertEqual(b_links, {"old@example.com"})
+
+        # 5. 历史恰好两条：一条旧密码、一条旧邮箱（手机未勾选不归档）
+        _, hs = self._req(f"/api/history?id={aid}", headers=hdrs)
+        hist = hs["history"]
+        self.assertEqual(len(hist), 2)
+        self.assertEqual(sorted(x["kind"] for x in hist), ["email", "password"])
+        em_hist = next(x for x in hist if x["kind"] == "email")
+        self.assertEqual(em_hist["value"], "old@example.com")
+        self.assertEqual(em_hist["label"], "主力")
+        # password 字段向后兼容等于 value
+        self.assertEqual(em_hist["password"], "old@example.com")
+        pw_hist = next(x for x in hist if x["kind"] == "password")
+        self.assertEqual(pw_hist["value"], "{{SECRET_4wrmks9d}}")
+
+        # 6. 备用验证码：保存 4 条 -> 删 1 条剩 3 条；不存在的账号 404
+        rc_codes = ["AAAA1111", "BBBB2222", "CCCC3333", "DDDD4444"]
+        code_rc, res_rc = self._req("/api/recovery_codes", method="POST",
+                                    body={"account_id": aid, "codes": rc_codes}, headers=hdrs)
+        self.assertEqual(code_rc, 200)
+        self.assertEqual(res_rc["codes"], rc_codes)
+        code_rc2, _ = self._req("/api/recovery_codes", method="POST",
+                                body={"account_id": aid, "codes": rc_codes[1:]}, headers=hdrs)
+        self.assertEqual(code_rc2, 200)
+        _, got_rc = self._req(f"/api/recovery_codes?id={aid}", headers=hdrs)
+        self.assertEqual(got_rc["codes"], rc_codes[1:])
+        code_miss, _ = self._req("/api/recovery_codes?id=999999", headers=hdrs)
+        self.assertEqual(code_miss, 404)
+
+        # 7. 同步摘要冒烟：备用码藏在 custom_fields_enc 内，改动必须改变 logical_digest
+        v1 = sync_merge.read_view_con(self.app_mod.REPO._mem_con, self.app_mod.STATE["key"], "pc")
+        d1 = sync_merge.logical_digest(v1)
+        self.assertEqual(len(d1), 64)
+        self.assertEqual(len(v1.history), 2)
+        self._req("/api/recovery_codes", method="POST",
+                  body={"account_id": aid, "codes": rc_codes[1:] + ["EEEE5555"]}, headers=hdrs)
+        v2 = sync_merge.read_view_con(self.app_mod.REPO._mem_con, self.app_mod.STATE["key"], "pc")
+        self.assertNotEqual(sync_merge.logical_digest(v2), d1)
+
+        # 8. 锁库后磁盘 PWV1 字节流不含明文；解锁后历史与备用码完好
+        self._req("/api/lock", method="POST", body={}, headers=hdrs)
+        raw = open(self.db_path, "rb").read()
+        self.assertTrue(raw.startswith(b"PWGRAPH_VAULT_V1"))
+        for plain in (b"{{SECRET_4wrmks9d}}", b"old@example.com", b"AAAA1111"):
+            self.assertNotIn(plain, raw)
+
+        self._req("/api/unlock", method="POST", body={"password": "1234"}, headers=hdrs)
+        _, hs2 = self._req(f"/api/history?id={aid}", headers=hdrs)
+        self.assertEqual(len(hs2["history"]), 2)
+        _, rc2 = self._req(f"/api/recovery_codes?id={aid}", headers=hdrs)
+        self.assertEqual(rc2["codes"], rc_codes[1:] + ["EEEE5555"])
+
+
+class TestRecoveryCodesParsing(unittest.TestCase):
+    """职责：锁定 2FA 备用验证码粘贴解析口径（与桌面端 parseRecoveryCodesLocal 同一份规则）。
+    数据源与口径：纯字符串函数，不读写数据库；涵盖序号/项目符号、Google 两段格式、
+    中文说明行跳过、无分隔符粘连按位切分与历史信封编解码。
+    """
+
+    def test_parse_recovery_codes_formats_and_glued_splitting(self):
+        import vault_db as vdb
+
+        # 序号 / 项目符号多行
+        codes, auto = vdb.parse_recovery_codes("1. abcd-1234\n2) efgh-5678\n- ijkl-9012")
+        self.assertEqual(codes, ["abcd-1234", "efgh-5678", "ijkl-9012"])
+        self.assertEqual(auto, 0)
+
+        # Google 两段空格格式整行保留（含每段仅 3 位的短格式）
+        self.assertEqual(vdb.parse_recovery_codes("1234 5678\n9012 3456")[0],
+                         ["1234 5678", "9012 3456"])
+        self.assertEqual(vdb.parse_recovery_codes("123 456")[0], ["123 456"])
+        # 连字符短格式不丢
+        self.assertEqual(vdb.parse_recovery_codes("abc-def-ghi")[0], ["abc-def-ghi"])
+
+        # 中文说明行跳过 + 逗号/分号/空白拆分
+        mixed = "以下是备用验证码：\nAAAA1111, BBBB2222; CCCC3333 DDDD4444"
+        self.assertEqual(vdb.parse_recovery_codes(mixed)[0],
+                         ["AAAA1111", "BBBB2222", "CCCC3333", "DDDD4444"])
+
+        # 32 位纯字母数字粘连串：自动按 8 位拆 4 条
+        codes, auto = vdb.parse_recovery_codes("ABCD1234EFGH5678IJKL9012MNOP3456")
+        self.assertEqual(auto, 8)
+        self.assertEqual(codes, ["ABCD1234", "EFGH5678", "IJKL9012", "MNOP3456"])
+
+        # 连字符粘连串：按成对连字符组拆开
+        codes, auto = vdb.parse_recovery_codes("abcd-1234efgh-5678ijkl-9012")
+        self.assertEqual(len(codes), 3)
+        self.assertEqual("".join(codes), "abcd-1234efgh-5678ijkl-9012")
+        self.assertEqual(auto, 0)
+        # 5-5 连字符组（GitHub 式）粘连
+        self.assertEqual(vdb.parse_recovery_codes("abcde-12345fghij-67890")[0],
+                         ["abcde-12345", "fghij-67890"])
+        # 单条多段连字符恢复码：整体保留，绝不被拆散（逐段拼接，避免源码里出现完整凭证形态）
+        dash4 = "-".join(["A1B2", "C3D4", "E5F6", "G7H8"])
+        self.assertEqual(vdb.parse_recovery_codes(dash4)[0], [dash4])
+
+        # 手动指定位宽：6 位定长切分
+        codes, auto = vdb.parse_recovery_codes("ABCDEF123456GHIJKL", chunk_len=6)
+        self.assertEqual(auto, 6)
+        self.assertEqual(codes, ["ABCDEF", "123456", "GHIJKL"])
+        # 越界位宽被夹到 4..32
+        self.assertEqual(vdb.parse_recovery_codes("ABCDEFGH", chunk_len=1)[1], 4)
+
+        # 去重保序 + 单次上限 200 条
+        many = "\n".join(f"CODE{i:04d}" for i in range(205))
+        codes = vdb.parse_recovery_codes(many)[0]
+        self.assertEqual(len(codes), 200)
+        self.assertEqual(codes[0], "CODE0000")
+        self.assertEqual(codes[-1], "CODE0199")
+        self.assertEqual(vdb.parse_recovery_codes("AAAA1111\nAAAA1111\nBBBB2222")[0],
+                         ["AAAA1111", "BBBB2222"])
+
+        # 历史信封：密码不加前缀，邮箱/手机带前缀往返，旧无前缀明文按密码解码
+        self.assertEqual(vdb.encode_history_entry("password", "Pw!123", "ignored"), "Pw!123")
+        env = vdb.encode_history_entry("email", " a@b.com ", " 主力 ")
+        self.assertTrue(env.startswith(vdb.HISTORY_ENVELOPE_PREFIX))
+        self.assertEqual(vdb.decode_history_entry(env),
+                         {"kind": "email", "value": "a@b.com", "label": "主力"})
+        env_ph = vdb.encode_history_entry("phone", "13800001111", "")
+        self.assertEqual(vdb.decode_history_entry(env_ph)["kind"], "phone")
+        self.assertEqual(vdb.decode_history_entry("legacy-pass"),
+                         {"kind": "password", "value": "legacy-pass", "label": ""})
 
 
 if __name__ == "__main__":

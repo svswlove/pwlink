@@ -17,6 +17,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import struct
@@ -41,6 +42,134 @@ from security import (
 _PWV1_MAGIC = b"PWGRAPH_VAULT_V1"
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _MAX_HEADER_BYTES = 1024 * 1024
+
+# 双端共享的逻辑复用约定（零 Schema 破坏，同步层按字段密文摘要与密文重封原生兼容）：
+# 1. 邮箱/手机历史借用 password_history.password_enc：加固定前缀区分密码明文；
+# 2. 2FA 备用验证码借用 custom_fields_enc 中固定保留名条目存 JSON 数组。
+HISTORY_ENVELOPE_PREFIX = "\x1fpwg_hist_v1:"
+RECOVERY_CODES_FIELD_LABEL = "__pwg_recovery_codes__"
+
+_RC_LINE_PREFIX_RE = re.compile(r"^(?:\d{1,2}[.)、:：\]]|[-•*·●▪])\s*")
+_RC_ALNUM_RE = re.compile(r"^[A-Za-z0-9]+$")
+_RC_TWO_GROUP_LINE_RE = re.compile(r"^([A-Za-z0-9]{3,6})\s+([A-Za-z0-9]{3,6})$")
+_RC_HYPHEN_PAIR_PATTERNS = (
+    re.compile(r"[A-Za-z0-9]{4}-[A-Za-z0-9]{4}"),
+    re.compile(r"[A-Za-z0-9]{5}-[A-Za-z0-9]{5}"),
+)
+_RC_TOKEN_SPLIT_RE = re.compile(r"[,;|，；\s]+")
+_RC_EDGE_PUNCT_RE = re.compile(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$")
+
+
+def encode_history_entry(kind: str, value: str, label: str = "") -> str:
+    """将历史条目（password/email/phone）编码为可写入 password_enc 的明文载荷。"""
+    k = (kind or "password").strip().lower()
+    if k not in ("password", "email", "phone"):
+        k = "password"
+    if k == "password":
+        return str(value or "")
+    payload = {"kind": k, "value": str(value or "").strip(), "label": str(label or "").strip()}
+    return HISTORY_ENVELOPE_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def decode_history_entry(plain: str) -> dict:
+    """解析 password_history 解密后的明文载荷：兼容无前缀的旧密码及信封封装的邮箱/手机历史。"""
+    raw = str(plain or "")
+    if raw.startswith(HISTORY_ENVELOPE_PREFIX):
+        try:
+            obj = json.loads(raw[len(HISTORY_ENVELOPE_PREFIX):])
+            if isinstance(obj, dict):
+                k = str(obj.get("kind") or "").strip().lower()
+                if k in ("email", "phone", "password"):
+                    return {
+                        "kind": k,
+                        "value": str(obj.get("value") or ""),
+                        "label": str(obj.get("label") or ""),
+                    }
+        except Exception:
+            pass
+    return {"kind": "password", "value": raw, "label": ""}
+
+
+def normalize_recovery_codes_list(raw_codes) -> list[str]:
+    """清洗并去重保序备用验证码列表（最多 200 条，单条 ≤64 字符）。"""
+    if not isinstance(raw_codes, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_codes:
+        s = str(item or "").strip()[:64]
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+        if len(out) >= 200:
+            break
+    return out
+
+
+def parse_recovery_codes(raw_text: str, chunk_len: int = 0) -> tuple[list[str], int]:
+    """从粘贴文本解析备用验证码列表，支持自动拆串、连字符/空格格式保留与无分隔符粘连按位切分。
+
+    返回 (codes, auto_chunk)：当未指定 chunk_len 但触发等长切分时，auto_chunk 为推断位宽，否则为 0。
+    """
+    text = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return [], 0
+
+    try:
+        req_chunk = int(chunk_len or 0)
+    except (TypeError, ValueError):
+        req_chunk = 0
+
+    if req_chunk > 0:
+        w = max(4, min(32, req_chunk))
+        stripped = re.sub(r"[^A-Za-z0-9]", "", text)
+        parts = [stripped[i:i + w] for i in range(0, len(stripped), w) if stripped[i:i + w]]
+        return normalize_recovery_codes_list(parts), w
+
+    tokens: list[str] = []
+    for raw_line in text.split("\n"):
+        line = _RC_LINE_PREFIX_RE.sub("", raw_line.strip()).strip()
+        if not line:
+            continue
+        # 若去掉常见中文、标点、空白后仍不足 4 个字母数字，则视作纯说明文字跳过
+        alnum_only = re.sub(r"[^A-Za-z0-9]", "", line)
+        if len(alnum_only) < 4:
+            continue
+        # 如 Google 常见 "1234 5678" 格式整行保留为单条（归一化中间单空格）
+        m_two = _RC_TWO_GROUP_LINE_RE.match(line)
+        if m_two:
+            tokens.append(f"{m_two.group(1)} {m_two.group(2)}")
+            continue
+        for seg in _RC_TOKEN_SPLIT_RE.split(line):
+            tok = _RC_EDGE_PUNCT_RE.sub("", seg.strip())
+            tok = _RC_LINE_PREFIX_RE.sub("", tok)
+            if not tok:
+                continue
+            alnum_tok = re.sub(r"[^A-Za-z0-9]", "", tok)
+            if len(alnum_tok) < 4:
+                continue
+            tokens.append(tok)
+
+    auto_chunk = 0
+    if len(tokens) == 1 and len(tokens[0]) >= 16:
+        single = tokens[0]
+        # 只处理「成对连字符组被粘连」的情形（如 abcd-1234 紧跟 efgh-5678 中间没有分隔符），
+        # 单条多段连字符恢复码整体保留为一条，绝不拆散。
+        for pair_re in _RC_HYPHEN_PAIR_PATTERNS:
+            hyph_parts = pair_re.findall(single)
+            if len(hyph_parts) >= 2 and "".join(hyph_parts) == single:
+                tokens = hyph_parts
+                break
+        if len(tokens) == 1 and _RC_ALNUM_RE.match(single):
+            total_len = len(single)
+            for k in (8, 10, 6, 12, 9, 7):
+                if total_len % k == 0 and 2 <= total_len // k <= 32:
+                    tokens = [single[i:i + k] for i in range(0, total_len, k)]
+                    auto_chunk = k
+                    break
+
+    return normalize_recovery_codes_list(tokens), auto_chunk
 # 同步版本号/修改历史/未分类排序位置/隐私遮罩范围配置只存加密 SQLite 内，绝不写进未加密的 PWV1 容器头
 _PRIVATE_META_KEYS = frozenset({
     "vault_rev",
@@ -1305,34 +1434,50 @@ class VaultRepository:
                 totp_enc = encrypt(key, raw_totp)
 
         cf_supplied = "custom_fields" in body
-        cf_enc = None
+        cleaned_cf = []
         if cf_supplied:
             raw_cf = body.get("custom_fields") or []
             if not isinstance(raw_cf, list):
                 raise ValueError("自定义字段格式无效")
-            cleaned = []
             for item in raw_cf:
                 if not isinstance(item, dict):
                     continue
                 lbl = str(item.get("label") or "").strip()
                 val = str(item.get("value") or "").strip()
+                # 防止普通自定义字段误占或伪造备用验证码保留名
+                if lbl == RECOVERY_CODES_FIELD_LABEL:
+                    continue
                 if not lbl and not val:
                     continue
-                cleaned.append({
+                cleaned_cf.append({
                     "label": lbl or "字段",
                     "value": val,
                     "secret": bool(item.get("secret")),
                 })
-            if cleaned:
-                cf_enc = encrypt(key, json.dumps(cleaned, ensure_ascii=False))
+
+        rc_supplied = "recovery_codes" in body
+        cleaned_rc: list[str] = []
+        if rc_supplied:
+            raw_rc = body.get("recovery_codes")
+            if raw_rc is None:
+                cleaned_rc = []
+            elif isinstance(raw_rc, list):
+                cleaned_rc = normalize_recovery_codes_list(raw_rc)
+            elif isinstance(raw_rc, str):
+                cleaned_rc, _ = parse_recovery_codes(raw_rc)
+            else:
+                raise ValueError("备用验证码格式无效")
+
+        record_pw_hist = bool(body.get("record_password_history", True))
 
         with self.connect() as con:
             self._materialize_categories_con(con, now)
             if category:
                 self._ensure_category_exists_con(con, category, now)
+            old_cf_enc = None
             if aid:
                 existing = con.execute(
-                    "SELECT id, password_enc FROM accounts WHERE id=?", (aid,)
+                    "SELECT id, password_enc, custom_fields_enc FROM accounts WHERE id=?", (aid,)
                 ).fetchone()
                 if not existing:
                     raise LookupError("账号不存在")
@@ -1341,6 +1486,7 @@ class VaultRepository:
                     (platform, username, url, category, note, now, aid),
                 )
                 old_enc = existing["password_enc"]
+                old_cf_enc = existing["custom_fields_enc"]
             else:
                 pinned = 1 if body.get("pinned") else 0
                 cur = con.execute(
@@ -1355,7 +1501,8 @@ class VaultRepository:
                 con.execute("UPDATE accounts SET pinned=? WHERE id=?", (1 if body.get("pinned") else 0, aid))
 
             if body.get("clear_password"):
-                self._record_password_history(con, aid, old_enc)
+                if record_pw_hist:
+                    self._record_password_history(con, aid, old_enc)
                 con.execute("UPDATE accounts SET password_enc=NULL, updated_at=? WHERE id=?", (now, aid))
             elif "password" in body and body.get("password") not in (None, "", "\u2022" * 8):
                 new_plain = str(body["password"])
@@ -1366,7 +1513,8 @@ class VaultRepository:
                     except Exception:
                         same_as_old = False
                 if not same_as_old:
-                    self._record_password_history(con, aid, old_enc)
+                    if record_pw_hist:
+                        self._record_password_history(con, aid, old_enc)
                     con.execute(
                         "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
                         (encrypt(key, new_plain), now, aid),
@@ -1374,8 +1522,12 @@ class VaultRepository:
 
             if totp_supplied:
                 con.execute("UPDATE accounts SET totp_enc=?, updated_at=? WHERE id=?", (totp_enc, now, aid))
-            if cf_supplied:
-                con.execute("UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?", (cf_enc, now, aid))
+            if cf_supplied or rc_supplied:
+                cur_normal, cur_rc = self._split_custom_fields_enc(key, old_cf_enc, ignore_errors=True)
+                final_normal = cleaned_cf if cf_supplied else cur_normal
+                final_rc = cleaned_rc if rc_supplied else cur_rc
+                final_cf_enc = self._pack_custom_fields_enc(key, final_normal, final_rc)
+                con.execute("UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?", (final_cf_enc, now, aid))
 
             # 可选全量同步已有身份勾选
             if "identity_ids" in body and isinstance(body.get("identity_ids"), list):
@@ -1787,17 +1939,94 @@ class VaultRepository:
             items.append(base)
         return items
 
+    @staticmethod
+    def _split_custom_fields_enc(
+        key: bytes, cf_enc: str | None, ignore_errors: bool = False
+    ) -> tuple[list[dict], list[str]]:
+        """将 accounts.custom_fields_enc 拆分为 (普通自定义字段列表, 备用验证码列表)。"""
+        if not cf_enc:
+            return [], []
+        try:
+            plain = decrypt(key, cf_enc)
+            data = json.loads(plain)
+        except Exception:
+            if ignore_errors:
+                return [], []
+            raise
+        if not isinstance(data, list):
+            return [], []
+        normal: list[dict] = []
+        recovery: list[str] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            lbl = str(item.get("label") or "").strip()
+            if lbl == RECOVERY_CODES_FIELD_LABEL:
+                try:
+                    arr = json.loads(str(item.get("value") or "[]"))
+                except Exception:
+                    arr = []
+                recovery = normalize_recovery_codes_list(arr)
+            else:
+                normal.append(item)
+        return normal, recovery
+
+    @staticmethod
+    def _pack_custom_fields_enc(
+        key: bytes, normal_fields: list[dict], recovery_codes: list[str]
+    ) -> str | None:
+        """将普通自定义字段与备用验证码打包加密回 custom_fields_enc 单个 JSON 数组列。"""
+        items: list[dict] = [
+            f for f in (normal_fields or [])
+            if isinstance(f, dict) and str(f.get("label") or "").strip() != RECOVERY_CODES_FIELD_LABEL
+        ]
+        cleaned_rc = normalize_recovery_codes_list(recovery_codes)
+        if cleaned_rc:
+            items.append({
+                "label": RECOVERY_CODES_FIELD_LABEL,
+                "value": json.dumps(cleaned_rc, ensure_ascii=False, separators=(",", ":")),
+                "secret": True,
+            })
+        if not items:
+            return None
+        return encrypt(key, json.dumps(items, ensure_ascii=False))
+
     def get_custom_fields(self, key: bytes, account_id: int) -> list[dict] | None:
         self._ensure_mounted(key)
         with self.connect() as con:
             row = con.execute("SELECT custom_fields_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
         if not row:
             return None
-        if not row["custom_fields_enc"]:
-            return []
-        plain = decrypt(key, row["custom_fields_enc"])
-        data = json.loads(plain)
-        return data if isinstance(data, list) else []
+        normal, _ = self._split_custom_fields_enc(key, row["custom_fields_enc"], ignore_errors=False)
+        return normal
+
+    def get_recovery_codes(self, key: bytes, account_id: int) -> list[str] | None:
+        """读取指定账号的 2FA 备用验证码列表；账号不存在返回 None。"""
+        self._ensure_mounted(key)
+        with self.connect() as con:
+            row = con.execute("SELECT custom_fields_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if not row:
+            return None
+        _, recovery = self._split_custom_fields_enc(key, row["custom_fields_enc"], ignore_errors=False)
+        return recovery
+
+    def save_recovery_codes(self, key: bytes, account_id: int, codes: list[str]) -> list[str]:
+        """更新账号的备用验证码列表（保留原有普通自定义字段，密文写回并推进修订号）。"""
+        self._ensure_mounted(key)
+        cleaned = normalize_recovery_codes_list(codes)
+        now = self._now_iso()
+        with self.connect() as con:
+            row = con.execute("SELECT id, custom_fields_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if not row:
+                raise LookupError("账号不存在")
+            normal, _ = self._split_custom_fields_enc(key, row["custom_fields_enc"], ignore_errors=True)
+            cf_enc = self._pack_custom_fields_enc(key, normal, cleaned)
+            con.execute(
+                "UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?",
+                (cf_enc, now, account_id),
+            )
+            self._bump_revision_con(con)
+        return cleaned
 
     def get_history(self, key: bytes, account_id: int) -> list[dict] | None:
         self._ensure_mounted(key)
@@ -1812,11 +2041,151 @@ class VaultRepository:
         items = []
         for r in rows:
             try:
-                pw = decrypt(key, r["password_enc"])
+                plain = decrypt(key, r["password_enc"])
+                entry = decode_history_entry(plain)
             except Exception:
-                pw = ""
-            items.append({"id": r["id"], "password": pw, "changed_at": r["changed_at"]})
+                entry = {"kind": "password", "value": "", "label": ""}
+            items.append({
+                "id": r["id"],
+                "kind": entry["kind"],
+                "value": entry["value"],
+                # password 字段保持等于 value，向后兼容旧测试/旧调用方
+                "password": entry["value"],
+                "label": entry["label"],
+                "changed_at": r["changed_at"],
+            })
         return items
+
+    def update_account_credential(self, key: bytes, body: dict) -> dict:
+        """专用「更新凭据」入口：支持更新账号密码 / 换绑邮箱 / 换绑手机号，并按勾选决定是否归档旧值到历史。"""
+        self._ensure_mounted(key)
+        try:
+            aid = int(body.get("account_id"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("缺少有效账号 id") from exc
+
+        kind = str(body.get("kind") or "").strip().lower()
+        if kind not in ("password", "email", "phone"):
+            raise ValueError("不支持的更新类型（仅支持 password / email / phone）")
+        save_old = bool(body.get("save_old_to_history", True))
+        today = self._today_iso()
+        now = self._now_iso()
+
+        with self.connect() as con:
+            acc = con.execute(
+                "SELECT id, platform, username, password_enc FROM accounts WHERE id=?", (aid,)
+            ).fetchone()
+            if not acc:
+                raise LookupError("账号不存在")
+
+            if kind == "password":
+                new_pw = body.get("new_password")
+                if not isinstance(new_pw, str) or not new_pw:
+                    raise ValueError("新密码不能为空")
+                old_enc = acc["password_enc"]
+                if old_enc:
+                    try:
+                        if decrypt(key, old_enc) == new_pw:
+                            raise ValueError("新密码与当前密码一致")
+                    except ValueError:
+                        raise
+                    except Exception:
+                        pass
+                archived = False
+                if save_old and old_enc:
+                    self._record_password_history(con, aid, old_enc)
+                    archived = True
+                con.execute(
+                    "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
+                    (encrypt(key, new_pw), now, aid),
+                )
+                self._bump_revision_con(con)
+                return {
+                    "ok": True,
+                    "account_id": aid,
+                    "kind": kind,
+                    "archived_old": archived,
+                    "new_identity_id": None,
+                }
+
+            # kind in ("email", "phone")
+            raw_new_iid = body.get("new_identity_id")
+            new_iid: int | None = None
+            if raw_new_iid not in (None, "", 0):
+                try:
+                    cand_id = int(raw_new_iid)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("目标身份 id 无效") from exc
+                target_row = con.execute(
+                    "SELECT id, kind, value FROM identities WHERE id=?", (cand_id,)
+                ).fetchone()
+                if not target_row:
+                    raise LookupError("目标邮箱/手机号不存在")
+                if target_row["kind"] != kind:
+                    raise ValueError("目标身份类型不匹配")
+                new_iid = int(target_row["id"])
+            else:
+                new_val = str(body.get("new_value") or "").strip()
+                if not new_val:
+                    raise ValueError("新的邮箱或手机号不能为空")
+                exist_row = con.execute(
+                    "SELECT id FROM identities WHERE kind=? AND lower(value)=lower(?)",
+                    (kind, new_val),
+                ).fetchone()
+                if exist_row:
+                    new_iid = int(exist_row["id"])
+                else:
+                    new_label = str(body.get("new_label") or "").strip()
+                    new_own = str(body.get("new_ownership") or "self").strip()
+                    if new_own not in ("self", "other"):
+                        new_own = "self"
+                    new_iid = int(con.execute(
+                        "INSERT INTO identities(kind,value,label,ownership,created_at,updated_at) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (kind, new_val, new_label, new_own, today, now),
+                    ).lastrowid)
+
+            raw_old_iid = body.get("old_identity_id")
+            archived = False
+            if raw_old_iid not in (None, "", 0):
+                try:
+                    old_iid = int(raw_old_iid)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("原绑定身份 id 无效") from exc
+                if old_iid == new_iid:
+                    raise ValueError("新绑定与当前绑定一致，无需更新")
+                link_row = con.execute(
+                    "SELECT 1 FROM links WHERE account_id=? AND identity_id=?", (aid, old_iid)
+                ).fetchone()
+                if not link_row:
+                    raise LookupError("原绑定关系不存在")
+                old_ident = con.execute(
+                    "SELECT id, kind, value, label FROM identities WHERE id=?", (old_iid,)
+                ).fetchone()
+                if save_old and old_ident and str(old_ident["value"] or "").strip():
+                    env_plain = encode_history_entry(
+                        str(old_ident["kind"] or kind),
+                        str(old_ident["value"] or ""),
+                        str(old_ident["label"] or ""),
+                    )
+                    self._record_password_history(con, aid, encrypt(key, env_plain))
+                    archived = True
+                # 仅解除该账号与旧身份的绑定，不删 identities 表本身（其他账号可能仍在用）
+                con.execute("DELETE FROM links WHERE account_id=? AND identity_id=?", (aid, old_iid))
+
+            con.execute(
+                "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
+                (aid, new_iid, "bound"),
+            )
+            con.execute("UPDATE accounts SET updated_at=? WHERE id=?", (now, aid))
+            self._bump_revision_con(con)
+            return {
+                "ok": True,
+                "account_id": aid,
+                "kind": kind,
+                "archived_old": archived,
+                "new_identity_id": new_iid,
+            }
 
     def delete_history(self, history_id: int | None = None, account_id: int | None = None):
         with self.connect() as con:
@@ -1975,9 +2344,8 @@ class VaultRepository:
         with self.connect() as con:
             acc_rows = con.execute(
                 "SELECT id, platform, username, url, category, note, created_at, updated_at, "
-                "COALESCE(pinned, 0) AS pinned, password_enc, "
+                "COALESCE(pinned, 0) AS pinned, password_enc, custom_fields_enc, "
                 "(totp_enc IS NOT NULL AND totp_enc != '') AS has_totp, "
-                "(custom_fields_enc IS NOT NULL AND custom_fields_enc != '') AS has_custom_fields, "
                 "(SELECT COUNT(*) FROM password_history ph WHERE ph.account_id = accounts.id) AS history_count "
                 "FROM accounts ORDER BY COALESCE(pinned, 0) DESC, platform COLLATE NOCASE"
             ).fetchall()
@@ -1999,10 +2367,14 @@ class VaultRepository:
         for r in acc_rows:
             d = dict(r)
             pw_enc = d.pop("password_enc", None)
+            cf_enc = d.pop("custom_fields_enc", None)
             has_pw = bool(pw_enc)
+            normal_cf, recovery_codes = self._split_custom_fields_enc(key, cf_enc, ignore_errors=True)
             d["has_password"] = has_pw
             d["has_totp"] = bool(d.get("has_totp"))
-            d["has_custom_fields"] = bool(d.get("has_custom_fields"))
+            d["has_custom_fields"] = len(normal_cf) > 0
+            d["has_recovery_codes"] = len(recovery_codes) > 0
+            d["recovery_codes_count"] = len(recovery_codes)
             d["pinned"] = bool(d.get("pinned"))
             d["history_count"] = int(d.get("history_count") or 0)
             accounts.append(d)
@@ -2139,13 +2511,10 @@ class VaultRepository:
             totp_enc = a.pop("totp_enc", None)
             cf_enc = a.pop("custom_fields_enc", None)
             a["totp_secret"] = decrypt(key, totp_enc) if totp_enc else ""
-            if cf_enc:
-                try:
-                    a["custom_fields"] = json.loads(decrypt(key, cf_enc))
-                except Exception:
-                    a["custom_fields"] = []
-            else:
-                a["custom_fields"] = []
+            # 普通自定义字段与 2FA 备用验证码分列导出：保留名条目绝不外泄到 custom_fields
+            normal_cf, rc = self._split_custom_fields_enc(key, cf_enc, ignore_errors=True)
+            a["custom_fields"] = normal_cf
+            a["recovery_codes"] = rc
         return {
             "version": 2,
             "exported_at": self._now_iso(),
@@ -2260,7 +2629,22 @@ class VaultRepository:
                     except Exception:
                         totp_enc = None
                 cf = acc.get("custom_fields")
-                cf_enc = encrypt(key, json.dumps(cf, ensure_ascii=False)) if isinstance(cf, list) and cf else None
+                normal_cf = [
+                    f for f in (cf if isinstance(cf, list) else [])
+                    if isinstance(f, dict) and str(f.get("label") or "").strip() != RECOVERY_CODES_FIELD_LABEL
+                ]
+                # 兼容旧导出：备用码可能混在 custom_fields 的保留名条目里
+                rc_extra: list[str] = []
+                if isinstance(cf, list):
+                    for f in cf:
+                        if isinstance(f, dict) and str(f.get("label") or "").strip() == RECOVERY_CODES_FIELD_LABEL:
+                            try:
+                                rc_extra.extend(json.loads(str(f.get("value") or "[]")))
+                            except Exception:
+                                pass
+                rc_from_col = acc.get("recovery_codes")
+                rc_new = rc_from_col if isinstance(rc_from_col, list) else []
+                cf_enc = self._pack_custom_fields_enc(key, normal_cf, normalize_recovery_codes_list(rc_new + rc_extra))
                 acc_cat = self._normalize_category_input(acc.get("category"))
                 if acc_cat and len(acc_cat) <= 60:
                     if self._ensure_category_exists_con(con, acc_cat, now):
