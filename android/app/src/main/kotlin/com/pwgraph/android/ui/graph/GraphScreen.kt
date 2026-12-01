@@ -5,6 +5,7 @@
 
 package com.pwgraph.android.ui.graph
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -255,6 +256,18 @@ fun GraphScreen(
             )
             filterOpen = false
             filterClosing = false
+        }
+    }
+
+    // 页内浮层或子图聚焦优先由返回键收起，收起后再按才退出图谱回到上一页
+    BackHandler(enabled = filterOpen || cardNode != null || vm.graphFocusNodeId != null) {
+        when {
+            filterOpen -> closeFilter()
+            cardNode != null -> {
+                closeCard()
+                vm.graphSelectedNodeId = null
+            }
+            vm.graphFocusNodeId != null -> vm.graphFocusNodeId = null
         }
     }
 

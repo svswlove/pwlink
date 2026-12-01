@@ -452,9 +452,8 @@ fun IdentitiesScreen(
                 showEditor = true
             },
             onLocateInGraph = {
-                vm.graphSelectedNodeId = "a${detailAcc.id}"
-                vm.activeTab = AppTab.GRAPH
                 detailAccountId = null
+                vm.jumpToAccountInGraph(detailAcc.id)
             },
             onOpenOtherAccount = { target -> detailAccountId = target },
             onDelete = {

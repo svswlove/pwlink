@@ -150,6 +150,43 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         private set
 
     var activeTab by mutableStateOf(AppTab.VAULT)
+    // 记录跨 Tab 跳转栈（例如从账号列表/安全体检/身份簿进入关系图谱），按系统返回优先退回上一页，不直接退出应用
+    private val tabBackStack = mutableStateListOf<AppTab>()
+    val canGoBackTab: Boolean get() = tabBackStack.isNotEmpty() || activeTab != AppTab.VAULT
+
+    fun navigateToTab(target: AppTab) {
+        if (target == activeTab) return
+        tabBackStack.removeAll { it == target }
+        if (tabBackStack.lastOrNull() != activeTab) {
+            tabBackStack.add(activeTab)
+            while (tabBackStack.size > 10) {
+                tabBackStack.removeAt(0)
+            }
+        }
+        activeTab = target
+    }
+
+    fun selectBottomTab(target: AppTab) {
+        if (target == activeTab) return
+        if (target == AppTab.VAULT) {
+            tabBackStack.clear()
+            activeTab = AppTab.VAULT
+        } else {
+            navigateToTab(target)
+        }
+    }
+
+    fun popTabBack(): Boolean {
+        if (tabBackStack.isNotEmpty()) {
+            activeTab = tabBackStack.removeAt(tabBackStack.lastIndex)
+            return true
+        }
+        if (activeTab != AppTab.VAULT) {
+            activeTab = AppTab.VAULT
+            return true
+        }
+        return false
+    }
     var vaultLayoutMode by mutableStateOf(
         if (prefs.getString("vault_layout", "list") == "matrix") VaultLayoutMode.MATRIX else VaultLayoutMode.LIST,
     )
@@ -629,6 +666,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         clipboard.clearIfMatched()
         clipboardRemainingSec = 0
         isUnlocked = false
+        tabBackStack.clear()
         snapshot = null
         kfEntries = emptyList()
         totpAccounts = emptyList()
@@ -1340,7 +1378,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         graphFilter = GraphFilter.ALL
         graphFocusNodeId = null
         graphSelectedNodeId = "a$accountId"
-        activeTab = AppTab.GRAPH
+        navigateToTab(AppTab.GRAPH)
     }
 
     fun jumpToIdentityInGraph(identityId: Long) {
@@ -1350,7 +1388,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         graphFilter = GraphFilter.ALL
         graphFocusNodeId = null
         graphSelectedNodeId = if (mergedAcc != null) "a$mergedAcc" else "i$identityId"
-        activeTab = AppTab.GRAPH
+        navigateToTab(AppTab.GRAPH)
     }
 
     private fun runBusy(message: String, block: suspend () -> Unit) {

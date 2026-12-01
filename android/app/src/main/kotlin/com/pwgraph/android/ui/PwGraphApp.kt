@@ -5,6 +5,7 @@
 
 package com.pwgraph.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -124,6 +125,12 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                     SyncScreen(vm) { vm.showSyncScreen = false }
                 }
             } else {
+                // 从账号列表/身份簿/体检跳转进入图谱或其他页时，系统返回优先按 Tab 返回栈回退上一页，避免直接退出应用
+                BackHandler(enabled = vm.canGoBackTab) {
+                    vm.touchActivity()
+                    detailOriginTab = null
+                    vm.popTabBack()
+                }
                 Scaffold(
                     topBar = {
                         // 手机屏幕寸土寸金：不占一整条标题栏，只给状态栏留出安全区。
@@ -146,7 +153,8 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                     selected = vm.activeTab == tab,
                                     onClick = {
                                         vm.touchActivity()
-                                        vm.activeTab = tab
+                                        detailOriginTab = null
+                                        vm.selectBottomTab(tab)
                                     },
                                     icon = {
                                         if (tab == AppTab.WATCHTOWER && reusedWarnCount > 0) {
@@ -200,7 +208,9 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                     onConsumeInitialEditAccount = { pendingEditAccountId = null },
                                     onBackToOrigin = detailOriginTab?.let { origin ->
                                         {
-                                            vm.activeTab = origin
+                                            if (!vm.popTabBack()) {
+                                                vm.selectBottomTab(origin)
+                                            }
                                             detailOriginTab = null
                                         }
                                     },
@@ -210,7 +220,7 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                     onOpenAccountDetail = { aid ->
                                         detailOriginTab = AppTab.GRAPH
                                         pendingDetailAccountId = aid
-                                        vm.activeTab = AppTab.VAULT
+                                        vm.navigateToTab(AppTab.VAULT)
                                     },
                                 )
                                 AppTab.IDENTITIES -> IdentitiesScreen(
@@ -218,19 +228,19 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                     onOpenAccountDetail = { aid ->
                                         detailOriginTab = AppTab.IDENTITIES
                                         pendingDetailAccountId = aid
-                                        vm.activeTab = AppTab.VAULT
+                                        vm.navigateToTab(AppTab.VAULT)
                                     },
                                 )
                                 AppTab.WATCHTOWER -> WatchtowerScreen(
                                     vm = vm,
                                     onOpenAccountEdit = { aid ->
                                         pendingEditAccountId = aid
-                                        vm.activeTab = AppTab.VAULT
+                                        vm.navigateToTab(AppTab.VAULT)
                                     },
                                     onOpenAccountDetail = { aid ->
                                         detailOriginTab = AppTab.WATCHTOWER
                                         pendingDetailAccountId = aid
-                                        vm.activeTab = AppTab.VAULT
+                                        vm.navigateToTab(AppTab.VAULT)
                                     },
                                 )
                                 AppTab.TOOLS -> ToolsAndSettingsScreen(
@@ -238,7 +248,7 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                     onOpenAccountDetail = { aid ->
                                         detailOriginTab = AppTab.TOOLS
                                         pendingDetailAccountId = aid
-                                        vm.activeTab = AppTab.VAULT
+                                        vm.navigateToTab(AppTab.VAULT)
                                     },
                                 )
                             }

@@ -159,7 +159,7 @@ fun WatchtowerScreen(
                     OutlinedButton(onClick = {
                         vm.graphFilter = GraphFilter.REUSE
                         vm.graphFocusNodeId = null
-                        vm.activeTab = AppTab.GRAPH
+                        vm.navigateToTab(AppTab.GRAPH)
                     }) {
                         Icon(Icons.Default.Hub, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -275,9 +275,8 @@ fun WatchtowerScreen(
                 showEditor2 = true
             },
             onLocateInGraph = {
-                vm.graphSelectedNodeId = "a${detailAcc.id}"
-                vm.activeTab = AppTab.GRAPH
                 detailAccountId = null
+                vm.jumpToAccountInGraph(detailAcc.id)
             },
             onOpenOtherAccount = { target -> detailAccountId = target },
             onDelete = {
