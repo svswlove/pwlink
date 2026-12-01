@@ -7,6 +7,7 @@ package com.pwgraph.android.ui.graph
 
 import android.graphics.Paint
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -31,6 +32,8 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import com.pwgraph.android.core.graph.GraphModel
 import com.pwgraph.android.core.graph.GraphNode
 import com.pwgraph.android.core.graph.GraphNodeKind
@@ -175,15 +178,37 @@ internal fun GraphCanvas(
     zoom: Float,
     fitZoom: Float,
     dark: Boolean,
+    pulseNodeId: String? = null,
+    pulseToken: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val palette = remember(dark) { buildPalette(dark) }
     // 权重状态在 draw 阶段读取，动画每帧只重绘、不重组
     val weightsState = rememberFocusWeights(model, highlightSet)
+    // 入场脉冲同样只在 draw 阶段读：880ms 内每帧重绘，不触发重组
+    val pulseState = rememberFocusPulse(pulseNodeId, pulseToken)
     val labelPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER } }
     val innerPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER } }
 
-    Canvas(modifier) {
+    // 无障碍 / 自动化核对文案：只暴露标题（已按隐私开关脱敏），不含任何密码
+    val visibleCount = remember(model, focusIds) {
+        if (focusIds == null) model.nodes.size else model.nodes.count { it.id in focusIds }
+    }
+    val selectedTitle = remember(model, selectedId, focusIds) {
+        if (selectedId == null || (focusIds != null && selectedId !in focusIds)) {
+            null
+        } else {
+            model.nodes.find { it.id == selectedId }?.title?.takeIf { it.isNotBlank() }
+        }
+    }
+    val a11yDesc = if (selectedTitle != null) {
+        "关系图谱，${visibleCount} 个节点，当前焦点：$selectedTitle"
+    } else {
+        "关系图谱，${visibleCount} 个节点"
+    }
+
+    Canvas(modifier.semantics { contentDescription = a11yDesc }) {
+        val (activePulseId, activePulseT) = pulseState.value
         drawGraphScene(
             model = model,
             positions = positions,
@@ -194,11 +219,37 @@ internal fun GraphCanvas(
             pan = pan,
             zoom = zoom,
             fitZoom = fitZoom,
+            pulseNodeId = activePulseId,
+            pulseT = activePulseT,
             pal = palette,
             labelPaint = labelPaint,
             innerPaint = innerPaint,
         )
     }
+}
+
+/** 入场脉冲：只在定位时播一次，880ms 收束；不常驻闪烁。 */
+@Composable
+private fun rememberFocusPulse(pulseNodeId: String?, pulseToken: Int): State<Pair<String?, Float>> {
+    val state = remember { mutableStateOf<Pair<String?, Float>>(null to 1f) }
+    LaunchedEffect(pulseNodeId, pulseToken) {
+        if (pulseNodeId == null || pulseToken <= 0) {
+            state.value = null to 1f
+            return@LaunchedEffect
+        }
+        try {
+            animate(
+                0f,
+                1f,
+                animationSpec = tween(durationMillis = 880, easing = LinearEasing),
+            ) { t, _ ->
+                state.value = pulseNodeId to t
+            }
+        } finally {
+            state.value = null to 1f
+        }
+    }
+    return state
 }
 
 /** 聚焦权重动画：1=正常，0=退让。进入 260ms / 切换 220ms / 退出 200ms。 */
@@ -253,6 +304,8 @@ private fun DrawScope.drawGraphScene(
     pan: Offset,
     zoom: Float,
     fitZoom: Float,
+    pulseNodeId: String?,
+    pulseT: Float,
     pal: GraphPalette,
     labelPaint: Paint,
     innerPaint: Paint,
@@ -271,10 +324,31 @@ private fun DrawScope.drawGraphScene(
         visible.add(n)
     }
 
-    fun screenOf(n: GraphNode): Offset {
-        val pt = positions[n.id] ?: return Offset.Zero
-        return center + Offset(pt.x, pt.y) * zoom + pan
+    // 屏幕坐标预计算一次：后续连线、节点、标签全部复用，省掉每帧重复的乘加
+    val screenMap = HashMap<String, Offset>(visible.size)
+    for (n in visible) {
+        val pt = positions[n.id] ?: continue
+        screenMap[n.id] = center + Offset(pt.x, pt.y) * zoom + pan
     }
+
+    fun screenOf(n: GraphNode): Offset = screenMap[n.id] ?: Offset.Zero
+
+    // 视口裁剪：屏幕外留一屏余量（含标签与连线的外扩），大图时只画看得见的部分
+    val cullMargin = max(160f, 160f * zoom)
+    val cullLeft = -cullMargin
+    val cullTop = -cullMargin
+    val cullRight = size.width + cullMargin
+    val cullBottom = size.height + cullMargin
+    fun inCullRect(p: Offset): Boolean =
+        p.x >= cullLeft && p.x <= cullRight && p.y >= cullTop && p.y <= cullBottom
+
+    val inView = ArrayList<GraphNode>(visible.size)
+    for (n in visible) {
+        // 焦点节点即使被平移到画布外也保留，否则定位瞬间会闪一下
+        if (n.id == selectedId || inCullRect(screenOf(n))) inView.add(n)
+    }
+    // 大图降噪：>90 个可见节点时跳过柔光与双层柔影，只留单层淡影
+    val fastPerf = inView.size > 90
 
     // ---- 1. 连线（权重升序：退让的先画，高亮的压在上面） ----
     val visibleById = HashMap<String, GraphNode>(visible.size)
@@ -285,12 +359,22 @@ private fun DrawScope.drawGraphScene(
         if (focusIds != null && (e.from !in focusIds || e.to !in focusIds)) continue
         val a = visibleById[e.from] ?: continue
         val b = visibleById[e.to] ?: continue
+        val ca = screenOf(a)
+        val cb = screenOf(b)
+        // 两端都在同一侧的裁剪框外，整条线不可能落进视口
+        val offLeft = ca.x < cullLeft && cb.x < cullLeft
+        val offRight = ca.x > cullRight && cb.x > cullRight
+        val offTop = ca.y < cullTop && cb.y < cullTop
+        val offBottom = ca.y > cullBottom && cb.y > cullBottom
+        if (offLeft || offRight || offTop || offBottom) continue
         val w = min(weights[a.id] ?: 1f, weights[b.id] ?: 1f)
         plans.add(EdgePlan(a, b, w, e.isReuseEdge, idx))
     }
     plans.sortWith(compareBy<EdgePlan> { it.weight }.thenBy { it.order })
 
     val sockets = ArrayList<Triple<Offset, Offset, Float>>()
+    // 复用同一条 Path：137 条边每帧各 new 一个 Path 是纯浪费
+    val edgePath = Path()
     for (p in plans) {
         val ca = screenOf(p.from)
         val cb = screenOf(p.to)
@@ -321,10 +405,10 @@ private fun DrawScope.drawGraphScene(
 
         val w = p.weight
         val hot = focused && w > 0.6f
-        val path = Path().apply {
-            moveTo(sa.x, sa.y)
-            quadraticBezierTo(control.x, control.y, sb.x, sb.y)
-        }
+        edgePath.reset()
+        edgePath.moveTo(sa.x, sa.y)
+        edgePath.quadraticTo(control.x, control.y, sb.x, sb.y)
+        val path = edgePath
 
         if (w < 0.35f) {
             // 退让发丝线：只留极淡轮廓
@@ -367,6 +451,13 @@ private fun DrawScope.drawGraphScene(
                     alpha = 0.95f * w,
                     style = Stroke(width = 2.25f * comp, cap = StrokeCap.Round),
                 )
+            } else if (fastPerf) {
+                // 大图：纯色细线替代三色渐变，省掉每条边一个 linearGradient Shader
+                drawPath(
+                    path = path,
+                    color = pal.edgeNeutral.copy(alpha = pal.edgeNeutralAlpha * w),
+                    style = Stroke(width = 1.7f * comp, cap = StrokeCap.Round),
+                )
             } else {
                 // 普通绑定线：身份侧主色 → 账号侧中性灰的走向渐变
                 val identitySide = if (p.to.kind == GraphNodeKind.IDENTITY) p.to else p.from
@@ -402,7 +493,12 @@ private fun DrawScope.drawGraphScene(
         }
     }
 
-    val ordered = visible.sortedBy { weights[it.id] ?: 1f }
+    val ordered = inView.sortedBy { weights[it.id] ?: 1f }
+
+    // 焦点环尺寸：按屏幕密度锚定，缩放时只做温和跟随，保证任何缩放档位都能看清
+    val ringGap = 3.2f * density * zoom.coerceIn(0.65f, 1.25f)
+    val haloWidth = 6.5f * density
+    val ringWidth = 2.2f * density
 
     // ---- 2. 光晕 / 柔影（先铺一层，避免互相盖住主体） ----
     for (n in ordered) {
@@ -411,10 +507,11 @@ private fun DrawScope.drawGraphScene(
         val style = styleOf(n, pal)
         val wt = weights[n.id] ?: 1f
         val alpha = lerpF(pal.dimNodeAlpha, 1f, wt)
-        val grow = if (n.id == selectedId) 1.08f else lerpF(0.97f, 1f, wt)
+        val isSel = n.id == selectedId
+        val grow = if (isSel) 1.08f else lerpF(0.97f, 1f, wt)
         val half = max(box.halfW, box.halfH) * zoom * grow
 
-        if (style.glowAlpha > 0.01f && wt > 0.2f) {
+        if (style.glowAlpha > 0.01f && wt > 0.2f && !(fastPerf && !isSel)) {
             val glowR = half + 9f * zoom
             drawCircle(
                 brush = Brush.radialGradient(
@@ -437,29 +534,70 @@ private fun DrawScope.drawGraphScene(
             )
         }
         if (style.shadowAlpha > 0.01f) {
-            // 浅色主题：双层柔影，宽而淡 + 窄而深，替代昂贵的模糊
-            val wide = half + 10f * zoom
-            val wideC = c + Offset(0f, 3f * zoom)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(style.shadow.copy(alpha = style.shadowAlpha * alpha), Color.Transparent),
-                    center = wideC,
+            if (fastPerf && !isSel) {
+                // 大图：单层纯色淡影，省掉两次 radialGradient 构建
+                drawCircle(
+                    color = style.shadow.copy(alpha = style.shadowAlpha * alpha * 0.45f),
+                    radius = half + 2f * zoom,
+                    center = c + Offset(0f, 2.5f * zoom),
+                )
+            } else {
+                // 浅色主题：双层柔影，宽而淡 + 窄而深，替代昂贵的模糊
+                val wide = half + 10f * zoom
+                val wideC = c + Offset(0f, 3f * zoom)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(style.shadow.copy(alpha = style.shadowAlpha * alpha), Color.Transparent),
+                        center = wideC,
+                        radius = wide,
+                    ),
                     radius = wide,
-                ),
-                radius = wide,
-                center = wideC,
-            )
-            val tight = half + 3f * zoom
-            val tightC = c + Offset(0f, 2f * zoom)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(style.shadow.copy(alpha = style.shadowAlpha * 1.2f * alpha), Color.Transparent),
-                    center = tightC,
+                    center = wideC,
+                )
+                val tight = half + 3f * zoom
+                val tightC = c + Offset(0f, 2f * zoom)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(style.shadow.copy(alpha = style.shadowAlpha * 1.2f * alpha), Color.Transparent),
+                        center = tightC,
+                        radius = tight,
+                    ),
                     radius = tight,
-                ),
-                radius = tight,
-                center = tightC,
+                    center = tightC,
+                )
+            }
+        }
+
+        if (isSel) {
+            // 焦点柔光晕：贴在节点外缘的一圈宽而淡的蓝，先于主体绘制，不会盖住图标与角标
+            drawNodeOutline(
+                box = box,
+                center = c,
+                halfW = box.halfW * zoom * grow,
+                halfH = box.halfH * zoom * grow,
+                cornerRadius = box.corner * zoom * grow,
+                pad = ringGap + 1.5f * density,
+                color = pal.edgeActive.copy(alpha = if (pal.dark) 0.28f else 0.20f),
+                strokeWidth = haloWidth,
             )
+        }
+
+        if (pulseNodeId != null && n.id == pulseNodeId && pulseT < 1f) {
+            // 一次性入场脉冲：向外扩散一圈后消失
+            val ease = 1f - (1f - pulseT).pow(3)
+            val pulseAlpha = 0.78f * (1f - pulseT)
+            if (pulseAlpha > 0.01f) {
+                drawNodeOutline(
+                    box = box,
+                    center = c,
+                    halfW = box.halfW * zoom * grow,
+                    halfH = box.halfH * zoom * grow,
+                    cornerRadius = box.corner * zoom * grow,
+                    pad = ringGap + 24f * density * ease,
+                    color = pal.edgeActive.copy(alpha = pulseAlpha),
+                    strokeWidth = (2.8f - 1.6f * pulseT) * density,
+                )
+            }
         }
     }
 
@@ -476,44 +614,63 @@ private fun DrawScope.drawGraphScene(
         val halfH = box.halfH * zoom * grow
         val bodyAlpha = alpha
 
-        val brush = Brush.linearGradient(
-            colors = listOf(
-                style.fillTop.copy(alpha = bodyAlpha),
-                style.fillBottom.copy(alpha = bodyAlpha),
-            ),
-            start = Offset(c.x - halfW, c.y - halfH),
-            end = Offset(c.x + halfW, c.y + halfH),
-        )
+        // 大图且非焦点：单色填充 + 跳过内高光，省掉每个节点两个 linearGradient Shader
+        val flat = fastPerf && !isSel
+        val brush = if (flat) {
+            null
+        } else {
+            Brush.linearGradient(
+                colors = listOf(
+                    style.fillTop.copy(alpha = bodyAlpha),
+                    style.fillBottom.copy(alpha = bodyAlpha),
+                ),
+                start = Offset(c.x - halfW, c.y - halfH),
+                end = Offset(c.x + halfW, c.y + halfH),
+            )
+        }
+        val flatFill = if (flat) style.fillTop.mixWith(style.fillBottom, 0.5f).copy(alpha = bodyAlpha) else Color.Transparent
 
         if (box.circle) {
-            drawCircle(brush = brush, radius = halfW, center = c)
-            // 顶部内高光：半边渐变描环
-            drawCircle(
-                brush = Brush.linearGradient(
-                    colors = listOf(style.innerHighlight.copy(alpha = style.innerHighlight.alpha * bodyAlpha), Color.Transparent),
-                    start = Offset(c.x - halfW * 0.6f, c.y - halfH),
-                    end = Offset(c.x + halfW * 0.4f, c.y + halfH * 0.55f),
-                ),
-                radius = halfW - 1.2f * comp,
-                center = c,
-                style = Stroke(width = 1.6f * comp),
-            )
+            if (brush != null) {
+                drawCircle(brush = brush, radius = halfW, center = c)
+            } else {
+                drawCircle(color = flatFill, radius = halfW, center = c)
+            }
+            if (!flat) {
+                // 顶部内高光：半边渐变描环
+                drawCircle(
+                    brush = Brush.linearGradient(
+                        colors = listOf(style.innerHighlight.copy(alpha = style.innerHighlight.alpha * bodyAlpha), Color.Transparent),
+                        start = Offset(c.x - halfW * 0.6f, c.y - halfH),
+                        end = Offset(c.x + halfW * 0.4f, c.y + halfH * 0.55f),
+                    ),
+                    radius = halfW - 1.2f * comp,
+                    center = c,
+                    style = Stroke(width = 1.6f * comp),
+                )
+            }
         } else {
             val topLeft = Offset(c.x - halfW, c.y - halfH)
             val rectSize = Size(halfW * 2f, halfH * 2f)
             val corner = CornerRadius(box.corner * zoom * grow, box.corner * zoom * grow)
-            drawRoundRect(brush = brush, topLeft = topLeft, size = rectSize, cornerRadius = corner)
-            drawRoundRect(
-                brush = Brush.linearGradient(
-                    colors = listOf(style.innerHighlight.copy(alpha = style.innerHighlight.alpha * bodyAlpha), Color.Transparent),
-                    start = Offset(c.x - halfW * 0.6f, c.y - halfH),
-                    end = Offset(c.x + halfW * 0.4f, c.y + halfH * 0.55f),
-                ),
-                topLeft = Offset(topLeft.x + 1.2f * zoom, topLeft.y + 1.2f * zoom),
-                size = Size(rectSize.width - 2.4f * zoom, rectSize.height - 2.4f * zoom),
-                cornerRadius = CornerRadius(max(0f, corner.x - 1.2f * zoom), max(0f, corner.y - 1.2f * zoom)),
-                style = Stroke(width = 1.2f * comp),
-            )
+            if (brush != null) {
+                drawRoundRect(brush = brush, topLeft = topLeft, size = rectSize, cornerRadius = corner)
+            } else {
+                drawRoundRect(color = flatFill, topLeft = topLeft, size = rectSize, cornerRadius = corner)
+            }
+            if (!flat) {
+                drawRoundRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(style.innerHighlight.copy(alpha = style.innerHighlight.alpha * bodyAlpha), Color.Transparent),
+                        start = Offset(c.x - halfW * 0.6f, c.y - halfH),
+                        end = Offset(c.x + halfW * 0.4f, c.y + halfH * 0.55f),
+                    ),
+                    topLeft = Offset(topLeft.x + 1.2f * zoom, topLeft.y + 1.2f * zoom),
+                    size = Size(rectSize.width - 2.4f * zoom, rectSize.height - 2.4f * zoom),
+                    cornerRadius = CornerRadius(max(0f, corner.x - 1.2f * zoom), max(0f, corner.y - 1.2f * zoom)),
+                    style = Stroke(width = 1.2f * comp),
+                )
+            }
         }
     }
 
@@ -574,25 +731,18 @@ private fun DrawScope.drawGraphScene(
             )
         }
 
-        // 选中：外扩呼吸环（静态一圈，不做常驻动画，避免无谓刷新）
+        // 焦点：高对比外描边环（双层之一），画在内容层之前，不遮挡图标/首字/计数角标
         if (isSel) {
-            if (box.circle) {
-                drawCircle(
-                    color = pal.edgeActive.copy(alpha = 0.60f),
-                    radius = max(halfW, halfH) + 4.5f * zoom,
-                    center = c,
-                    style = Stroke(width = 1.6f * comp),
-                )
-            } else {
-                val inset = 4.5f * zoom
-                drawRoundRect(
-                    color = pal.edgeActive.copy(alpha = 0.60f),
-                    topLeft = Offset(c.x - halfW - inset, c.y - halfH - inset),
-                    size = Size(halfW * 2f + inset * 2f, halfH * 2f + inset * 2f),
-                    cornerRadius = CornerRadius(box.corner * zoom * grow + inset, box.corner * zoom * grow + inset),
-                    style = Stroke(width = 1.6f * comp),
-                )
-            }
+            drawNodeOutline(
+                box = box,
+                center = c,
+                halfW = halfW,
+                halfH = halfH,
+                cornerRadius = box.corner * zoom * grow,
+                pad = ringGap,
+                color = pal.edgeActive.copy(alpha = if (pal.dark) 0.96f else 0.92f),
+                strokeWidth = ringWidth,
+            )
         }
     }
 
@@ -684,12 +834,15 @@ private fun DrawScope.drawLabels(
 
     val occupied = ArrayList<Rect>(nodes.size + 24)
     val halves = HashMap<String, Pair<Float, Float>>(nodes.size)
+    // 焦点节点的占位框额外外扩一圈，避免标签压住外描边环
+    val selExtra = 3.2f * density * zoom.coerceIn(0.65f, 1.25f) + 2.5f * density
     for (n in nodes) {
         val c = screenOf(n)
         val box = nodeBox(n)
         val grow = if (n.id == selectedId) 1.08f else 1f
-        val hw = box.halfW * zoom * grow
-        val hh = box.halfH * zoom * grow
+        val extra = if (n.id == selectedId) selExtra else 0f
+        val hw = box.halfW * zoom * grow + extra
+        val hh = box.halfH * zoom * grow + extra
         halves[n.id] = hw to hh
         occupied.add(Rect(c.x - hw, c.y - hh, c.x + hw, c.y + hh))
     }
@@ -874,6 +1027,38 @@ private fun nodeBox(node: GraphNode): NodeBox = when (node.kind) {
 internal fun graphNodeHalfSize(node: GraphNode): Pair<Float, Float> {
     val box = nodeBox(node)
     return box.halfW to box.halfH
+}
+
+/**
+ * 沿节点外廓画一圈描边（外扩 pad）：圆形节点画圆、胶囊/矩形画圆角矩形。
+ * 焦点光晕、高对比外环、入场脉冲三处共用，保证任何形状的焦点标识都贴合节点外缘。
+ */
+private fun DrawScope.drawNodeOutline(
+    box: NodeBox,
+    center: Offset,
+    halfW: Float,
+    halfH: Float,
+    cornerRadius: Float,
+    pad: Float,
+    color: Color,
+    strokeWidth: Float,
+) {
+    if (box.circle) {
+        drawCircle(
+            color = color,
+            radius = max(halfW, halfH) + pad,
+            center = center,
+            style = Stroke(width = strokeWidth),
+        )
+    } else {
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(center.x - halfW - pad, center.y - halfH - pad),
+            size = Size(halfW * 2f + pad * 2f, halfH * 2f + pad * 2f),
+            cornerRadius = CornerRadius(cornerRadius + pad, cornerRadius + pad),
+            style = Stroke(width = strokeWidth),
+        )
+    }
 }
 
 /** 从中心沿 unit 方向到边界的世界距离（圆形精确；圆角矩形按矩形近似）。 */

@@ -211,6 +211,9 @@ object ForceGraphLayout {
         query: String,
     ): Set<String>? {
         val q = query.trim().lowercase()
+        // 当前焦点账号（从密码库/身份簿跳进来的那个）无论被搜索还是筛选排除，都必须保持满权重：
+        // 它是用户「一眼要找到」的目标，淡掉就等于定位失败。
+        val focalKeepId = selectedNodeId?.takeIf { id -> model.nodes.any { it.id == id } }
         if (q.isNotEmpty()) {
             val matched = model.nodes.filter {
                 "${it.title} ${it.subtitle}".lowercase().contains(q)
@@ -224,6 +227,7 @@ object ForceGraphLayout {
                         if (e.to == id) keep.add(e.from)
                     }
                 }
+                if (focalKeepId != null) keep.add(focalKeepId)
                 return keep
             }
         }
@@ -246,7 +250,10 @@ object ForceGraphLayout {
                     }
                 }
             }
-            if (keep.isNotEmpty()) return keep
+            if (keep.isNotEmpty()) {
+                if (focalKeepId != null) keep.add(focalKeepId)
+                return keep
+            }
         }
 
         if (selectedNodeId != null) {

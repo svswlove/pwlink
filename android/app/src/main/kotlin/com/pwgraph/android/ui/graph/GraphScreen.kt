@@ -54,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -78,7 +79,9 @@ import com.pwgraph.android.core.graph.GraphNode
 import com.pwgraph.android.core.graph.GraphNodeKind
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.ui.PwGraphViewModel
+import kotlin.math.abs
 import kotlin.math.hypot
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -150,18 +153,23 @@ fun GraphScreen(
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
     var editingAcc by remember { mutableStateOf<AccountSummary?>(null) }
     var showEditor by remember { mutableStateOf(false) }
+    // 入场定位：首帧是否已落位、用户是否手动平移/缩放过（手动后不再抢镜头）
+    var initialFramed by remember { mutableStateOf(false) }
+    var userHasTransformed by remember { mutableStateOf(false) }
+    // 入场脉冲：pulseToken 每次 +1 触发一次 880ms 扩散，不做常驻闪烁
+    var pulseTargetId by remember { mutableStateOf<String?>(null) }
+    var pulseToken by remember { mutableIntStateOf(0) }
+    var panAnimJob by remember { mutableStateOf<Job?>(null) }
 
-    fun fitToVisible() {
+    /** 全图/子图适配的纯计算：返回 (倍率, 平移)，不改状态，供首次落位与「居中适配」共用。 */
+    fun computeFitParams(): Pair<Float, Offset> {
         val visibleNodes = if (focusSubgraphIds != null) {
             graphModel.nodes.filter { it.id in focusSubgraphIds }
         } else {
             graphModel.nodes
         }
         if (visibleNodes.isEmpty() || canvasSize.width <= 0 || canvasSize.height <= 0) {
-            panOffset = Offset.Zero
-            zoomScale = 1f
-            fitZoom = 1f
-            return
+            return 1f to Offset.Zero
         }
         var minX = Float.POSITIVE_INFINITY
         var maxX = Float.NEGATIVE_INFINITY
@@ -182,13 +190,120 @@ fun GraphScreen(
             .coerceIn(0.4f, 2.2f)
         val cx = (minX + maxX) / 2f
         val cy = (minY + maxY) / 2f
-        zoomScale = fitScale
-        fitZoom = fitScale
-        panOffset = Offset(-cx * fitScale, -cy * fitScale)
+        return fitScale to Offset(-cx * fitScale, -cy * fitScale)
     }
 
-    LaunchedEffect(graphModel, focusSubgraphIds, canvasSize) {
-        fitToVisible()
+    fun fitToVisible() {
+        panAnimJob?.cancel()
+        val (fs, fp) = computeFitParams()
+        zoomScale = fs
+        fitZoom = fs
+        panOffset = fp
+        userHasTransformed = false
+    }
+
+    /**
+     * 把焦点节点摆到「上半屏 36% 处」，避开底部悬浮卡，并播一次入场脉冲。
+     * 用户还没手动操作过镜头时按自适应倍率重新取景；已经手动操作过就只做必要的微调，不抢视角。
+     */
+    fun locateFocalNode(nodeId: String, animateCamera: Boolean) {
+        panAnimJob?.cancel()
+        val pt = positions[nodeId] ?: return
+        if (canvasSize.width <= 0 || canvasSize.height <= 0) return
+
+        var targetScale = zoomScale
+        var targetPan = panOffset
+        var needMove = true
+
+        if (!userHasTransformed) {
+            targetScale = computeFocalEntryScale(
+                nodeId = nodeId,
+                model = graphModel,
+                positions = positions,
+                focusIds = focusSubgraphIds,
+                canvasSize = canvasSize,
+                fitScale = fitZoom,
+            )
+            targetPan = focalTargetPan(pt, canvasSize, targetScale, 0.36f)
+        } else {
+            // 用户已经调过视角：保留当前倍率，只在焦点跑出安全区时才挪一下
+            val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
+            val sc = center + Offset(pt.x, pt.y) * zoomScale + panOffset
+            val safeX = sc.x in (canvasSize.width * 0.12f)..(canvasSize.width * 0.88f)
+            val safeY = sc.y in (canvasSize.height * 0.10f)..(canvasSize.height * 0.56f)
+            if (safeX && safeY) {
+                needMove = false
+            } else {
+                targetPan = focalTargetPan(pt, canvasSize, zoomScale, 0.36f)
+            }
+        }
+
+        if (needMove) {
+            if (animateCamera) {
+                val startScale = zoomScale
+                val startPan = panOffset
+                panAnimJob = scope.launch {
+                    androidx.compose.animation.core.animate(
+                        0f,
+                        1f,
+                        animationSpec = androidx.compose.animation.core.tween(
+                            280,
+                            easing = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0f, 1f),
+                        ),
+                    ) { t, _ ->
+                        zoomScale = startScale + (targetScale - startScale) * t
+                        panOffset = startPan + (targetPan - startPan) * t
+                    }
+                }
+            } else {
+                zoomScale = targetScale
+                panOffset = targetPan
+            }
+        }
+
+        pulseTargetId = nodeId
+        pulseToken += 1
+    }
+
+    LaunchedEffect(canvasSize, positions) {
+        if (canvasSize.width <= 0 || canvasSize.height <= 0) return@LaunchedEffect
+        val (fs, fp) = computeFitParams()
+        fitZoom = fs
+        if (!initialFramed) {
+            if (positions.isEmpty()) {
+                // 布局还没算出来：先按适配值占位，等 positions 到位再落位
+                zoomScale = fs
+                panOffset = fp
+                if (graphModel.nodes.isEmpty()) initialFramed = true
+                return@LaunchedEffect
+            }
+            val sel = vm.graphSelectedNodeId
+            val selVisible = sel != null && positions[sel] != null &&
+                (focusSubgraphIds == null || sel in focusSubgraphIds)
+            if (selVisible) {
+                locateFocalNode(sel, animateCamera = false)
+            } else {
+                zoomScale = fs
+                panOffset = fp
+            }
+            initialFramed = true
+        } else if (!userHasTransformed && vm.graphSelectedNodeId == null) {
+            // 没有焦点、用户也没动过镜头：模型/筛选变了就重新适配
+            zoomScale = fs
+            panOffset = fp
+        }
+    }
+
+    // 子图聚焦变化：退出聚焦时回到全图，有焦点账号则重新取景到它
+    LaunchedEffect(focusSubgraphIds) {
+        if (!initialFramed || canvasSize.width <= 0 || canvasSize.height <= 0) return@LaunchedEffect
+        val sel = vm.graphSelectedNodeId
+        if (focusSubgraphIds == null && sel != null && positions[sel] != null) {
+            fitZoom = computeFitParams().first
+            locateFocalNode(sel, animateCamera = true)
+        } else {
+            fitToVisible()
+        }
     }
 
     /** 弹详情卡：先记录点击位置（根坐标），首次弹出走全段动画，A→B 直接换内容不重播。 */
@@ -266,22 +381,27 @@ fun GraphScreen(
             cardNode != null -> {
                 closeCard()
                 vm.graphSelectedNodeId = null
+                pulseTargetId = null
             }
-            vm.graphFocusNodeId != null -> vm.graphFocusNodeId = null
+            vm.graphFocusNodeId != null -> {
+                vm.graphFocusNodeId = null
+                pulseTargetId = null
+            }
         }
     }
 
-    /** 把被点节点平移到上半屏 30% 处，避开底部详情卡；已经在附近就不动。 */
+    /** 把被点节点平移到上半屏 25% 处，避开底部详情卡；已经在附近就不动。 */
     fun panNodeIntoView(nodeId: String) {
         val pt = positions[nodeId] ?: return
         if (canvasSize.width <= 0 || canvasSize.height <= 0) return
         val centerScreen = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
-        // 目标：水平居中、竖向落在上半屏 30% 处
+        // 目标：水平居中、竖向落在上半屏 25% 处
         val targetScreen = Offset(canvasSize.width / 2f, canvasSize.height * 0.25f)
         val target = targetScreen - centerScreen - Offset(pt.x, pt.y) * zoomScale
         val start = panOffset
         if ((target - start).getDistance() < 12f) return
-        scope.launch {
+        panAnimJob?.cancel()
+        panAnimJob = scope.launch {
             androidx.compose.animation.core.animate(
                 0f,
                 1f,
@@ -384,6 +504,9 @@ fun GraphScreen(
                 .pointerInput(Unit) {
                     detectTransformGestures { centroid, pan, zoom, _ ->
                         vm.touchActivity()
+                        // 用户开始自己调视角：取消正在跑的镜头动画，并让入场取景不再抢镜头
+                        panAnimJob?.cancel()
+                        userHasTransformed = true
                         val oldScale = zoomScale
                         val newScale = (oldScale * zoom).coerceIn(0.35f, 3.6f)
                         val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
@@ -407,11 +530,15 @@ fun GraphScreen(
                                 focusIds = focusSubgraphIds,
                             )
                             if (hit != null) {
+                                panAnimJob?.cancel()
                                 vm.graphSelectedNodeId = hit.id
+                                // 手动点开的节点不再重播入场脉冲，避免每次点击都闪
+                                pulseTargetId = null
                                 openCard(hit, canvasOrigin + tap)
                                 panNodeIntoView(hit.id)
                             } else {
                                 vm.graphSelectedNodeId = null
+                                pulseTargetId = null
                                 if (cardNode != null) closeCard()
                             }
                         },
@@ -453,6 +580,8 @@ fun GraphScreen(
                     zoom = zoomScale,
                     fitZoom = fitZoom,
                     dark = isDark,
+                    pulseNodeId = pulseTargetId,
+                    pulseToken = pulseToken,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -531,8 +660,16 @@ fun GraphScreen(
                 showEditor = true
             },
             onLocateInGraph = {
-                vm.graphSelectedNodeId = "a${detailAcc.id}"
+                val targetId = "a${detailAcc.id}"
+                // 目标被当前的子图聚焦排除时，先退出聚焦，否则节点不在可见集里，定位等于没做
+                val needClearFocus = focusSubgraphIds != null && targetId !in focusSubgraphIds
+                vm.graphSelectedNodeId = targetId
                 detailAccountId = null
+                if (needClearFocus) {
+                    vm.graphFocusNodeId = null
+                } else {
+                    locateFocalNode(targetId, animateCamera = true)
+                }
             },
             onOpenOtherAccount = { target -> detailAccountId = target },
             onDelete = {
@@ -616,6 +753,55 @@ private fun relaxOverlaps(
     }
     return out
 }
+
+/**
+ * 入场取景倍率：让焦点节点与它的一跳邻居刚好落在「上半屏可用区」内。
+ *
+ * 为什么不用全图适配倍率：120 个节点时全图倍率约 0.45，焦点节点只有 ~20px，看不清；
+ * 而放到 1.8 倍又只剩它自己，看不出关系。这里按邻居的实际跨度反算，再夹到
+ * [minZoom, maxZoom] 的人眼舒适区间，做到「一眼看到它 + 它的关系」。
+ */
+private fun computeFocalEntryScale(
+    nodeId: String,
+    model: com.pwgraph.android.core.graph.GraphModel,
+    positions: Map<String, com.pwgraph.android.core.graph.GraphPoint>,
+    focusIds: Set<String>?,
+    canvasSize: IntSize,
+    fitScale: Float,
+): Float {
+    val minZoom = (canvasSize.width / 1150f).coerceIn(0.75f, 1.05f)
+    val maxZoom = (canvasSize.width / 760f).coerceIn(1.15f, 1.55f)
+    val self = positions[nodeId] ?: return fitScale.coerceIn(minZoom, maxZoom)
+
+    var maxDx = 0f
+    var maxDy = 0f
+    var neighborCount = 0
+    for (id in ForceGraphLayout.neighborsOf(model, nodeId, 1)) {
+        if (id == nodeId) continue
+        if (focusIds != null && id !in focusIds) continue
+        val p = positions[id] ?: continue
+        neighborCount++
+        maxDx = maxOf(maxDx, abs(p.x - self.x))
+        maxDy = maxOf(maxDy, abs(p.y - self.y))
+    }
+    if (neighborCount == 0) return fitScale.coerceIn(minZoom, maxZoom)
+
+    val availHalfW = canvasSize.width * 0.44f
+    val availHalfH = canvasSize.height * 0.26f
+    val scale = minOf(availHalfW / maxDx.coerceAtLeast(80f), availHalfH / maxDy.coerceAtLeast(80f))
+    return scale.coerceIn(minZoom, maxZoom)
+}
+
+/**
+ * 让节点落在屏幕指定竖向比例处（默认 36%：避开底部悬浮卡）所需的 pan。
+ * 屏幕坐标 = 画布中心 + 世界坐标 × scale + pan，反解得 pan。
+ */
+private fun focalTargetPan(
+    pt: com.pwgraph.android.core.graph.GraphPoint,
+    canvasSize: IntSize,
+    scale: Float,
+    targetYRatio: Float = 0.36f,
+): Offset = Offset(0f, canvasSize.height * (targetYRatio - 0.5f)) - Offset(pt.x, pt.y) * scale
 
 private fun hitTestNode(
     tap: Offset,
