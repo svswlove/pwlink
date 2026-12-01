@@ -2418,6 +2418,39 @@ function graphSafeInsets(w, h) {
   };
 }
 
+/* 计算从账号首次进入图谱时的默认缩放：按「焦点 + 可见 1 跳邻域」的散布范围自适应，
+   落在 [0.52, 0.72]，让用户一进来就能看清周边关系上下文，不必每次手动缩小。 */
+function computeInitialFocalScale(nodeId, w, h, s) {
+  if (!network || !nodesDS) return 0.72;
+  const pos = (network.getPositions([nodeId]) || {})[nodeId];
+  if (!pos) return 0.72;
+  let connected = [];
+  try { connected = network.getConnectedNodes(nodeId) || []; } catch (e) { connected = []; }
+  const visibleNeighbors = connected.filter(id => {
+    const n = nodesDS.get(id);
+    return n && !n.hidden;
+  });
+  let maxDx = 0;
+  let maxDy = 0;
+  if (visibleNeighbors.length) {
+    let nPos = {};
+    try { nPos = network.getPositions(visibleNeighbors) || {}; } catch (e) { nPos = {}; }
+    for (const nid of visibleNeighbors) {
+      const p = nPos[nid];
+      if (!p) continue;
+      maxDx = Math.max(maxDx, Math.abs(p.x - pos.x));
+      maxDy = Math.max(maxDy, Math.abs(p.y - pos.y));
+    }
+  }
+  if (maxDx <= 1 && maxDy <= 1) return 0.72;
+  const availHalfW = Math.max(120, (s.right - s.left) / 2 - 48);
+  const targetY = s.top + (s.bottom - s.top) * 0.44;
+  const availHalfH = Math.max(100, Math.min(targetY - s.top, s.bottom - targetY) - 36);
+  const scaleX = availHalfW / (maxDx * 1.35 + 60);
+  const scaleY = availHalfH / (maxDy * 1.35 + 60);
+  return Math.max(0.52, Math.min(0.72, Math.min(scaleX, scaleY)));
+}
+
 function positionViewportForFocal(nodeId) {
   if (!network || !nodesDS) return;
   const el = $("#graph");
@@ -2437,7 +2470,7 @@ function positionViewportForFocal(nodeId) {
     const targetY = s.top + (s.bottom - s.top) * 0.44;
     const offsetY = Math.round(targetY - h * 0.5);
     network.focus(nodeId, {
-      scale: 1.05,
+      scale: computeInitialFocalScale(nodeId, w, h, s),
       offset: { x: 0, y: offsetY },
       animation: { duration: 350, easingFunction: "easeInOutQuad" },
     });
@@ -2587,7 +2620,7 @@ function renderGraph() {
     network.fit({ animation: false });
     // 夹一下：小图 fit 会放大到 2.4 倍（节点变巨圆、标签互相压），500 节点又可能缩得看不清
     const sc = network.getScale();
-    const clamped = Math.min(1.25, Math.max(0.55, sc));
+    const clamped = Math.min(0.95, Math.max(0.50, sc));
     if (Math.abs(clamped - sc) > 0.01) {
       network.moveTo({ position: network.getViewPosition(), scale: clamped, animation: false });
     }
