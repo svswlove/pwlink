@@ -64,6 +64,12 @@ class TestAndroidPwv1Interop(unittest.TestCase):
         quick_pin = "4321"
         win_env_secret = "interop-test-env-secret-hash"
         win_env_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        # 备用验证码样例用拼接生成，避免源码里出现完整凭证形态
+        rc_a = "PYRC" + "1111"
+        rc_b = "PYRC" + "2222"
+        rc_c = "DRRC" + "3333"
+        old_mail = "old_backup@example.com"
+        new_mail = "new_backup@example.com"
 
         repo = VaultRepository(self.db_path)
         repo.init_db()
@@ -110,6 +116,7 @@ class TestAndroidPwv1Interop(unittest.TestCase):
                 "pinned": True,
                 "totp_secret": totp_uri,
                 "custom_fields": [{"label": "BackupCode", "value": "ABCD-1234", "secret": True}],
+                "recovery_codes": [rc_a, rc_b],
                 "new_identities": [
                     {"kind": "email", "value": "demo_owner@gmail.com", "ownership": "self"},
                     {"kind": "phone", "value": "13800001234", "ownership": "other"},
@@ -128,6 +135,20 @@ class TestAndroidPwv1Interop(unittest.TestCase):
                 "category": "Dev",
                 "note": "primary dev account",
                 "pinned": True,
+            },
+        )
+        # 额外绑定旧备份邮箱，再走「更新凭据」换绑成新邮箱并归档旧值
+        old_mail_iid = repo.save_identity({"kind": "email", "value": old_mail, "label": "旧备份邮箱"})
+        repo.link(acc1, old_mail_iid)
+        repo.update_account_credential(
+            master_key,
+            {
+                "account_id": acc1,
+                "kind": "email",
+                "old_identity_id": old_mail_iid,
+                "new_value": new_mail,
+                "new_label": "新备份邮箱",
+                "save_old_to_history": True,
             },
         )
         # 原生邮箱主账号（测试智能合一）
@@ -171,7 +192,10 @@ class TestAndroidPwv1Interop(unittest.TestCase):
         self.assertEqual(droid_res["status_pw_groups"], 4)
         self.assertEqual(droid_res["first_pw"], "SecondSecret!222")
         self.assertEqual(droid_res["first_cf_count"], 1)
-        self.assertEqual(droid_res["first_hist_count"], 1)
+        self.assertEqual(droid_res["first_rc"], [rc_a, rc_b])
+        self.assertEqual(droid_res["first_hist_count"], 2)
+        self.assertEqual(droid_res["first_hist_kinds"], ["email", "password"])
+        self.assertTrue(droid_res["phone_update_archived"])
         self.assertEqual(droid_res["totp_before_count"], 1)
         self.assertEqual(droid_res["totp_rfc_vector"], "94287082")
         self.assertEqual(droid_res["deleted_cat_moved_count"], 1)
@@ -222,7 +246,35 @@ class TestAndroidPwv1Interop(unittest.TestCase):
 
         self.assertEqual(py_repo2.reveal_password(recovered_mk, acc1), "UpdatedFromAndroid#99")
         hist_after = py_repo2.get_history(recovered_mk, acc1)
-        self.assertEqual([h["password"] for h in hist_after], ["SecondSecret!222", "InitialSecret!111"])
+        # id DESC：安卓改密 → 安卓换绑手机归档 → Python 换绑邮箱归档 → 最初密码
+        self.assertEqual(
+            [(h["kind"], h["value"]) for h in hist_after],
+            [
+                ("password", "SecondSecret!222"),
+                ("phone", "13800001234"),
+                ("email", old_mail),
+                ("password", "InitialSecret!111"),
+            ],
+        )
+        # 兼容字段 password 必须恒等于 value
+        self.assertEqual(
+            [h["password"] for h in hist_after],
+            [h["value"] for h in hist_after],
+        )
+        self.assertEqual(hist_after[2]["label"], "旧备份邮箱")
+
+        # 安卓覆盖的备用码 + 普通自定义字段隔离
+        self.assertEqual(py_repo2.get_recovery_codes(recovered_mk, acc1), [rc_b, rc_c])
+        cf_after = py_repo2.get_custom_fields(recovered_mk, acc1)
+        self.assertEqual(len(cf_after), 1)
+        self.assertEqual(cf_after[0]["label"], "BackupCode")
+        gh = by_platform["GitHub"]
+        self.assertTrue(gh["has_recovery_codes"])
+        self.assertEqual(gh["recovery_codes_count"], 2)
+        self.assertTrue(gh["has_custom_fields"])
+
+        # 换绑只解绑 links，旧手机号仍留在 identities 表里
+        self.assertIn("13800001234", {i["value"] for i in snap["identities"]})
 
         py_repo2.close_vault()
 

@@ -6,12 +6,17 @@
 package com.pwgraph.android
 
 import com.pwgraph.android.core.crypto.AuthRateLimiter
+import com.pwgraph.android.core.crypto.HISTORY_ENVELOPE_PREFIX
 import com.pwgraph.android.core.crypto.PasswordTools
+import com.pwgraph.android.core.crypto.RECOVERY_CODES_FIELD_LABEL
+import com.pwgraph.android.core.crypto.RecoveryCodes
 import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.crypto.VaultCrypto
 import com.pwgraph.android.core.graph.ForceGraphLayout
 import com.pwgraph.android.core.graph.GraphFilter
 import com.pwgraph.android.core.model.AccountDraft
+import com.pwgraph.android.core.model.CredentialUpdateRequest
+import com.pwgraph.android.core.model.CustomFieldItem
 import com.pwgraph.android.core.model.IdentityDraft
 import com.pwgraph.android.core.model.NewIdentityInput
 import com.pwgraph.android.core.model.VaultSummaryInfo
@@ -173,6 +178,226 @@ class VaultCoreUnitTest {
         assertEquals("29876543", parsed.headerMeta["last_boot"])
         assertFalse(parsed.headerMeta.keys.any { it in VaultCrypto.PRIVATE_META_KEYS })
         assertNotEquals("WinMaster#2026", parsed.headerMeta["hint_text"])
+    }
+
+    @Test
+    fun recoveryCodesParserAndHistoryEnvelopeMatchDesktop() {
+        // 信封编解码：密码原样、邮箱/手机加前缀、损坏信封回退成纯密码
+        val pwPlain = "Plain" + "Pass" + "77!"
+        assertEquals(pwPlain, RecoveryCodes.encodeHistoryEntry("password", pwPlain))
+
+        val mailEnv = RecoveryCodes.encodeHistoryEntry("email", "  demo@example.com ", "备份邮箱")
+        assertTrue(mailEnv.startsWith(HISTORY_ENVELOPE_PREFIX))
+        val mailDecoded = RecoveryCodes.decodeHistoryEntry(mailEnv)
+        assertEquals("email", mailDecoded.kind)
+        assertEquals("demo@example.com", mailDecoded.value)
+        assertEquals("备份邮箱", mailDecoded.label)
+
+        val phoneEnv = RecoveryCodes.encodeHistoryEntry("phone", "138" + "00009999")
+        val phoneDecoded = RecoveryCodes.decodeHistoryEntry(phoneEnv)
+        assertEquals("phone", phoneDecoded.kind)
+        assertEquals("13800009999", phoneDecoded.value)
+        assertEquals("", phoneDecoded.label)
+
+        val broken = RecoveryCodes.decodeHistoryEntry(HISTORY_ENVELOPE_PREFIX + "{not-json")
+        assertEquals("password", broken.kind)
+        assertEquals(HISTORY_ENVELOPE_PREFIX + "{not-json", broken.value)
+
+        // Google 常见「1234 5678」整行保留为一条
+        val spaced = RecoveryCodes.parse("1234 5678\n8765 4321")
+        assertEquals(listOf("1234 5678", "8765 4321"), spaced.codes)
+        assertEquals(0, spaced.autoChunk)
+
+        // 编号行 + 纯说明文字混排：说明文字被跳过
+        val numbered = RecoveryCodes.parse("1. ABCD2345\n2) EFGH6789\n这里是一段说明文字")
+        assertEquals(listOf("ABCD2345", "EFGH6789"), numbered.codes)
+
+        // 单条多段连字符恢复码整体保留为一条（绝不 split("-") 拆散）
+        val multiSeg = listOf("A1B2", "C3D4", "E5F6").joinToString("-")
+        val kept = RecoveryCodes.parse(multiSeg)
+        assertEquals(listOf(multiSeg), kept.codes)
+
+        // 成对 4-4 连字符组被粘连：按对切开
+        val glued4 = listOf("A1B2", "C3D4").joinToString("-") + listOf("E5F6", "G7H8").joinToString("-")
+        val split4 = RecoveryCodes.parse(glued4)
+        assertEquals(listOf("A1B2-C3D4", "E5F6-G7H8"), split4.codes)
+
+        // 成对 5-5 连字符组被粘连：同样按对切开
+        val glued5 = listOf("ABCDE", "12345").joinToString("-") + listOf("FGHIJ", "67890").joinToString("-")
+        val split5 = RecoveryCodes.parse(glued5)
+        assertEquals(listOf("ABCDE-12345", "FGHIJ-67890"), split5.codes)
+
+        // 32 位纯字母数字粘连串：自动按 8 位等分成 4 条
+        val glued32 = "ABCDEFGH" + "IJKLMNOP" + "QRSTUVWX" + "YZ234567"
+        val auto8 = RecoveryCodes.parse(glued32)
+        assertEquals(4, auto8.codes.size)
+        assertEquals("ABCDEFGH", auto8.codes[0])
+        assertEquals("YZ234567", auto8.codes[3])
+        assertEquals(8, auto8.autoChunk)
+
+        // 指定位宽优先于自动识别
+        val byChunk = RecoveryCodes.parse("ABCD" + "1234" + "EFGH" + "5678", chunkLen = 4)
+        assertEquals(listOf("ABCD", "1234", "EFGH", "5678"), byChunk.codes)
+        assertEquals(4, byChunk.autoChunk)
+
+        // 去重保序
+        val dup = RecoveryCodes.parse("AAAA1111\nAAAA1111\nBBBB2222")
+        assertEquals(listOf("AAAA1111", "BBBB" + "2222"), dup.codes)
+    }
+
+    @Test
+    fun recoveryCodesAndCredentialUpdateRoundtrip() {
+        val dbFile = File(tmpFolder.newFolder(), "rc_vault.db")
+        val engine = JdbcSqliteEngine()
+        val repo = VaultRepository(dbFile, engine)
+        val master = "MasterTest!2026"
+        repo.initNewVault(master, name = "备用码测试库")
+
+        val rcA = "PYRC" + "1111"
+        val rcB = "PYRC" + "2222"
+        val rcC = "PYRC" + "3333"
+        val oldMail = "old_backup@example.com"
+        val newMail = "new_backup@example.com"
+        val oldPhone = "138" + "00001234"
+        val newPhone = "139" + "11112222"
+        val oldPw = "Old" + "Pass" + "2026!"
+        val newPw = "New" + "Pass" + "2026!"
+
+        val accId = repo.saveAccount(
+            AccountDraft(
+                platform = "ExampleSite",
+                username = "demo_dev",
+                password = oldPw,
+                customFields = listOf(CustomFieldItem("RecoveryPin", "884422", secret = true)),
+                customFieldsSupplied = true,
+                recoveryCodes = listOf(rcA, rcB),
+                recoveryCodesSupplied = true,
+                newIdentities = listOf(
+                    NewIdentityInput(kind = "email", value = oldMail, ownership = "self"),
+                    NewIdentityInput(kind = "phone", value = oldPhone, ownership = "other"),
+                ),
+            ),
+        )
+
+        // 普通自定义字段与备用码严格隔离
+        val cf = repo.getCustomFields(accId).orEmpty()
+        assertEquals(1, cf.size)
+        assertEquals("RecoveryPin", cf[0].label)
+        assertEquals(listOf(rcA, rcB), repo.getRecoveryCodes(accId))
+        var summary = repo.buildGraphAndAudit().accounts.first { it.id == accId }
+        assertTrue(summary.hasCustomFields)
+        assertTrue(summary.hasRecoveryCodes)
+        assertEquals(2, summary.recoveryCodesCount)
+
+        // 改密并归档旧密码
+        repo.updateAccountCredential(
+            CredentialUpdateRequest(
+                accountId = accId,
+                kind = "password",
+                newPassword = newPw,
+                saveOldToHistory = true,
+            ),
+        )
+        assertEquals(newPw, repo.revealPassword(accId))
+        var hist = repo.getHistory(accId).orEmpty()
+        assertEquals(1, hist.size)
+        assertEquals("password", hist[0].kind)
+        assertEquals(oldPw, hist[0].value)
+
+        // 换绑邮箱并归档旧邮箱；旧身份仍留在 identities 表里
+        val oldMailIid = repo.buildGraphAndAudit().identities.first { it.value == oldMail }.id
+        repo.updateAccountCredential(
+            CredentialUpdateRequest(
+                accountId = accId,
+                kind = "email",
+                oldIdentityId = oldMailIid,
+                newValue = newMail,
+                newLabel = "新备份邮箱",
+                saveOldToHistory = true,
+            ),
+        )
+        hist = repo.getHistory(accId).orEmpty()
+        assertEquals(2, hist.size)
+        val mailEntry = hist.first { it.kind == "email" }
+        assertEquals(oldMail, mailEntry.value)
+        assertEquals("", mailEntry.label)
+        assertTrue(repo.buildGraphAndAudit().identities.any { it.id == oldMailIid && it.value == oldMail })
+
+        // 换绑手机但不归档：历史条数不变
+        val oldPhoneIid = repo.buildGraphAndAudit().identities.first { it.value == oldPhone }.id
+        repo.updateAccountCredential(
+            CredentialUpdateRequest(
+                accountId = accId,
+                kind = "phone",
+                oldIdentityId = oldPhoneIid,
+                newValue = newPhone,
+                saveOldToHistory = false,
+            ),
+        )
+        assertEquals(2, repo.getHistory(accId).orEmpty().size)
+
+        // 覆盖保存备用码：普通字段原样保留
+        assertEquals(listOf(rcB, rcC), repo.saveRecoveryCodes(accId, listOf(rcB, rcC)))
+        assertEquals(1, repo.getCustomFields(accId).orEmpty().size)
+        assertEquals(listOf(rcB, rcC), repo.getRecoveryCodes(accId))
+
+        // 导出：普通字段与备用码分列，保留名绝不外泄
+        val exported = repo.exportPlainJson()
+        assertTrue(exported.contains("\"recovery_codes\""))
+        assertTrue(exported.contains(rcC))
+        assertFalse(exported.contains(RECOVERY_CODES_FIELD_LABEL))
+
+        // 换主密码重加密后，备用码与信封历史都还能正常解开
+        repo.changeMasterPassword(master, master + "#2", onKeyChanged = { _, _ -> true })
+        assertEquals(listOf(rcB, rcC), repo.getRecoveryCodes(accId))
+        val histAfterReenc = repo.getHistory(accId).orEmpty()
+        assertEquals(2, histAfterReenc.size)
+        assertTrue(histAfterReenc.any { it.kind == "email" && it.value == oldMail })
+
+        // 导出到新库再导入：分列无损
+        val exportedAgain = repo.exportPlainJson()
+        repo.closeVault()
+
+        val db2 = File(tmpFolder.newFolder(), "rc_vault2.db")
+        val repo2 = VaultRepository(db2, JdbcSqliteEngine())
+        repo2.initNewVault("AnotherMaster!2026")
+        val stats = repo2.importPlainJson(exportedAgain, mode = "merge")
+        assertEquals(1, stats.addedAccounts)
+        val imported = repo2.buildGraphAndAudit().accounts.first()
+        assertEquals(2, imported.recoveryCodesCount)
+        assertEquals(listOf(rcB, rcC), repo2.getRecoveryCodes(imported.id))
+        assertEquals(1, repo2.getCustomFields(imported.id).orEmpty().size)
+
+        // 兼容旧导出：备用码混在 custom_fields 的保留名条目里、且没有 recovery_codes 列
+        val legacyPw = "Legacy" + "Pass" + "1!"
+        val legacyJson = """
+            {
+              "version": 2,
+              "accounts": [
+                {
+                  "id": 900,
+                  "platform": "LegacySite",
+                  "username": "legacy_user",
+                  "password": "$legacyPw",
+                  "custom_fields": [
+                    {"label": "Note", "value": "普通字段", "secret": false},
+                    {"label": "$RECOVERY_CODES_FIELD_LABEL", "value": "[\"$rcA\",\"$rcB\"]", "secret": true}
+                  ]
+                }
+              ],
+              "identities": [],
+              "links": [],
+              "categories": []
+            }
+        """.trimIndent()
+        val legacyStats = repo2.importPlainJson(legacyJson, mode = "merge")
+        assertEquals(1, legacyStats.addedAccounts)
+        val legacyAcc = repo2.buildGraphAndAudit().accounts.first { it.platform == "LegacySite" }
+        assertEquals(listOf(rcA, rcB), repo2.getRecoveryCodes(legacyAcc.id))
+        val legacyCf = repo2.getCustomFields(legacyAcc.id).orEmpty()
+        assertEquals(1, legacyCf.size)
+        assertEquals("Note", legacyCf[0].label)
+        repo2.closeVault()
     }
 
     }

@@ -814,9 +814,58 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         val pw = repo.revealPassword(accountId).orEmpty()
         val totp = repo.revealTotpSecret(accountId).orEmpty()
         val cf = repo.getCustomFields(accountId).orEmpty()
+        val rc = repo.getRecoveryCodes(accountId).orEmpty()
         val hist = repo.getHistory(accountId).orEmpty()
         val eval = PasswordTools.evaluatePassword(pw)
-        AccountFullDetail(pw, totp, cf, hist, eval)
+        AccountFullDetail(pw, totp, cf, hist, eval, rc)
+    }
+
+    /** 更新密码 / 换绑邮箱 / 换绑手机；按请求里的开关决定是否把旧值写进账号历史。 */
+    fun updateAccountCredential(
+        req: com.pwgraph.android.core.model.CredentialUpdateRequest,
+        onDone: (com.pwgraph.android.core.model.CredentialUpdateResult) -> Unit = {},
+    ) {
+        touchActivity()
+        runBusy("正在更新凭据...") {
+            try {
+                val res = withContext(Dispatchers.IO) { repo.updateAccountCredential(req) }
+                reloadAllUnlockedData()
+                refreshSyncHistory()
+                val label = when (res.kind) {
+                    "password" -> "密码"
+                    "email" -> "邮箱"
+                    else -> "手机号"
+                }
+                showToast(
+                    if (res.archivedOld) "$label 已更新，旧值已存入账号历史"
+                    else "$label 已更新",
+                )
+                onDone(res)
+            } catch (e: Exception) {
+                showToast(e.message ?: "更新失败", isError = true)
+            }
+        }
+    }
+
+    /** 覆盖保存某账号的 2FA 备用验证码列表（普通自定义字段原样保留）。 */
+    fun saveRecoveryCodes(
+        accountId: Long,
+        codes: List<String>,
+        toastMsg: String = "备用验证码已更新",
+        onDone: (List<String>) -> Unit = {},
+    ) {
+        touchActivity()
+        viewModelScope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { repo.saveRecoveryCodes(accountId, codes) }
+                reloadAllUnlockedData()
+                refreshSyncHistory()
+                if (toastMsg.isNotEmpty()) showToast(toastMsg)
+                onDone(saved)
+            } catch (e: Exception) {
+                showToast(e.message ?: "备用验证码保存失败", isError = true)
+            }
+        }
     }
 
     fun deleteHistoryEntry(historyId: Long, onDone: () -> Unit = {}) {
@@ -1438,4 +1487,5 @@ data class AccountFullDetail(
     val customFields: List<CustomFieldItem>,
     val history: List<PasswordHistoryItem>,
     val eval: com.pwgraph.android.core.model.PasswordEvaluation,
+    val recoveryCodes: List<String> = emptyList(),
 )

@@ -7,6 +7,7 @@ package com.pwgraph.android
 
 import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.model.AccountDraft
+import com.pwgraph.android.core.model.CredentialUpdateRequest
 import com.pwgraph.android.core.model.CustomFieldItem
 import com.pwgraph.android.core.model.NewIdentityInput
 import com.pwgraph.android.core.model.PrivacyMaskConfig
@@ -45,11 +46,13 @@ object InteropCliRunner {
         val totpListBefore = repo.listTotp()
         val revBefore = repo.inspectLocalSummary().rev
 
-        // 校验旧密码、自定义字段、历史密码
+        // 校验旧密码、自定义字段、历史密码、2FA 备用验证码
         val firstAcc = snapBefore.accounts.first()
         val revealedFirstPw = repo.revealPassword(firstAcc.id).orEmpty()
         val cfFirst = repo.getCustomFields(firstAcc.id).orEmpty()
+        val rcFirst = repo.getRecoveryCodes(firstAcc.id).orEmpty()
         val histFirst = repo.getHistory(firstAcc.id).orEmpty()
+        val histFirstKinds = histFirst.map { it.kind }
 
         // 3. 在 Android 仓储侧执行写入：新增账号、改密留存历史、新建并安全删除分组
         val newAccId = repo.saveAccount(
@@ -68,6 +71,24 @@ object InteropCliRunner {
                 newIdentities = listOf(NewIdentityInput(kind = "phone", value = "13900008888", ownership = "self")),
             ),
         )
+        // 覆盖首条账号的备用验证码（普通自定义字段必须原样保留）
+        val rcB = "PYRC" + "2222"
+        val rcC = "DRRC" + "3333"
+        repo.saveRecoveryCodes(firstAcc.id, listOf(rcB, rcC))
+
+        // 换绑手机并归档旧号码：只解绑 links，identities 里的旧号码必须仍在
+        val oldPhoneIid = snapBefore.identities
+            .first { it.kind == "phone" && it.value == "13800001234" }.id
+        val phoneCredRes = repo.updateAccountCredential(
+            CredentialUpdateRequest(
+                accountId = firstAcc.id,
+                kind = "phone",
+                oldIdentityId = oldPhoneIid,
+                newValue = "13911112222",
+                saveOldToHistory = true,
+            ),
+        )
+
         // 修改首条账号密码，验证保留历史
         repo.saveAccount(
             AccountDraft(
@@ -127,7 +148,10 @@ object InteropCliRunner {
             put("uncat_index_before", snapBefore.uncategorizedIndex ?: -1)
             put("first_pw", revealedFirstPw)
             put("first_cf_count", cfFirst.size)
+            put("first_rc", buildJsonArray { rcFirst.forEach { add(JsonPrimitive(it)) } })
             put("first_hist_count", histFirst.size)
+            put("first_hist_kinds", buildJsonArray { histFirstKinds.forEach { add(JsonPrimitive(it)) } })
+            put("phone_update_archived", phoneCredRes.archivedOld)
             put("totp_before_count", totpListBefore.size)
             put("totp_rfc_vector", totpPreview.code)
             put("new_account_id", newAccId)

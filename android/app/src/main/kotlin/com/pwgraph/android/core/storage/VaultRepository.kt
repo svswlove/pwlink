@@ -10,6 +10,8 @@ import com.pwgraph.android.core.crypto.KeyfileCrypto
 import com.pwgraph.android.core.crypto.KeyfileException
 import com.pwgraph.android.core.crypto.KfEntry
 import com.pwgraph.android.core.crypto.PasswordTools
+import com.pwgraph.android.core.crypto.RECOVERY_CODES_FIELD_LABEL
+import com.pwgraph.android.core.crypto.RecoveryCodes
 import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.crypto.VaultCrypto
 import com.pwgraph.android.core.model.AccountDraft
@@ -17,6 +19,8 @@ import com.pwgraph.android.core.model.AccountHealthItem
 import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.core.model.AuditReport
 import com.pwgraph.android.core.model.AuditSummary
+import com.pwgraph.android.core.model.CredentialUpdateRequest
+import com.pwgraph.android.core.model.CredentialUpdateResult
 import com.pwgraph.android.core.model.CustomFieldItem
 import com.pwgraph.android.core.model.IdentityDraft
 import com.pwgraph.android.core.model.IdentityItem
@@ -71,6 +75,13 @@ class VaultRepository(
     private var headerMeta: MutableMap<String, String> = linkedMapOf()
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    // 打包 custom_fields_enc 专用：必须把 CustomFieldItem 的默认值（secret=false）也写出来，
+    // 才能与桌面端 json.dumps 产出的三键对象保持同一形状。
+    private val cfJson = Json {
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
 
     companion object {
         const val MAX_HISTORY_PER_ACCOUNT = 15  // 仅 UI 默认折叠条数；库内不再按此截断
@@ -1250,17 +1261,21 @@ class VaultRepository(
             }
         }
 
-        var cfEnc: String? = null
+        var normalCf: List<CustomFieldItem> = emptyList()
         if (draft.customFieldsSupplied) {
-            val cleaned = (draft.customFields ?: emptyList()).mapNotNull { item ->
+            normalCf = (draft.customFields ?: emptyList()).mapNotNull { item ->
                 val lbl = item.label.trim()
                 val v = item.value.trim()
-                if (lbl.isEmpty() && v.isEmpty()) null
+                // 防止普通自定义字段误占或伪造备用验证码保留名
+                if (lbl == RECOVERY_CODES_FIELD_LABEL) null
+                else if (lbl.isEmpty() && v.isEmpty()) null
                 else CustomFieldItem(label = lbl.ifEmpty { "字段" }, value = v, secret = item.secret)
             }
-            if (cleaned.isNotEmpty()) {
-                cfEnc = VaultCrypto.encryptField(k, json.encodeToString(cleaned))
-            }
+        }
+        val cleanedRc: List<String> = if (draft.recoveryCodesSupplied) {
+            RecoveryCodes.normalizeList(draft.recoveryCodes.orEmpty())
+        } else {
+            emptyList()
         }
 
         var aid = draft.id
@@ -1268,14 +1283,18 @@ class VaultRepository(
             materializeCategoriesCon(s, now)
             if (category.isNotEmpty()) ensureCategoryExistsCon(s, category, now)
             val oldEnc: String?
+            val oldCfEnc: String?
             if (aid != null && aid > 0L) {
-                val existing = s.queryOne("SELECT id, password_enc FROM accounts WHERE id=?", listOf(aid))
-                    ?: throw NoSuchElementException("账号不存在")
+                val existing = s.queryOne(
+                    "SELECT id, password_enc, custom_fields_enc FROM accounts WHERE id=?",
+                    listOf(aid),
+                ) ?: throw NoSuchElementException("账号不存在")
                 s.execute(
                     "UPDATE accounts SET platform=?,username=?,url=?,category=?,note=?,pinned=?,updated_at=? WHERE id=?",
                     listOf(platform, username, url, category, note, if (draft.pinned) 1 else 0, now, aid),
                 )
                 oldEnc = existing.getStringOrNull("password_enc")
+                oldCfEnc = existing.getStringOrNull("custom_fields_enc")
             } else {
                 aid = s.insert(
                     "INSERT INTO accounts(platform,username,url,category,note,password_enc,pinned,created_at,updated_at) " +
@@ -1283,11 +1302,12 @@ class VaultRepository(
                     listOf(platform, username, url, category, note, null, if (draft.pinned) 1 else 0, today, now),
                 )
                 oldEnc = null
+                oldCfEnc = null
             }
 
             val targetId = aid!!
             if (draft.clearPassword) {
-                recordPasswordHistory(s, targetId, oldEnc)
+                if (draft.recordPasswordHistory) recordPasswordHistory(s, targetId, oldEnc)
                 s.execute("UPDATE accounts SET password_enc=NULL, updated_at=? WHERE id=?", listOf(now, targetId))
             } else {
                 val newPw = draft.password
@@ -1302,7 +1322,7 @@ class VaultRepository(
                         false
                     }
                     if (!sameAsOld) {
-                        recordPasswordHistory(s, targetId, oldEnc)
+                        if (draft.recordPasswordHistory) recordPasswordHistory(s, targetId, oldEnc)
                         s.execute(
                             "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
                             listOf(VaultCrypto.encryptField(k, newPw), now, targetId),
@@ -1314,8 +1334,16 @@ class VaultRepository(
             if (draft.totpSupplied) {
                 s.execute("UPDATE accounts SET totp_enc=?, updated_at=? WHERE id=?", listOf(totpEnc, now, targetId))
             }
-            if (draft.customFieldsSupplied) {
-                s.execute("UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?", listOf(cfEnc, now, targetId))
+            if (draft.customFieldsSupplied || draft.recoveryCodesSupplied) {
+                // 普通字段与备用码共用一列：各自按 supplied 标志覆盖，未提供的部分保持库里原值
+                val (curNormal, curRc) = splitCustomFieldsEnc(k, oldCfEnc, ignoreErrors = true)
+                val finalNormal = if (draft.customFieldsSupplied) normalCf else curNormal
+                val finalRc = if (draft.recoveryCodesSupplied) cleanedRc else curRc
+                val finalCfEnc = packCustomFieldsEnc(k, finalNormal, finalRc)
+                s.execute(
+                    "UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?",
+                    listOf(finalCfEnc, now, targetId),
+                )
             }
 
             if (draft.identityIds != null) {
@@ -1714,13 +1742,39 @@ class VaultRepository(
         val row = s.queryOne("SELECT custom_fields_enc FROM accounts WHERE id=?", listOf(accountId))
             ?: return@synchronized null
         val enc = row.getStringOrNull("custom_fields_enc")
-        if (enc.isNullOrEmpty()) return@synchronized emptyList()
-        val plain = VaultCrypto.decryptField(k, enc)
-        try {
-            json.decodeFromString<List<CustomFieldItem>>(plain)
-        } catch (_: Exception) {
-            emptyList()
+        val (normal, _) = splitCustomFieldsEnc(k, enc, ignoreErrors = false)
+        normal
+    }
+
+    /** 读取指定账号的 2FA 备用验证码列表；账号不存在返回 null。 */
+    fun getRecoveryCodes(accountId: Long): List<String>? = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val row = s.queryOne("SELECT custom_fields_enc FROM accounts WHERE id=?", listOf(accountId))
+            ?: return@synchronized null
+        val enc = row.getStringOrNull("custom_fields_enc")
+        val (_, recovery) = splitCustomFieldsEnc(k, enc, ignoreErrors = false)
+        recovery
+    }
+
+    /** 更新账号的备用验证码列表（保留原有普通自定义字段，密文写回并推进修订号）。 */
+    fun saveRecoveryCodes(accountId: Long, codes: List<String>): List<String> = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val cleaned = RecoveryCodes.normalizeList(codes)
+        val now = nowIso()
+        withWriteTransaction(s) {
+            val row = s.queryOne("SELECT id, custom_fields_enc FROM accounts WHERE id=?", listOf(accountId))
+                ?: throw NoSuchElementException("账号不存在")
+            val (normal, _) = splitCustomFieldsEnc(k, row.getStringOrNull("custom_fields_enc"), ignoreErrors = true)
+            val cfEnc = packCustomFieldsEnc(k, normal, cleaned)
+            s.execute(
+                "UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?",
+                listOf(cfEnc, now, accountId),
+            )
+            bumpRevisionCon(s)
         }
+        cleaned
     }
 
     fun getHistory(accountId: Long): List<PasswordHistoryItem>? = synchronized(ioLock) {
@@ -1732,15 +1786,19 @@ class VaultRepository(
             listOf(accountId),
         )
         rows.map { r ->
-            val pw = try {
+            val plain = try {
                 VaultCrypto.decryptField(k, r.getStringOrNull("password_enc"))
             } catch (_: Exception) {
                 ""
             }
+            val entry = RecoveryCodes.decodeHistoryEntry(plain)
             PasswordHistoryItem(
                 id = r.getLong("id"),
-                password = pw,
+                password = entry.value,
                 changedAt = r.getString("changed_at"),
+                kind = entry.kind,
+                value = entry.value,
+                label = entry.label,
             )
         }
     }
@@ -1757,15 +1815,209 @@ class VaultRepository(
         }
     }
 
+    // ---------- 自定义字段与备用验证码共用列（custom_fields_enc）的拆包 / 打包 ----------
+
+    /**
+     * 将 accounts.custom_fields_enc 拆分为 (普通自定义字段列表, 备用验证码列表)。
+     * 保留名条目里的 value 是 JSON 字符串数组，绝不外泄成普通字段。
+     */
+    private fun splitCustomFieldsEnc(
+        key: ByteArray,
+        cfEnc: String?,
+        ignoreErrors: Boolean = false,
+    ): Pair<List<CustomFieldItem>, List<String>> {
+        if (cfEnc.isNullOrEmpty()) return emptyList<CustomFieldItem>() to emptyList()
+        val plain = try {
+            VaultCrypto.decryptField(key, cfEnc)
+        } catch (e: Exception) {
+            if (ignoreErrors) return emptyList<CustomFieldItem>() to emptyList()
+            throw e
+        }
+        val arr = try {
+            json.parseToJsonElement(plain) as? JsonArray
+        } catch (e: Exception) {
+            if (ignoreErrors) return emptyList<CustomFieldItem>() to emptyList()
+            throw e
+        } ?: return emptyList<CustomFieldItem>() to emptyList()
+
+        val normal = ArrayList<CustomFieldItem>()
+        var recovery: List<String> = emptyList()
+        for (el in arr) {
+            val obj = el as? JsonObject ?: continue
+            val lbl = obj.str("label")
+            if (lbl == RECOVERY_CODES_FIELD_LABEL) {
+                val raw = obj.rawStr("value").ifEmpty { "[]" }
+                val codes = try {
+                    (json.parseToJsonElement(raw) as? JsonArray)
+                        ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                        ?: emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                recovery = RecoveryCodes.normalizeList(codes)
+            } else {
+                normal.add(
+                    CustomFieldItem(
+                        label = lbl,
+                        value = obj.rawStr("value"),
+                        secret = (obj["secret"] as? JsonPrimitive)?.booleanOrNull == true,
+                    ),
+                )
+            }
+        }
+        return normal to recovery
+    }
+
+    /** 将普通自定义字段与备用验证码打包加密回 custom_fields_enc 单个 JSON 数组列；全空则写 null。 */
+    private fun packCustomFieldsEnc(
+        key: ByteArray,
+        normalFields: List<CustomFieldItem>,
+        recoveryCodes: List<String>,
+    ): String? {
+        val items = ArrayList<CustomFieldItem>(normalFields.size + 1)
+        for (f in normalFields) {
+            if (f.label.trim() == RECOVERY_CODES_FIELD_LABEL) continue
+            items.add(f)
+        }
+        val cleanedRc = RecoveryCodes.normalizeList(recoveryCodes)
+        if (cleanedRc.isNotEmpty()) {
+            items.add(
+                CustomFieldItem(
+                    label = RECOVERY_CODES_FIELD_LABEL,
+                    value = cfJson.encodeToString(cleanedRc),
+                    secret = true,
+                ),
+            )
+        }
+        if (items.isEmpty()) return null
+        return VaultCrypto.encryptField(key, cfJson.encodeToString(items))
+    }
+
+    /**
+     * 专用「更新凭据」入口：支持更新账号密码 / 换绑邮箱 / 换绑手机号，
+     * 并按勾选决定是否归档旧值到账号历史（与桌面端 update_account_credential 同口径）。
+     */
+    fun updateAccountCredential(req: CredentialUpdateRequest): CredentialUpdateResult = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val kind = req.kind.trim().lowercase()
+        if (kind !in setOf("password", "email", "phone")) {
+            throw IllegalArgumentException("不支持的更新类型（仅支持 password / email / phone）")
+        }
+        val today = todayIso()
+        val now = nowIso()
+        var archived = false
+        var newIid: Long? = null
+
+        withWriteTransaction(s) {
+            val acc = s.queryOne(
+                "SELECT id, platform, username, password_enc FROM accounts WHERE id=?",
+                listOf(req.accountId),
+            ) ?: throw NoSuchElementException("账号不存在")
+
+            if (kind == "password") {
+                val newPw = req.newPassword
+                if (newPw.isEmpty()) throw IllegalArgumentException("新密码不能为空")
+                val oldEnc = acc.getStringOrNull("password_enc")
+                if (!oldEnc.isNullOrEmpty()) {
+                    val same = try {
+                        VaultCrypto.decryptField(k, oldEnc) == newPw
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (same) throw IllegalArgumentException("新密码与当前密码一致")
+                }
+                if (req.saveOldToHistory && !oldEnc.isNullOrEmpty()) {
+                    recordPasswordHistory(s, req.accountId, oldEnc)
+                    archived = true
+                }
+                s.execute(
+                    "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
+                    listOf(VaultCrypto.encryptField(k, newPw), now, req.accountId),
+                )
+                bumpRevisionCon(s)
+                return@withWriteTransaction
+            }
+
+            // kind in ("email", "phone")
+            val rawNewIid = req.newIdentityId
+            if (rawNewIid != null && rawNewIid > 0L) {
+                val target = s.queryOne("SELECT id, kind, value FROM identities WHERE id=?", listOf(rawNewIid))
+                    ?: throw NoSuchElementException("目标邮箱/手机号不存在")
+                if (target.getString("kind") != kind) throw IllegalArgumentException("目标身份类型不匹配")
+                newIid = target.getLong("id")
+            } else {
+                val newVal = req.newValue.trim()
+                if (newVal.isEmpty()) throw IllegalArgumentException("新的邮箱或手机号不能为空")
+                val exist = s.queryOne(
+                    "SELECT id FROM identities WHERE kind=? AND lower(value)=lower(?)",
+                    listOf(kind, newVal),
+                )
+                newIid = exist?.getLong("id") ?: s.insert(
+                    "INSERT INTO identities(kind,value,label,ownership,created_at,updated_at) " +
+                        "VALUES(?,?,?,?,?,?)",
+                    listOf(
+                        kind,
+                        newVal,
+                        req.newLabel.trim(),
+                        req.newOwnership.trim().let { if (it in setOf("self", "other")) it else "self" },
+                        today,
+                        now,
+                    ),
+                )
+            }
+
+            val oldIid = req.oldIdentityId
+            if (oldIid != null && oldIid > 0L) {
+                if (oldIid == newIid) throw IllegalArgumentException("新绑定与当前绑定一致，无需更新")
+                s.queryOne(
+                    "SELECT 1 FROM links WHERE account_id=? AND identity_id=?",
+                    listOf(req.accountId, oldIid),
+                ) ?: throw NoSuchElementException("原绑定关系不存在")
+                val oldIdent = s.queryOne(
+                    "SELECT id, kind, value, label FROM identities WHERE id=?",
+                    listOf(oldIid),
+                )
+                val oldValue = oldIdent?.getStringOrNull("value").orEmpty()
+                if (req.saveOldToHistory && oldValue.trim().isNotEmpty()) {
+                    val envPlain = RecoveryCodes.encodeHistoryEntry(
+                        oldIdent?.getStringOrNull("kind").orEmpty().ifEmpty { kind },
+                        oldValue,
+                        oldIdent?.getStringOrNull("label").orEmpty(),
+                    )
+                    recordPasswordHistory(s, req.accountId, VaultCrypto.encryptField(k, envPlain))
+                    archived = true
+                }
+                // 仅解除该账号与旧身份的绑定，不删 identities 表本身（其他账号可能仍在用）
+                s.execute(
+                    "DELETE FROM links WHERE account_id=? AND identity_id=?",
+                    listOf(req.accountId, oldIid),
+                )
+            }
+
+            s.execute(
+                "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
+                listOf(req.accountId, newIid, "bound"),
+            )
+            s.execute("UPDATE accounts SET updated_at=? WHERE id=?", listOf(now, req.accountId))
+            bumpRevisionCon(s)
+        }
+        CredentialUpdateResult(
+            accountId = req.accountId,
+            kind = kind,
+            archivedOld = archived,
+            newIdentityId = newIid,
+        )
+    }
+
     fun buildGraphAndAudit(today: LocalDate = LocalDate.now()): VaultSnapshot = synchronized(ioLock) {
         val s = requireSession()
         val k = requireKey()
 
         val accRows = s.query(
             "SELECT id, platform, username, url, category, note, created_at, updated_at, " +
-                "COALESCE(pinned, 0) AS pinned, password_enc, " +
+                "COALESCE(pinned, 0) AS pinned, password_enc, custom_fields_enc, " +
                 "(totp_enc IS NOT NULL AND totp_enc != '') AS has_totp, " +
-                "(custom_fields_enc IS NOT NULL AND custom_fields_enc != '') AS has_custom_fields, " +
                 "(SELECT COUNT(*) FROM password_history ph WHERE ph.account_id = accounts.id) AS history_count " +
                 "FROM accounts ORDER BY COALESCE(pinned, 0) DESC, platform COLLATE NOCASE",
         )
@@ -1808,6 +2060,7 @@ class VaultRepository(
             val id = r.getLong("id")
             val pwEnc = r.getStringOrNull("password_enc")
             val hasPw = !pwEnc.isNullOrEmpty()
+            val (normalCf, rc) = splitCustomFieldsEnc(k, r.getStringOrNull("custom_fields_enc"), ignoreErrors = true)
             val summary = AccountSummary(
                 id = id,
                 platform = r.getString("platform"),
@@ -1820,8 +2073,10 @@ class VaultRepository(
                 pinned = r.getInt("pinned") != 0,
                 hasPassword = hasPw,
                 hasTotp = r.getInt("has_totp") != 0,
-                hasCustomFields = r.getInt("has_custom_fields") != 0,
+                hasCustomFields = normalCf.isNotEmpty(),
                 historyCount = r.getInt("history_count"),
+                hasRecoveryCodes = rc.isNotEmpty(),
+                recoveryCodesCount = rc.size,
             )
             accounts.add(summary)
 
@@ -1975,15 +2230,22 @@ class VaultRepository(
                         val pw = VaultCrypto.decryptField(k, r.getStringOrNull("password_enc"))
                         val totpEnc = r.getStringOrNull("totp_enc")
                         val totpSecret = if (!totpEnc.isNullOrEmpty()) VaultCrypto.decryptField(k, totpEnc) else ""
-                        val cfEnc = r.getStringOrNull("custom_fields_enc")
-                        val cfElement: JsonElement = if (!cfEnc.isNullOrEmpty()) {
-                            try {
-                                json.parseToJsonElement(VaultCrypto.decryptField(k, cfEnc)).jsonArray
-                            } catch (_: Exception) {
-                                JsonArray(emptyList())
+                        // 普通自定义字段与 2FA 备用验证码分列导出：保留名条目绝不外泄到 custom_fields
+                        val (normalCf, rcCodes) = splitCustomFieldsEnc(
+                            k,
+                            r.getStringOrNull("custom_fields_enc"),
+                            ignoreErrors = true,
+                        )
+                        val cfElement: JsonElement = buildJsonArray {
+                            for (f in normalCf) {
+                                add(
+                                    buildJsonObject {
+                                        put("label", f.label)
+                                        put("value", f.value)
+                                        put("secret", f.secret)
+                                    },
+                                )
                             }
-                        } else {
-                            JsonArray(emptyList())
                         }
                         add(
                             buildJsonObject {
@@ -1999,6 +2261,7 @@ class VaultRepository(
                                 put("password", pw)
                                 put("totp_secret", totpSecret)
                                 put("custom_fields", cfElement)
+                                put("recovery_codes", buildJsonArray { rcCodes.forEach { add(JsonPrimitive(it)) } })
                             },
                         )
                     }
@@ -2153,11 +2416,41 @@ class VaultRepository(
                     null
                 }
                 val cfArr = acc["custom_fields"] as? JsonArray
-                val cfEnc = if (cfArr != null && cfArr.isNotEmpty()) {
-                    VaultCrypto.encryptField(k, cfArr.toString())
-                } else {
-                    null
+                val normalCf = ArrayList<CustomFieldItem>()
+                val rcExtra = ArrayList<String>()
+                if (cfArr != null) {
+                    for (item in cfArr) {
+                        val obj = item as? JsonObject ?: continue
+                        val lbl = obj.str("label")
+                        if (lbl == RECOVERY_CODES_FIELD_LABEL) {
+                            // 兼容旧导出：备用码可能混在 custom_fields 的保留名条目里
+                            val raw = obj.rawStr("value").ifEmpty { "[]" }
+                            try {
+                                val arr = json.parseToJsonElement(raw) as? JsonArray
+                                arr?.forEach { el ->
+                                    (el as? JsonPrimitive)?.content?.let { rcExtra.add(it) }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        } else {
+                            normalCf.add(
+                                CustomFieldItem(
+                                    label = lbl,
+                                    value = obj.rawStr("value"),
+                                    secret = (obj["secret"] as? JsonPrimitive)?.booleanOrNull == true,
+                                ),
+                            )
+                        }
+                    }
                 }
+                val rcFromCol = (acc["recovery_codes"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                    ?: emptyList()
+                val cfEnc = packCustomFieldsEnc(
+                    k,
+                    normalCf,
+                    RecoveryCodes.normalizeList(rcFromCol + rcExtra),
+                )
                 val accCat = normalizeCategoryInput(acc.str("category"))
                 if (accCat.isNotEmpty() && accCat.length <= 60) {
                     if (ensureCategoryExistsCon(s, accCat, now)) addedCategories++

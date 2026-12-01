@@ -55,6 +55,8 @@ data class AccountSummary(
     val hasTotp: Boolean,
     val hasCustomFields: Boolean,
     val historyCount: Int,
+    val hasRecoveryCodes: Boolean = false,
+    val recoveryCodesCount: Int = 0,
 )
 
 data class AccountDraft(
@@ -73,6 +75,9 @@ data class AccountDraft(
     val customFieldsSupplied: Boolean = false,
     val identityIds: List<Long>? = null,
     val newIdentities: List<NewIdentityInput> = emptyList(),
+    val recordPasswordHistory: Boolean = true,
+    val recoveryCodes: List<String>? = null,
+    val recoveryCodesSupplied: Boolean = false,
 )
 
 data class NewIdentityInput(
@@ -113,6 +118,31 @@ data class PasswordHistoryItem(
     val id: Long,
     val password: String,
     val changedAt: String,
+    val kind: String = "password", // "password" | "email" | "phone"
+    // value 恒等于 password，保留 password 字段向后兼容旧调用方/旧测试
+    val value: String = password,
+    val label: String = "",
+)
+
+/** 「更新凭据」的入参：kind 为 password / email / phone，邮箱手机可选替换旧绑定并归档旧值。 */
+data class CredentialUpdateRequest(
+    val accountId: Long,
+    val kind: String,
+    val newPassword: String = "",
+    val oldIdentityId: Long? = null,
+    val newIdentityId: Long? = null,
+    val newValue: String = "",
+    val newLabel: String = "",
+    val newOwnership: String = "self",
+    val saveOldToHistory: Boolean = true,
+)
+
+/** 「更新凭据」的结果：archivedOld 表示旧值是否真的写进账号历史。 */
+data class CredentialUpdateResult(
+    val accountId: Long,
+    val kind: String,
+    val archivedOld: Boolean,
+    val newIdentityId: Long? = null,
 )
 
 data class PasswordEvaluation(
