@@ -703,6 +703,24 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
         self.assertEqual(code, 200)
         return token
 
+    def test_client_heartbeat_reports_lock_state(self):
+        """心跳要顺带回报解锁态。
+
+        空闲锁定发生在服务端 housekeeper 线程里，前端收不到任何通知；
+        心跳不报这个状态，已锁的库还会摆着满屏账号，要等下一次点击撞上 401 才跳锁屏。
+        """
+        token = self._init_vault()
+        code, r = self._req("/api/client_heartbeat", method="POST", body={"cid": "cid-a"},
+                            headers={"X-PWGraph-Token": token})
+        self.assertEqual(code, 200)
+        self.assertIs(r.get("unlocked"), True)
+
+        self._req("/api/lock", method="POST", body={}, headers={"X-PWGraph-Token": token})
+        code, r = self._req("/api/client_heartbeat", method="POST", body={"cid": "cid-a"},
+                            headers={"X-PWGraph-Token": token})
+        self.assertEqual(code, 200)
+        self.assertIs(r.get("unlocked"), False)
+
     def test_env_change_invalidates_quick_then_rebind(self):
         self._bind_env("env-aaaa")
         token = self._init_vault()

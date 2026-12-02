@@ -1579,10 +1579,13 @@ class Handler(SimpleHTTPRequestHandler):
 
         if path == "/api/client_heartbeat":
             cid = str(body.get("cid") or "").strip()
-            if cid:
-                with _LOCK:
+            with _LOCK:
+                if cid:
                     CLIENTS[cid] = time.time()
-            return self._json({"ok": True})
+                # 心跳顺带回报解锁态：空闲锁定发生在 housekeeper 线程里，前端收不到任何通知，
+                # 不在这里告诉它，界面就会一直摆着已经解密的账号，直到下一次点击撞上 401。
+                unlocked = STATE["key"] is not None
+            return self._json({"ok": True, "unlocked": unlocked})
 
         if path == "/api/client_leave":
             cid = str((qs.get("cid", [""])[0]) or body.get("cid") or "").strip()

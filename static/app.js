@@ -762,6 +762,16 @@ function lockUI(fromSync = false) {
   _graphSig = "";
   if (network) { network.destroy(); network = null; }
   $("#detail").hidden = true;
+  // 锁上就把界面上已经解密的内容一并撤掉：只把 #app 藏起来，DOM 里还留着账号名、
+  // 分组、图谱节点和开着的弹窗，F12 或截图一样能看到。
+  for (const sel of ["#accounts-wrap", "#sb-cats", "#identities-wrap", "#audit-wrap", "#verifier-wrap", "#graph", "#detail"]) {
+    const box = $(sel);
+    if (box) box.innerHTML = "";
+  }
+  const modalEl = $("#modal");
+  if (modalEl) modalEl.hidden = true;
+  const modalBody = $("#modal-body");
+  if (modalBody) modalBody.innerHTML = "";
   // 重新锁上就忘了上次的「已关闭」：下次再拿密钥进来还得提醒一次
   _unlockBannerDismissed = false;
   const lockBanner = $("#unlock-banner");
@@ -4544,6 +4554,8 @@ async function loadDetailRecoveryCodes(el, a) {
     const r = await api("/api/recovery_codes?id=" + a.id);
     let codes = r.codes || [];
     let allShown = false;
+    // 默认折叠：备用码一面排十几个会把抽屉下半截全占掉；只留第一条，要用再展开
+    let folded = true;
     const revealedSet = new Set();
 
     const syncCountBadge = () => {
@@ -4564,7 +4576,11 @@ async function loadDetailRecoveryCodes(el, a) {
         wrap.innerHTML = '<div class="muted small">备用验证码已全部用完或清空，可点右上角「+ 导入/管理」补充</div>';
         return;
       }
-      wrap.innerHTML = `<div class="rc-grid">${codes.map((code, idx) => {
+      const foldable = codes.length > 1;
+      // 保留原始下标：revealedSet 和删除接口都按全量列表的位置算
+      const shownIdx = (allShown || !foldable || !folded) ? codes.map((_, i) => i) : [0];
+      wrap.innerHTML = `<div class="rc-grid">${shownIdx.map(idx => {
+        const code = codes[idx];
         const shown = allShown || revealedSet.has(idx);
         const masked = "•".repeat(Math.min(10, Math.max(6, code.length)));
         return `
@@ -4575,7 +4591,7 @@ async function loadDetailRecoveryCodes(el, a) {
               <button type="button" class="icon-btn" data-rc-del="${idx}" title="已用完，删除">✕</button>
             </div>
           </div>`;
-      }).join("")}</div>`;
+      }).join("")}</div>${foldable ? `<button type="button" class="rc-more" id="d-rc-more">${folded ? `展开全部 ${codes.length} 条` : "收起列表"}</button>` : ""}`;
 
       wrap.querySelectorAll("[data-rc-peek]").forEach(span => {
         span.onclick = () => {
@@ -4617,13 +4633,22 @@ async function loadDetailRecoveryCodes(el, a) {
           toast("已删除已用备用验证码", "success", 1600);
         };
       });
+
+      const moreBtn = $("#d-rc-more", el);
+      if (moreBtn) {
+        moreBtn.onclick = () => {
+          folded = !folded;
+          drawGrid();
+        };
+      }
     };
 
     const toggleAllBtn = $("#d-rc-toggle-all", el);
     if (toggleAllBtn) {
       toggleAllBtn.onclick = () => {
         allShown = !allShown;
-        if (!allShown) revealedSet.clear();
+        if (allShown) folded = false;
+        else revealedSet.clear();
         toggleAllBtn.textContent = allShown ? "隐藏全部" : "显示全部";
         drawGrid();
       };
@@ -7138,9 +7163,21 @@ function sendHeartbeat() {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-PWGraph-Token": state.csrfToken },
     body: JSON.stringify({ cid: CLIENT_ID }),
+  }).then(r => (r.ok ? r.json() : null)).then(st => {
+    // 空闲锁定跑在服务端 housekeeper 里，前端收不到广播；不主动比对，
+    // 已锁的库还会摆着满屏账号和密码，要点一次编辑撞上 401 才反应过来。
+    if (st && st.unlocked === false && $("#app") && !$("#app").hidden) {
+      lockUI();
+      toast("空闲超时，已自动锁定", "warn", 3200);
+    }
   }).catch(() => {});
 }
 setInterval(sendHeartbeat, 25000);
+
+// 后台标签页的定时器会被浏览器节流，只靠 25 秒心跳会晚几十秒；
+// 回到前台或窗口重新获得焦点时立刻核对一次（心跳只续服务，不续解锁态）。
+document.addEventListener("visibilitychange", () => { if (!document.hidden) sendHeartbeat(); });
+window.addEventListener("focus", sendHeartbeat);
 window.addEventListener("pagehide", () => {
   try {
     const q = `cid=${encodeURIComponent(CLIENT_ID)}&token=${encodeURIComponent(state.csrfToken)}`;

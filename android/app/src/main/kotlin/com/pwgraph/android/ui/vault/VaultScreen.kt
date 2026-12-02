@@ -1199,6 +1199,8 @@ internal fun AccountDetailBottomSheet(
     // 详情页数据重载信号：改密/换绑/备用码增删后 +1，触发下方的 LaunchedEffect 重新解密拉取
     var detailReloadSeq by remember(account.id) { mutableIntStateOf(0) }
     var showAllRecoveryCodes by remember(account.id) { mutableStateOf(false) }
+    // 备用码默认只露一条：十几条全部铺开会把详情页下半截占满，真要用时再展开
+    var rcListExpanded by remember(account.id) { mutableStateOf(false) }
     var confirmDelRecoveryCode by remember(account.id) { mutableStateOf<String?>(null) }
     var updateCredInitialKind by remember(account.id) { mutableStateOf<String?>(null) }
     var showRecoveryCodesDialog by remember(account.id) { mutableStateOf(false) }
@@ -1462,7 +1464,8 @@ internal fun AccountDetailBottomSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
-                        rcList.forEach { code ->
+                        val shownCodes = if (showAllRecoveryCodes || rcListExpanded) rcList else rcList.take(1)
+                        shownCodes.forEach { code ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     text = if (showAllRecoveryCodes) code else "•".repeat(code.length.coerceAtMost(16)),
@@ -1506,6 +1509,18 @@ internal fun AccountDetailBottomSheet(
                                         },
                                     )
                                 }
+                            }
+                        }
+                        if (rcList.size > 1) {
+                            TextButton(
+                                onClick = { rcListExpanded = !rcListExpanded },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.align(Alignment.CenterHorizontally),
+                            ) {
+                                Text(
+                                    if (rcListExpanded) "收起列表" else "展开全部 ${rcList.size} 条",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
                             }
                         }
                     }
