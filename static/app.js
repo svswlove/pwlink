@@ -295,7 +295,7 @@ async function boot() {
   state.status = st;
   state.csrfToken = st.csrf_token || "";
   state.pending = st.pending || 0;
-  const brandName = st.name || "PWlink";
+  const brandName = st.name || "密码本";
   $("#gate-title").textContent = brandName;
   $("#sb-brand").textContent = brandName;
   const gateVer = $("#gate-version");
@@ -644,7 +644,7 @@ async function enter() {
   state.status = await api("/api/status");
   state.csrfToken = state.status.csrf_token || state.csrfToken;
   state.pending = state.status.pending || 0;
-  $("#sb-brand").textContent = state.status.name || "PWlink";
+  $("#sb-brand").textContent = state.status.name || "密码本";
   // 用救援密钥进来的会话要提醒重设主密码；状态刚拉过，这里判 unlock_mode 才准
   syncUnlockBanner();
   await loadData();
@@ -5494,7 +5494,7 @@ function fmtMsDate(ms) {
 // 只替换 Windows 不允许出现在文件名里的字符，中文原样保留。
 function kfFileName(label) {
   const safe = String(label || "").trim().replace(/[\\/:*?"<>|\r\n\t]+/g, "-").slice(0, 32);
-  return `pwlink-rescue-${safe || "unnamed"}.key`;
+  return `密码本-rescue-${safe || "unnamed"}.key`;
 }
 
 function kfLabelText(label) {
@@ -5981,7 +5981,7 @@ function openSettingsModal(initialTab = "sec") {
 
     <div id="tab-sec" class="gate-section" ${initialTab === "sec" ? "" : "hidden"}>
       <div class="form-grid-2">
-        <div class="field"><label>密码本名称</label><input id="s-name" value="${escapeAttr(st.name || "PWlink")}"></div>
+        <div class="field"><label>密码本名称</label><input id="s-name" value="${escapeAttr(st.name || "密码本")}"></div>
         <div class="field"><label>空闲自动锁屏</label>
           <select id="s-autolock">
             <option value="5" ${autoLock === 5 ? "selected" : ""}>5 分钟无操作</option>
@@ -6407,7 +6407,7 @@ function openSettingsModal(initialTab = "sec") {
       return toast("请至少保留一项需要遮蔽的内容", "warn");
     }
     const r = await api("/api/preferences", {
-      name: $("#s-name", body).value.trim() || "PWlink",
+      name: $("#s-name", body).value.trim() || "密码本",
       auto_lock_minutes: Number($("#s-autolock", body).value),
       privacy_mask_config: {
         default_on: maskDefaultChk ? maskDefaultChk.checked : state.privacyDefaultOn,
@@ -6421,7 +6421,7 @@ function openSettingsModal(initialTab = "sec") {
       syncMaskAttrsOnApp();
     }
     state.status = await api("/api/status");
-    $("#sb-brand").textContent = state.status.name || "PWlink";
+    $("#sb-brand").textContent = state.status.name || "密码本";
     render();
     refreshSyncBadge();
     broadcastSync("reload");

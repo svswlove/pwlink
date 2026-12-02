@@ -1115,7 +1115,7 @@ def install_close_guard():
                         r = ctypes.windll.user32.MessageBoxW(
                             None,
                             f"还有 {n} 条账号暂存在内存里，还没写入密码库。\n关掉就全没了。\n\n确定要退出吗？",
-                            "PWlink —— 有未保存的暂存数据",
+                            "密码本 —— 有未保存的暂存数据",
                             0x00000004 | 0x00000030 | 0x00000100,
                         )
                         if r != 6:
@@ -3039,7 +3039,7 @@ def find_running_port(wake: bool = False) -> int | None:
     return None
 
 
-def focus_existing_window(title_marker: str = "PWlink") -> bool:
+def focus_existing_window(title_marker: str = "密码本") -> bool:
     """唤醒已打开的 Chrome/Edge --app 密码本窗口，避免重复双击越开越多。"""
     if os.name != "nt":
         return False
@@ -3148,7 +3148,7 @@ def main():
         try:
             import ctypes
 
-            ctypes.windll.kernel32.SetConsoleTitleW("PWlink - 关掉此窗口即退出")
+            ctypes.windll.kernel32.SetConsoleTitleW("密码本 - 关掉此窗口即退出")
         except Exception:
             pass
 
@@ -3179,7 +3179,7 @@ def main():
         pass
 
     url = f"http://127.0.0.1:{port}/"
-    print(f"PWlink 已启动：{url}")
+    print(f"密码本 已启动：{url}")
     print("用完了直接关掉窗口就行；想挂着就最小化。")
     print(f"数据已保存在 {DB_PATH}")
     if os.environ.get("PWGRAPH_NO_OPEN") != "1":

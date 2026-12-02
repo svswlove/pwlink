@@ -15,7 +15,7 @@
 
 param(
     [string]$Python = "",
-    [string]$Name = "PWlink",
+    [string]$Name = "密码本",
     [string]$Version = ""
 )
 

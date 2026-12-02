@@ -54,14 +54,14 @@ jobs:
       - name: 核对产物
         shell: pwsh
         run: |
-          $zip = "releases/PWlink-${{ steps.ver.outputs.value }}-win64.zip"
+          $zip = "releases/密码本-${{ steps.ver.outputs.value }}-win64.zip"
           if (-not (Test-Path $zip)) { throw "未找到产物 $zip" }
           Write-Host ("产物：{0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
 
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-package
-          path: releases/PWlink-${{ steps.ver.outputs.value }}-win64.zip
+          path: releases/密码本-${{ steps.ver.outputs.value }}-win64.zip
           if-no-files-found: error
 
   # ---------- Android 端：JVM 单测 + 跨端互通测试 + APK 打包 ----------
@@ -187,7 +187,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $false
-          $apk = "releases/pwgraph-android-${{ steps.ver.outputs.value }}.apk"
+          $apk = "releases/密码本-${{ steps.ver.outputs.value }}-android.apk"
           if (-not (Test-Path $apk)) { throw "未找到产物 $apk" }
           $apkPath = (Resolve-Path $apk).Path
           Write-Host ("产物：{0} ({1:N1} MB) 签名模式={2}" -f $apkPath, ((Get-Item $apkPath).Length / 1MB), $env:SIGNED)
@@ -245,7 +245,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: android-package
-          path: releases/pwgraph-android-${{ steps.ver.outputs.value }}.apk
+          path: releases/密码本-${{ steps.ver.outputs.value }}-android.apk
           if-no-files-found: error
 
   # ---------- 发布：仅在 v* 标签或手动触发时执行 ----------
