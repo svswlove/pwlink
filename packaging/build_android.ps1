@@ -1,8 +1,8 @@
-# 职责：一键构建密码本 Android Release APK 与运行 JVM 单元测试，并将签名产物复制到 releases/密码本-<版本>-android.apk。
+# 职责：一键构建密码本 Android Release APK 与运行 JVM 单元测试，并将签名产物复制到 releases/pwgraph-android-<版本>.apk。
 # 设计初心：显式隔离 Gradle 缓存与 build 输出至系统 LOCALAPPDATA 目录，确保仓库内零临时产物残留并兼容未配置全局 PATH 的环境。
 # 数据源与口径：优先使用环境变量 JAVA_HOME / ANDROID_HOME；缺失时自动回退至用户目录默认安装位。
 #               外部已设 GRADLE_USER_HOME（如 CI 的 actions/cache 目录）时尊重外部设置，不覆盖。
-# 上下游调用关系：调用 android/gradlew.bat，输出 releases/密码本-<版本>-android.apk 供真机安装与权限审计。
+# 上下游调用关系：调用 android/gradlew.bat，输出 releases/pwgraph-android-<版本>.apk 供真机安装与权限审计。
 
 param(
     [string]$Version = "v1.0"
@@ -13,7 +13,7 @@ $ErrorActionPreference = "Stop"
 $PwGraphRoot = Split-Path -Parent $PSScriptRoot
 $AndroidDir = Join-Path $PwGraphRoot "android"
 $ReleaseDir = Join-Path $PwGraphRoot "releases"
-$OutApk = Join-Path $ReleaseDir "密码本-$Version-android.apk"
+$OutApk = Join-Path $ReleaseDir "pwgraph-android-$Version.apk"
 
 $BuildBase = if ($env:LOCALAPPDATA) {
     Join-Path $env:LOCALAPPDATA "pwgraph-android-build"

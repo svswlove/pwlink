@@ -77,7 +77,7 @@
 
 - **不轻信未认证写入**：锁屏页「免解锁速记一条」与本机脚本 / AI 助手批量接口（`POST /api/quick_add`、`/api/quick_add_batch`，拦截浏览器跨站请求）均**只写入内存待确认区**，必须你本人解锁后逐条勾选确认才加密入库；解锁后所有敏感接口均受浏览器 `HttpOnly` 会话 Cookie 隔离，本机其它脚本与 AI 助手完全读不到任何明文。
 - **纯手动云盘目录同步**：可绑定 Google Drive / OneDrive 等本机同步目录，**仅在手动点击时上传或恢复**；内置库内加密修订血缘校验（`vault_rev` / `vault_edit_id`）防止旧副本误覆盖新版本，每次覆盖前自动在本机 `data/.sync_history/` 保留最多 5 份滚动历史快照，有未同步改动时退出前主动提醒。
-- **单文件便携分发**：支持一键打包成单文件 `密码本.exe`（Windows 10/11 64 位免装 Python），整文件夹拷走即可迁移。
+- **单文件便携分发**：支持一键打包成单文件 `PWlink.exe`（Windows 10/11 64 位免装 Python），整文件夹拷走即可迁移。
 
 ---
 
@@ -338,7 +338,7 @@ curl -X POST http://127.0.0.1:8931/api/quick_add_batch \
 pwsh -File packaging\build.ps1
 ```
 
-产物：`releases\密码本-<版本>-win64.zip`（约 12.5 MB），内含 `密码本.exe`、`使用说明.txt` 与 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`。发布到 GitHub Releases 时资产名仍用 `PWlink-<tag>-win64.zip`（纯 ASCII，避开中文文件名在 CI 上传链路上丢字）；包里包外只是外壳名不同，解压后看到的是 `密码本.exe`。
+产物：`releases\PWlink-<版本>-win64.zip`（约 12.5 MB），内含 `PWlink.exe`、`使用说明.txt` 与 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`。产物文件名保持 ASCII（避开中文文件名在上传链路上丢字）；程序窗口与界面上显示的名字是「密码本」。
 
 前提：一个装了 `pyinstaller` + `cryptography` 的 Python（3.10–3.13；3.14 目前还没有 PyInstaller 轮子）。解析顺序：`-Python` 参数 → 本仓库上两级目录的 `envs\pwgraph-build`（作者本地开发用的虚拟环境，可不存在）→ 系统 PATH 上的 `python`（GitHub Actions 用的就是最后这条）；加 `-Version v1.2.0` 可指定产物文件名里的版本号。
 
@@ -357,7 +357,7 @@ Android 原生版源码位于 `android\`，采用 **Kotlin + Jetpack Compose (Ma
 
 ### 1. 安装包与从源码构建
 
-- 现成安装包：GitHub Releases 页面的 `pwlink-android-<tag>.apk`（本地自己构建时产物落在 `releases\密码本-<版本>-android.apk`，内容相同；传到手机直接点击安装；**不申请 `INTERNET` 或 `ACCESS_NETWORK_STATE` 网络权限**，100% 物理离线）。
+- 现成安装包：GitHub Releases 页面的 `pwlink-android-<tag>.apk`（本地自己构建时产物落在 `releases\pwgraph-android-<版本>.apk`，内容相同；传到手机直接点击安装，装好后图标名字是「密码本」；**不申请 `INTERNET` 或 `ACCESS_NETWORK_STATE` 网络权限**，100% 物理离线）。
 - 如需自行重打 APK（并运行 JVM 单元测试）：
 
 ```powershell
@@ -415,7 +415,7 @@ pwsh -File packaging\build_android.ps1
 
 - **日常门禁**：`push`（main 分支）与 `pull_request` 自动跑三项——桌面端 `pytest tests/test_pwgraph.py`、Android `testDebugUnitTest`、跨端双向互通 `tests/test_android_interop.py`。
 - **自动发版**：推送 `v*` 标签（例如 `git tag v1.2.0 && git push origin v1.2.0`），或在仓库 Actions 页面手动 `Run workflow`，会产出两个安装包并自动创建 GitHub Release：
-  - `PWlink-{tag}-win64.zip`（内含 `密码本.exe`、`使用说明.txt` 与 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`）
+  - `PWlink-{tag}-win64.zip`（内含 `PWlink.exe`、`使用说明.txt` 与 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`）
   - `pwlink-android-{tag}.apk`
 - **版本号规则**：APK 的 `versionCode` = 1000 + 工作流运行序号（只增不减，保证手机端能覆盖安装；即使以后重建工作流让序号归零，也不会低于 1000）；`versionName` 取去掉开头 `v` 的标签名。
 
