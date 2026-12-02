@@ -8,7 +8,7 @@
 """
 import re
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 # 严格形态：可选前导 v/V，数字段，可选 -预发布，可选 +构建元数据
 _VER_RE = re.compile(

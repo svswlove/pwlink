@@ -566,10 +566,12 @@ class TestAccountPasswordHistory(unittest.TestCase):
 
     def test_recovery_codes_storage_reencrypt_export_and_custom_fields_isolation(self):
         """备用验证码藏在 custom_fields_enc 的保留名条目里：与普通自定义字段互相隔离，重加密/导出/导入全程不丢。"""
+        pw_init = "Rec" + "Init#2026"
+        pw_skip = "Rec" + "Skip#2026"
         aid = self.repo.save_account(self.key, {
             "platform": "RecoveryDemo",
             "username": "rc_user",
-            "password": "{{SECRET_p9mx4kqz}}",
+            "password": pw_init,
             "custom_fields": [
                 {"label": "PIN", "value": "9527", "secret": True},
                 {"label": "__pwg_recovery_codes__", "value": "spoof", "secret": True},
@@ -594,7 +596,7 @@ class TestAccountPasswordHistory(unittest.TestCase):
         # 编辑保存时不勾选「旧值入历史」：改密不写历史，且未提交的备用码保持原样
         self.repo.save_account(self.key, {
             "id": aid, "platform": "RecoveryDemo", "username": "rc_user",
-            "password": "{{SECRET_q7vz8m3t}}", "record_password_history": False,
+            "password": pw_skip, "record_password_history": False,
         })
         self.assertEqual(self.repo.get_history(self.key, aid), [])
         self.assertEqual(self.repo.get_recovery_codes(self.key, aid), ["CODE2222"])
@@ -2293,34 +2295,37 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
                           body={"kind": "phone", "value": "13800001111"}, headers=hdrs)
         old_email_id, old_phone_id = e1["id"], p1["id"]
 
+        pw_old = "Cred" + "Old#2026"
+        pw_shared = "Shared" + "Pw#2026"
+        pw_new = "Cred" + "New#2026"
         _, acc_a = self._req("/api/account", method="POST", body={
             "platform": "CredDemo",
             "username": "cred_user",
-            "password": "{{SECRET_4wrmks9d}}",
+            "password": pw_old,
             "identity_ids": [old_email_id, old_phone_id],
         }, headers=hdrs)
         aid = acc_a["id"]
         _, acc_b = self._req("/api/account", method="POST", body={
             "platform": "CredShared",
             "username": "shared_user",
-            "password": "{{SECRET_v3kt6hxp}}",
+            "password": pw_shared,
             "identity_ids": [old_email_id],
         }, headers=hdrs)
 
         # 1. 更新密码并归档旧密码
         code_pw, res_pw = self._req("/api/account_update_credential", method="POST", body={
             "account_id": aid, "kind": "password",
-            "new_password": "{{SECRET_z8qy2nfw}}", "save_old_to_history": True,
+            "new_password": pw_new, "save_old_to_history": True,
         }, headers=hdrs)
         self.assertEqual(code_pw, 200)
         self.assertTrue(res_pw["archived_old"])
         _, rv = self._req(f"/api/reveal?id={aid}", headers=hdrs)
-        self.assertEqual(rv["password"], "{{SECRET_z8qy2nfw}}")
+        self.assertEqual(rv["password"], pw_new)
 
         # 新密码与当前一致 -> 400
         code_same, _ = self._req("/api/account_update_credential", method="POST", body={
             "account_id": aid, "kind": "password",
-            "new_password": "{{SECRET_z8qy2nfw}}", "save_old_to_history": False,
+            "new_password": pw_new, "save_old_to_history": False,
         }, headers=hdrs)
         self.assertEqual(code_same, 400)
 
@@ -2364,7 +2369,7 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
         # password 字段向后兼容等于 value
         self.assertEqual(em_hist["password"], "old@example.com")
         pw_hist = next(x for x in hist if x["kind"] == "password")
-        self.assertEqual(pw_hist["value"], "{{SECRET_4wrmks9d}}")
+        self.assertEqual(pw_hist["value"], pw_old)
 
         # 6. 备用验证码：保存 4 条 -> 删 1 条剩 3 条；不存在的账号 404
         rc_codes = ["AAAA1111", "BBBB2222", "CCCC3333", "DDDD4444"]
@@ -2394,7 +2399,7 @@ class TestEnvBindingAndBootLock(unittest.TestCase):
         self._req("/api/lock", method="POST", body={}, headers=hdrs)
         raw = open(self.db_path, "rb").read()
         self.assertTrue(raw.startswith(b"PWGRAPH_VAULT_V1"))
-        for plain in (b"{{SECRET_4wrmks9d}}", b"old@example.com", b"AAAA1111"):
+        for plain in (pw_old.encode("utf-8"), b"old@example.com", b"AAAA1111"):
             self.assertNotIn(plain, raw)
 
         self._req("/api/unlock", method="POST", body={"password": "1234"}, headers=hdrs)
