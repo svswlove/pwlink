@@ -102,6 +102,7 @@ const state = {
   graphHops: 2,
   graphFilter: "all",  // 'all' | 'email' | 'phone' | 'other' | 'reuse'
   initPwMode: "single", // 'single' | 'words'
+  breach: null,        // 在线泄露检测的内存态（锁库即清，不入库）
 };
 
 let network = null;
@@ -733,6 +734,9 @@ function lockUI(fromSync = false) {
   state.categories = [];
   state.uncategorizedIndex = null;
   state.audit = { summary: {}, reused_groups: [], account_health: {} };
+  // 泄露检测结果是本次解锁的内存态，锁库就清干净，绝不让上一轮结果留到下一次解锁
+  state.breach = null;
+  stopBreachPoll();
   state.sel = null;
   state.selectedIds.clear();
   state.privacyDefaultOn = true;
@@ -2018,6 +2022,8 @@ function renderAuditView() {
       </div>
     </div>
 
+    ${breachSectionHtml()}
+
     <div class="audit-section">
       <h3>🔴 共用密码风险组 <span class="badge ${reusedGroups.length ? "danger" : "success"}">${reusedGroups.length}</span></h3>
       ${reusedGroups.length ? reusedGroups.map(g => {
@@ -2068,6 +2074,13 @@ function renderAuditView() {
       renderDetail();
     };
   });
+  wrap.querySelectorAll("[data-breach-start]").forEach(b => {
+    b.onclick = () => { startBreachScan(); };
+  });
+  wrap.querySelectorAll("[data-breach-stop]").forEach(b => {
+    b.onclick = () => { stopBreachScan(); };
+  });
+  if (state.breach && state.breach.status === "running") pollBreachStatus();
   wrap.querySelectorAll("[data-graph-reuse]").forEach(b => {
     b.onclick = () => {
       state.nav = "graph";
@@ -2075,6 +2088,115 @@ function renderAuditView() {
       render();
     };
   });
+}
+
+/* ---------------- 在线泄露检测（HIBP Pwned Passwords，k-匿名） ---------------- */
+/* 设计初心：这一块与本地体检是两条不同的边界——本地体检零联网、结果可复现；
+   这一块会出网，所以必须人手动点、失败单独列、结果只在内存。
+   刻意不掺进 health_score：健康分一旦依赖一次网络请求的成败，就不再可复现。 */
+let breachPollTimer = null;
+
+function stopBreachPoll() {
+  if (breachPollTimer) {
+    clearInterval(breachPollTimer);
+    breachPollTimer = null;
+  }
+}
+
+function pollBreachStatus() {
+  if (breachPollTimer) return;
+  breachPollTimer = setInterval(async () => {
+    try {
+      const st = await api("/api/breach_check/status");
+      state.breach = st;
+      if (state.nav === "audit") renderAuditView();
+      if (!st || st.status !== "running") stopBreachPoll();
+    } catch (e) {
+      stopBreachPoll();
+    }
+  }, 800);
+}
+
+function askBreachConsent() {
+  return new Promise(resolve => {
+    openModal("开始在线泄露检测", `
+      <p class="muted" style="line-height:1.7">这项检测会联网。发出去的东西只有：</p>
+      <ul class="muted" style="line-height:1.7;margin:8px 0 12px;padding-left:20px">
+        <li>每个不同密码的 <strong>SHA-1 前 5 位</strong>——同一段前缀对应成千上万条记录，对方推不出你的密码；</li>
+        <li><strong>不发</strong>账号名、网址、备注、完整密码。</li>
+      </ul>
+      <p class="muted" style="line-height:1.7">会暴露的：你的 IP、检测时间，以及「你有多少个不同密码」这个大概数量。</p>
+      <p class="muted" style="line-height:1.7">结果只放在本次解锁的内存里，锁库立即清掉，不落磁盘。随时可以停。</p>
+    `, () => { closeModal(); resolve(true); }, {
+      saveText: "开始检测",
+      onCancel: () => resolve(false),
+    });
+  });
+}
+
+async function startBreachScan() {
+  const ok = await askBreachConsent();
+  if (!ok) return;
+  const res = await api("/api/breach_check/start", {});
+  if (res && res.error) { toast(res.error, "warning"); return; }
+  state.breach = { status: "running", total: res.total || 0, checked: 0, hit_count: 0, clean_count: 0, failed_count: 0, hits: [], failed_ids: [] };
+  if (state.nav === "audit") renderAuditView();
+  pollBreachStatus();
+}
+
+async function stopBreachScan() {
+  const res = await api("/api/breach_check/cancel", {});
+  if (res && !res.error) state.breach = res;
+  stopBreachPoll();
+  if (state.nav === "audit") renderAuditView();
+}
+
+function breachGroupHtml(hit) {
+  const accs = (hit.account_ids || []).map(id => state.accounts.find(x => x.id === id)).filter(Boolean);
+  if (!accs.length) return "";
+  return `<div class="reuse-group-card">
+    <div class="reuse-group-head">
+      <span><strong>已泄露 ${Number(hit.count).toLocaleString()} 次</strong> · 这串密码用在 ${accs.length} 个账号上，改一个就得一起改</span>
+      <button type="button" class="sm" data-graph-reuse>在图谱中查看连线</button>
+    </div>
+    <div class="audit-items-row">
+      ${accs.map(a => `<button type="button" class="audit-chip-btn ${state.privacyMask ? "is-masked" : ""}" data-audit-acc="${a.id}"><span data-priv="platform">${escapeHtml(a.platform)}</span>${a.username ? ` · <span class="mono" data-priv="username">${escapeHtml(a.username)}</span>` : ""}</button>`).join("")}
+    </div>
+  </div>`;
+}
+
+function breachSectionHtml() {
+  const b = state.breach || {};
+  const status = b.status || "idle";
+  const total = b.total || 0;
+  const checked = b.checked || 0;
+  const hits = b.hits || [];
+  const failedIds = b.failed_ids || [];
+  const clean = b.clean_count || 0;
+  let inner;
+  if (status === "running") {
+    const pct = total ? Math.round(checked / total * 100) : 0;
+    inner = `<div class="note-box">正在检测 ${checked} / ${total} 个账号（${pct}%）· 命中 ${b.hit_count || 0} · 未发现 ${clean} · 未完成 ${b.failed_count || 0}</div>`;
+  } else if (status === "idle") {
+    inner = `<div class="note-box">本地体检看的是密码「弱不弱」，看不出它「有没有在别处泄露过」。这项检测会把每个密码的 SHA-1 前 5 位发给 api.pwnedpasswords.com，不发账号名、网址和完整密码；结果只留在本次解锁的内存里，锁库即清。</div>`;
+  } else {
+    const parts = [];
+    if (hits.length) parts.push(hits.map(breachGroupHtml).join(""));
+    if (failedIds.length) parts.push(`<div class="note-box">⚠ ${failedIds.length} 个账号的密码没能检测完（网络不通或被服务拒绝）。这部分<b>不算安全</b>，可以重试。</div>`);
+    if (!hits.length && !failedIds.length) parts.push(`<div class="note-box">全部 ${clean} 个账号完成检测，都没在泄露库里出现过。</div>`);
+    if (hits.length && !failedIds.length) parts.push(`<div class="note-box">共 ${b.hit_count || 0} 个账号命中，${clean} 个未在库中发现。</div>`);
+    inner = parts.join("");
+  }
+  const btn = status === "running"
+    ? `<button type="button" class="sm" data-breach-stop>停止检测</button>`
+    : `<button type="button" class="sm primary" data-breach-start>${status === "idle" ? "开始在线检测" : "重新检测"}</button>`;
+  const hitBadge = (status === "done" || status === "cancelled")
+    ? `<span class="badge ${hits.length ? "danger" : "success"}">${b.hit_count || 0}</span>` : "";
+  return `<div class="audit-section">
+    <h3>🌐 密码泄露检测 ${hitBadge} <span class="badge neutral">需联网 · 仅桌面端</span></h3>
+    ${inner}
+    <div class="audit-items-row">${btn}</div>
+  </div>`;
 }
 
 const NATIVE_EMAIL_HOSTS = [

@@ -5,11 +5,13 @@
       多标签页/优雅退出守护、认证与防爆破、以及全量密码本、分类编排与关系图谱 API 路由。
 设计初心：保持“双击启动即用、单文件夹便携、只监听 127.0.0.1”的零依赖体验，
           同时在服务层引入 Host/Origin/CSRF 防护、空闲自动清钥与规范模块化架构；
-          除你主动点“检查更新”时访问一次 GitHub Releases API 外不出网。
+          出网只有两处且都由你手动触发：主动点“检查更新”查一次 GitHub Releases 版本号；
+          主动点“密码泄露检测”把密码的 SHA-1 前 5 位发给 HIBP（见 breach_check.py）。
 数据源与口径：通过 PWGRAPH_DB_PATH（默认 data/vault.db）接入 VaultRepository；
               密钥仅在解锁后驻留进程内存 STATE["key"]，锁定或超时后立即置空。
-上下游调用关系：由 启动.bat 或命令行 pythonw app.py 拉起；下游调用 security.py 与
-                vault_db.py；服务 static/index.html 与 static/app.js；支持本机脚本直连 /api/quick_add。
+上下游调用关系：由 启动.bat 或命令行 pythonw app.py 拉起；下游调用 security.py、
+                vault_db.py 与 breach_check.py；服务 static/index.html 与 static/app.js；
+                支持本机脚本直连 /api/quick_add。
                 版本号与版本比较来自 version.py（桌面端与安卓端同口径）。
 """
 import base64
@@ -56,6 +58,7 @@ from security import (
 )
 from vault_db import VaultRepository
 from version import APP_VERSION, is_newer
+import breach_check
 import keyfile_crypto as kf
 
 # 打包成单文件 exe 时：静态资源在临时解包目录（_MEIPASS），数据库必须放在 exe 旁边，
@@ -94,6 +97,9 @@ SHUTDOWN_AT = {"t": 0.0}
 CSRF_TOKEN = secrets.token_urlsafe(32)
 RATE_LIMITER = AuthRateLimiter()
 REPO = VaultRepository(DB_PATH)
+# 泄露检测：一次只跑一个任务，进度与结果全在内存（不落库、不落盘）；
+# 锁库/切库/退出统一由 _clear_key_state() 调 cancel_and_clear() 清干净。
+BREACH = breach_check.BreachScanSession()
 SERVER_PORT = PORT
 # 局域网同步服务：一个进程一个，状态全在它身上；页面只轮询、不存状态
 _SYNC_SERVER = {"srv": None}
@@ -774,6 +780,35 @@ def _clear_key_state():
     SESSION["token"] = None
     REPO.close_vault()
     _clear_sensitive_clipboard()
+    # 锁库即作废可能还在跑的泄露扫描：不让任何后台线程拿着旧密码继续发包，
+    # 也不让旧结果留到下一次解锁（切库时更不允许串到新会话）。
+    BREACH.cancel_and_clear()
+
+
+def _collect_breach_targets() -> dict:
+    """读当前账号密码，按明文聚合成 {密码: [账号 id]}。
+
+    只在已解锁时调用；单条解密失败直接跳过，不让一个坏条目拖垮整轮检测。
+    返回的明文只在内存里活一轮，交给 BREACH.start() 后马上被拆成 5 位前缀 + 35 位后缀，
+    不会进入任何响应体。
+    """
+    key = STATE["key"]
+    if key is None:
+        return {}
+    pairs = []
+    with REPO.connect() as con:
+        rows = con.execute(
+            "SELECT id, password_enc FROM accounts "
+            "WHERE password_enc IS NOT NULL AND password_enc != ''"
+        ).fetchall()
+    for row in rows:
+        try:
+            plain = decrypt(key, row["password_enc"])
+        except Exception:
+            continue
+        if plain:
+            pairs.append((row["id"], plain))
+    return breach_check.group_passwords(pairs)
 
 
 def _get_auto_lock_minutes() -> int:
@@ -1435,6 +1470,11 @@ class Handler(SimpleHTTPRequestHandler):
                     "created_at": _as_str(x.get("created_at")),
                 } for i, x in enumerate(PENDING) if isinstance(x, dict)]
             return self._json({"items": items, "count": len(items)})
+
+        if path == "/api/breach_check/status":
+            if self._require_key() is None:
+                return
+            return self._json(BREACH.snapshot())
 
         if path == "/api/graph":
             key = self._require_key()
@@ -2763,6 +2803,22 @@ class Handler(SimpleHTTPRequestHandler):
                 account_id=body.get("account_id"),
             )
             return self._json({"ok": True})
+
+        if path == "/api/breach_check/start":
+            if self._require_key() is None:
+                return
+            groups = _collect_breach_targets()
+            result = BREACH.start(groups)
+            if result.get("error") == "running":
+                return self._json({"error": "已有泄露检测在进行中"}, 409)
+            if result.get("error") == "empty":
+                return self._json({"error": "库里没有可检测的密码"}, 400)
+            return self._json(result)
+
+        if path == "/api/breach_check/cancel":
+            if self._require_key() is None:
+                return
+            return self._json(BREACH.cancel())
 
         if path == "/api/generate_password":
             if self._require_key() is None:
