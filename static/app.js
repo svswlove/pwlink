@@ -4332,6 +4332,13 @@ function renderDetail() {
 
       ${a.note ? `<div><div class="sec-title">备注</div><div class="note-box">${escapeHtml(a.note)}</div></div>` : ""}
 
+      <div>
+        <div class="sec-title">附件 <span class="muted small" id="d-attach-count"></span>
+          <button type="button" class="sm ghost" id="d-attach-add" style="margin-left:auto">+ 上传</button></div>
+        <div id="d-attach-wrap"><div class="muted small">加载中…</div></div>
+        <input type="file" id="d-attach-file" hidden>
+      </div>
+
       ${a.history_count > 0 ? `
       <div>
         <div class="sec-title">账号历史记录 (${a.history_count}) <button type="button" class="sm ghost" id="d-load-hist" style="margin-left:auto">展开查看</button></div>
@@ -4444,7 +4451,109 @@ function renderDetail() {
   });
 }
 
+/* ---------------- 账号附件 ---------------- */
+/* 设计初心：附件是唯一往库里灌二进制的东西，而 PWV1 每次写入都要全库重新加密落盘，
+   所以三条上限都写死并在界面讲清楚：单个 2MB / 每账号 10 个 / 全库 20MB。 */
+function formatFileSize(n) {
+  const size = Number(n) || 0;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / 1024 / 1024).toFixed(1)} MB`;
+}
+
+async function loadAttachments(accountId) {
+  const wrap = $("#d-attach-wrap");
+  if (!wrap) return;
+  let r;
+  try {
+    r = await api("/api/attachment/list?account_id=" + accountId);
+  } catch (e) {
+    wrap.innerHTML = '<div class="muted small">附件列表读不到，稍后再试</div>';
+    return;
+  }
+  if (r && r.error) {
+    wrap.innerHTML = `<div class="muted small">${escapeHtml(r.error)}</div>`;
+    return;
+  }
+  const items = r.items || [];
+  const counter = $("#d-attach-count");
+  if (counter) counter.textContent = items.length ? `(${items.length})` : "";
+  wrap.innerHTML = items.length
+    ? items.map(it => `
+      <div class="cred-row" style="padding:4px 0">
+        <div class="cred-label"><span>${escapeHtml(it.name)}</span></div>
+        <div class="cred-val">
+          <span class="muted small">${formatFileSize(it.size)}</span>
+          <button type="button" class="sm" data-att-down="${it.id}">下载</button>
+          <button type="button" class="icon-btn" data-att-del="${it.id}" title="删除附件">${ICONS.trash}</button>
+        </div>
+      </div>`).join("")
+    : `<div class="muted small">还没有附件。可存 TXT、密钥文件之类；单个不超过 2 MB，每个账号最多 10 个。</div>`;
+
+  wrap.querySelectorAll("[data-att-down]").forEach(b => {
+    b.onclick = () => {
+      // 响应带 Content-Disposition，浏览器直接存文件，不会离开当前页
+      window.location.href = `/api/attachment?id=${Number(b.dataset.attDown)}`;
+    };
+  });
+  wrap.querySelectorAll("[data-att-del]").forEach(b => {
+    b.onclick = async () => {
+      const ok = await confirmDialog("删除附件", "删掉之后要从原文件重新传，确定吗？", "删除");
+      if (!ok) return;
+      await api("/api/attachment/delete", { id: Number(b.dataset.attDel) });
+      toast("附件已删除", "success", 2200);
+      loadAttachments(accountId);
+    };
+  });
+}
+
+async function uploadAttachment(accountId, file) {
+  if (!file) return;
+  const limit = 2 * 1024 * 1024;
+  if (file.size === 0) return toast("文件是空的", "warn");
+  if (file.size > limit) {
+    return toast(`单个附件不能超过 2 MB（这个 ${formatFileSize(file.size)}）`, "warn", 4400);
+  }
+  let bytes;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch (e) {
+    return toast("读不到这个文件", "error");
+  }
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  let dataB64;
+  try {
+    dataB64 = btoa(binary);
+  } catch (e) {
+    return toast("这个文件编码异常，传不上去", "error");
+  }
+  const r = await api("/api/attachment/upload", {
+    account_id: accountId,
+    name: file.name,
+    mime: file.type || "",
+    data: dataB64,
+  });
+  if (r && r.error) return toast(r.error, "error", 4800);
+  toast(`附件已加密保存（${formatFileSize(file.size)}）`, "success", 3000);
+  loadAttachments(accountId);
+}
+
 function bindAccountDetailEvents(el, a) {
+  const attachAdd = $("#d-attach-add", el);
+  const attachFile = $("#d-attach-file", el);
+  if (attachAdd && attachFile) {
+    attachAdd.onclick = () => attachFile.click();
+    attachFile.onchange = () => {
+      const picked = attachFile.files && attachFile.files[0];
+      attachFile.value = "";
+      uploadAttachment(a.id, picked);
+    };
+    loadAttachments(a.id);
+  }
   $("#d-pin", el).onclick = async () => {
     await api("/api/account_pin", { id: a.id, pinned: !a.pinned });
     await loadData();
@@ -4469,7 +4578,7 @@ function bindAccountDetailEvents(el, a) {
   const rcManage = $("#d-rc-manage", el);
   if (rcManage) rcManage.onclick = () => openRecoveryCodesModal(a.id);
   $("#d-del-acc", el).onclick = async () => {
-    if (!(await confirmDialog("删除账号", `确定删除「${a.platform}」？关联的密码历史与绑定关系也会删除。`, "确认删除"))) return;
+    if (!(await confirmDialog("删除账号", `确定删除「${a.platform}」？关联的密码历史、绑定关系与附件也会一并删除（可以从回收站恢复账号本身，但附件不进回收站）。`, "确认删除"))) return;
     await api("/api/account_delete", { id: a.id });
     state.sel = null;
     toast("账号已删除", "success");

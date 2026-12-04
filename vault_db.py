@@ -592,6 +592,17 @@ class VaultRepository:
               payload TEXT NOT NULL,
               deleted_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS attachments(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              account_id INTEGER NOT NULL,
+              account_uid TEXT,
+              name TEXT NOT NULL,
+              mime TEXT,
+              size INTEGER NOT NULL DEFAULT 0,
+              data_enc BLOB NOT NULL,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_attach_acc ON attachments(account_id);
             """
         )
         # 墓碑表本身不算「同步标识变更」，但它被创建时也要落盘一次
@@ -1908,6 +1919,92 @@ class VaultRepository:
                 (overflow,),
             )
 
+    # ---------- 加密附件 ----------
+    # 设计：附件不进回收站（否则一次误删账号就背上一大块体积），删账号时一并硬删；
+    # 加密用库密钥单独封一层（每条独立 nonce + AAD 区分用途），跟着 PWV1 容器一起落盘。
+    # 体积上限写死，是因为 PWV1 每次任意写入都要全库 serialize + 重新加密 + 整文件替换：
+    # 附件越多，每一次日常修改都越慢。
+    ATTACH_MAX_BYTES = 2 * 1024 * 1024
+    ATTACH_MAX_PER_ACCOUNT = 10
+    ATTACH_MAX_TOTAL_BYTES = 20 * 1024 * 1024
+    _ATTACH_AAD = b"pwgraph-attachment-v1"
+
+    def _seal_bytes(self, key: bytes, data: bytes) -> bytes:
+        nonce = secrets.token_bytes(12)
+        return nonce + AESGCM(key).encrypt(nonce, data, self._ATTACH_AAD)
+
+    def _open_bytes(self, key: bytes, blob: bytes) -> bytes:
+        raw = bytes(blob)
+        if len(raw) <= 12:
+            raise ValueError("附件数据已损坏")
+        return AESGCM(key).decrypt(raw[:12], raw[12:], self._ATTACH_AAD)
+
+    def add_attachment(self, key: bytes, account_id: int, name: str, mime: str, data: bytes) -> dict:
+        """新增一个加密附件；超限直接报人话，不做静默截断。"""
+        self._ensure_mounted(key)
+        label = (name or "").strip()
+        if not label:
+            raise ValueError("附件名不能为空")
+        if not data:
+            raise ValueError("附件是空的")
+        if len(data) > self.ATTACH_MAX_BYTES:
+            raise ValueError(f"单个附件不能超过 {self.ATTACH_MAX_BYTES // (1024 * 1024)} MB")
+        with self.connect() as con:
+            acc = con.execute("SELECT uid FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if acc is None:
+                raise ValueError("账号不存在")
+            count = con.execute(
+                "SELECT COUNT(*) FROM attachments WHERE account_id=?", (account_id,)
+            ).fetchone()[0]
+            if count >= self.ATTACH_MAX_PER_ACCOUNT:
+                raise ValueError(f"每个账号最多 {self.ATTACH_MAX_PER_ACCOUNT} 个附件")
+            total = con.execute("SELECT COALESCE(SUM(size),0) FROM attachments").fetchone()[0]
+            if total + len(data) > self.ATTACH_MAX_TOTAL_BYTES:
+                raise ValueError(
+                    f"附件总量不能超过 {self.ATTACH_MAX_TOTAL_BYTES // (1024 * 1024)} MB，请先删掉一些"
+                )
+            cur = con.execute(
+                "INSERT INTO attachments(account_id, account_uid, name, mime, size, data_enc, created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (account_id, acc["uid"], label, (mime or "").strip(), len(data),
+                 self._seal_bytes(key, data), self._now_iso()),
+            )
+            new_id = int(cur.lastrowid)
+            self._bump_revision_con(con)
+        return {"id": new_id, "name": label, "size": len(data)}
+
+    def list_attachments(self, account_id: int) -> list[dict]:
+        """列表只给元信息，不回传密文——UI 不需要，也没必要把几 MB 塞进 JSON。"""
+        with self.connect() as con:
+            rows = con.execute(
+                "SELECT id, name, mime, size, created_at FROM attachments WHERE account_id=? ORDER BY id",
+                (account_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_attachment(self, key: bytes, attachment_id: int) -> dict | None:
+        self._ensure_mounted(key)
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT id, name, mime, size, data_enc FROM attachments WHERE id=?", (attachment_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "mime": row["mime"] or "",
+            "size": row["size"],
+            "data": self._open_bytes(key, row["data_enc"]),
+        }
+
+    def delete_attachment(self, attachment_id: int) -> bool:
+        with self.connect() as con:
+            count = con.execute("DELETE FROM attachments WHERE id=?", (attachment_id,)).rowcount
+            if count:
+                self._bump_revision_con(con)
+        return bool(count)
+
     def delete_account(self, account_id: int):
         """删除账号：先把整条快照放进回收站，再做原来的真删。"""
         with self.connect() as con:
@@ -1922,6 +2019,9 @@ class VaultRepository:
             )
             c1 = con.execute("DELETE FROM password_history WHERE account_id=?", (account_id,)).rowcount
             c2 = con.execute("DELETE FROM links WHERE account_id=?", (account_id,)).rowcount
+            # 附件不进回收站：一个账号最多 2MB×10，背进快照会让回收站失控，
+            # 删除确认框里会明确告知「附件一起删」。
+            con.execute("DELETE FROM attachments WHERE account_id=?", (account_id,))
             c3 = con.execute("DELETE FROM accounts WHERE id=?", (account_id,)).rowcount
             if c1 or c2 or c3:
                 self._bump_revision_con(con)

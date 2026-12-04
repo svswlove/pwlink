@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from security import (
     SCRYPT_N,
@@ -1350,7 +1350,12 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(code)
         extra = {}
         if filename:
-            extra["Content-Disposition"] = f'attachment; filename="{filename}"'
+            # 中文文件名走 RFC 5987：只给 filename= 会在多数浏览器上乱码
+            ascii_fallback = filename.encode("ascii", "ignore").decode().strip() or "attachment"
+            extra["Content-Disposition"] = (
+                f'attachment; filename="{ascii_fallback}"; '
+                f"filename*=UTF-8''{quote(filename)}"
+            )
         self._send_common_headers(ctype, len(data), extra_headers=extra)
         self.end_headers()
         self.wfile.write(data)
@@ -1548,6 +1553,35 @@ class Handler(SimpleHTTPRequestHandler):
             if self._require_key() is None:
                 return
             return self._json({"items": REPO.list_trash()})
+
+        if path == "/api/attachment/list":
+            if self._require_key() is None:
+                return
+            try:
+                account_id = int(qs.get("account_id", [""])[0])
+            except (TypeError, ValueError):
+                return self._json({"error": "缺少账号 id"}, 400)
+            return self._json({"items": REPO.list_attachments(account_id)})
+
+        if path == "/api/attachment":
+            key = self._require_key()
+            if key is None:
+                return
+            try:
+                attachment_id = int(qs.get("id", [""])[0])
+            except (TypeError, ValueError):
+                return self._json({"error": "缺少附件 id"}, 400)
+            try:
+                att = REPO.get_attachment(key, attachment_id)
+            except Exception:
+                return self._json({"error": "附件解密失败，可能已损坏"}, 500)
+            if att is None:
+                return self._json({"error": "附件不存在"}, 404)
+            return self._bytes(
+                att["data"],
+                att["mime"] or "application/octet-stream",
+                att["name"] or "attachment",
+            )
 
         if path == "/api/graph":
             key = self._require_key()
@@ -2867,6 +2901,38 @@ class Handler(SimpleHTTPRequestHandler):
             aid, iid = body.get("account_id"), body.get("identity_id")
             REPO.unlink(aid, iid)
             return self._json({"ok": True})
+
+        if path == "/api/attachment/upload":
+            key = self._require_key()
+            if key is None:
+                return
+            try:
+                account_id = int(body.get("account_id"))
+            except (TypeError, ValueError):
+                return self._json({"error": "缺少账号 id"}, 400)
+            try:
+                raw = base64.b64decode(str(body.get("data") or ""), validate=True)
+            except Exception:
+                return self._json({"error": "附件内容不是合法的 base64"}, 400)
+            try:
+                res = REPO.add_attachment(
+                    key, account_id,
+                    str(body.get("name") or ""),
+                    str(body.get("mime") or ""),
+                    raw,
+                )
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({"ok": True, **res})
+
+        if path == "/api/attachment/delete":
+            if self._require_key() is None:
+                return
+            try:
+                attachment_id = int(body.get("id"))
+            except (TypeError, ValueError):
+                return self._json({"error": "缺少附件 id"}, 400)
+            return self._json({"ok": REPO.delete_attachment(attachment_id)})
 
         if path == "/api/history_rollback":
             if self._require_key() is None:
