@@ -27,15 +27,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +50,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.pwgraph.android.core.breach.BREACH_STATUS_DONE
+import com.pwgraph.android.core.breach.BREACH_STATUS_IDLE
+import com.pwgraph.android.core.breach.BREACH_STATUS_RUNNING
 import com.pwgraph.android.core.graph.GraphFilter
 import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.ui.AppTab
@@ -64,6 +70,7 @@ fun WatchtowerScreen(
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
     var editingAcc by remember { mutableStateOf<AccountSummary?>(null) }
     var showEditor2 by remember { mutableStateOf(false) }
+    var showBreachIntro by remember { mutableStateOf(false) }
     val audit = snap.audit
     val summary = audit.summary
     val accMap = remember(snap.accounts) { snap.accounts.associateBy { it.id } }
@@ -140,6 +147,94 @@ fun WatchtowerScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+            }
+        }
+
+        // 在线泄露检测（独立区块：健康分纯本地，这一块会联网，手动触发）
+        item {
+            val breach = vm.breachState
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("在线泄露检测", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text(
+                        "把每个密码的 SHA-1 前 5 位发给公开泄露库，查它是否在历史泄露数据里出现过。账号、网址、明文都不发出去。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    when (breach.status) {
+                        BREACH_STATUS_IDLE -> {
+                            Button(onClick = { showBreachIntro = true }, modifier = Modifier.fillMaxWidth()) {
+                                Text("开始在线检测")
+                            }
+                        }
+                        BREACH_STATUS_RUNNING -> {
+                            LinearProgressIndicator(
+                                progress = { breach.progress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                "已查 ${breach.checkedGroups}/${breach.totalGroups} 组 · 命中 ${breach.hitCount} · 未发现 ${breach.cleanCount} · 没查成 ${breach.failedCount}",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            OutlinedButton(onClick = { vm.cancelBreachScan() }, modifier = Modifier.fillMaxWidth()) {
+                                Text("停止")
+                            }
+                        }
+                        else -> {
+                            if (breach.hits.isEmpty() && breach.failedCount == 0) {
+                                Text(
+                                    "全部 ${breach.cleanCount} 个账号的密码都未出现在泄露库里。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (breach.hits.isNotEmpty()) {
+                                Text(
+                                    "命中 ${breach.hitCount} 个账号（${breach.hits.size} 组密码）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                breach.hits.forEachIndexed { i, hit ->
+                                    Text(
+                                        "第 ${i + 1} 组 · 泄露库中出现 ${hit.count} 次",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    hit.accountIds.mapNotNull { accMap[it] }.forEach { acc ->
+                                        AccountRiskRow(acc = acc, badge = "去改密", onClick = { onOpenAccountDetail(acc.id) })
+                                    }
+                                }
+                            }
+                            if (breach.cleanCount > 0 && breach.hits.isNotEmpty()) {
+                                Text(
+                                    "未发现泄露：${breach.cleanCount} 个账号",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (breach.failedCount > 0) {
+                                Text(
+                                    "没检测成：${breach.failedCount} 个账号（网络或服务问题，这些不算安全）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                breach.failedAccountIds.mapNotNull { accMap[it] }.forEach { acc ->
+                                    AccountRiskRow(acc = acc, badge = "重试", onClick = { onOpenAccountDetail(acc.id) })
+                                }
+                            }
+                            Text(
+                                if (breach.status == BREACH_STATUS_DONE) "锁定密码本后这些结果立即清空" else "已停止，上面是已经查完的部分",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Button(onClick = { showBreachIntro = true }, modifier = Modifier.fillMaxWidth()) {
+                                Text("重新检测")
+                            }
+                        }
                     }
                 }
             }
@@ -260,6 +355,31 @@ fun WatchtowerScreen(
                 }
             }
         }
+    }
+
+    if (showBreachIntro) {
+        AlertDialog(
+            onDismissRequest = { showBreachIntro = false },
+            title = { Text("开始在线泄露检测？") },
+            text = {
+                Text(
+                    "只把每个密码的 SHA-1 前 5 位发给 Have I Been Pwned（公开泄露库的免费查询接口），\n" +
+                        "不发账号名、网址、完整密码。\n\n" +
+                        "代价：对方能看到你的 IP，也能从请求数量大致猜出库里有多少个不同的密码。\n\n" +
+                        "结果只存在内存里，锁定密码本立即清空，连「上次查过」都不记。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showBreachIntro = false
+                    vm.startBreachScan()
+                }) { Text("开始检测") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBreachIntro = false }) { Text("取消") }
+            },
+        )
     }
 
     // 安全体检页内的账号详情弹窗（不跳首页）

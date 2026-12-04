@@ -32,6 +32,7 @@ import com.pwgraph.android.core.model.PrivacyMaskConfig
 import com.pwgraph.android.core.model.PrivacyMaskFields
 import com.pwgraph.android.core.model.ReusedGroup
 import com.pwgraph.android.core.model.StoredTotpAccount
+import com.pwgraph.android.core.model.TrashItem
 import com.pwgraph.android.core.model.VaultPublicStatus
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.core.model.VaultSummaryInfo
@@ -40,6 +41,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -1409,6 +1411,11 @@ class VaultRepository(
         withWriteTransaction(s) {
             val uid = s.queryOne("SELECT uid FROM accounts WHERE id=?", listOf(accountId))
                 ?.getStringOrNull("uid")
+            // 先整条快照进回收站，再做原来的真删：同步语义完全不变（删就是删），
+            // 回收站只是本机一份可恢复的备份，不参与同步。
+            snapshotAccountCon(s, accountId)?.let { (label, payload) ->
+                pushTrashCon(s, "account", uid ?: "", label, payload)
+            }
             val c1 = s.execute("DELETE FROM password_history WHERE account_id=?", listOf(accountId))
             val c2 = s.execute("DELETE FROM links WHERE account_id=?", listOf(accountId))
             val c3 = s.execute("DELETE FROM accounts WHERE id=?", listOf(accountId))
@@ -1455,6 +1462,9 @@ class VaultRepository(
         withWriteTransaction(s) {
             val uid = s.queryOne("SELECT uid FROM identities WHERE id=?", listOf(identityId))
                 ?.getStringOrNull("uid")
+            snapshotIdentityCon(s, identityId)?.let { (label, payload) ->
+                pushTrashCon(s, "identity", uid ?: "", label, payload)
+            }
             val c1 = s.execute("DELETE FROM links WHERE identity_id=?", listOf(identityId))
             val c2 = s.execute("DELETE FROM identities WHERE id=?", listOf(identityId))
             if (c1 + c2 > 0) {
@@ -1462,6 +1472,257 @@ class VaultRepository(
                 bumpRevisionCon(s)
             }
         }
+    }
+
+    // ---------- 回收站 ----------
+    // 口径与桌面端 vault_db.py 完全一致：payload 是 {"account":{...},"history":[...],"links":[...]}
+    // 或 {"identity":{...},"links":[...]}，字符串化后存在 trash.payload。
+
+    private val trashJson = Json { ignoreUnknownKeys = true }
+
+    /** 回收站只留最近 200 条，超出的按先进先出清掉（否则库会越删越大）。 */
+    private val trashLimit = 200
+
+    private fun columnNames(s: SqlSession, table: String): List<String> =
+        s.query("PRAGMA table_info($table)").map { it.getString("name") }
+
+    private fun rowToJsonObject(row: SqlRow, cols: List<String>): JsonObject = buildJsonObject {
+        for (c in cols) {
+            if (row.isNull(c)) put(c, JsonNull) else put(c, JsonPrimitive(row.getString(c)))
+        }
+    }
+
+    private fun JsonElement?.asText(): String = (this as? JsonPrimitive)?.content.orEmpty()
+
+    private fun JsonElement?.asTextOrNull(): String? {
+        if (this == null || this is JsonNull) return null
+        return (this as? JsonPrimitive)?.content
+    }
+
+    /** 账号整条快照：账号行 + 密码历史 + 绑定关系（带 identity_uid，否则恢复后同步关联会断）。 */
+    private fun snapshotAccountCon(s: SqlSession, accountId: Long): Pair<String, JsonObject>? {
+        val row = s.queryOne("SELECT * FROM accounts WHERE id=?", listOf(accountId)) ?: return null
+        val accCols = columnNames(s, "accounts")
+        val history = s.query(
+            "SELECT password_enc, changed_at FROM password_history WHERE account_id=? ORDER BY id",
+            listOf(accountId),
+        ).map { h ->
+            buildJsonObject {
+                put("password_enc", JsonPrimitive(h.getStringOrNull("password_enc") ?: ""))
+                put("changed_at", JsonPrimitive(h.getStringOrNull("changed_at") ?: ""))
+            }
+        }
+        val links = s.query(
+            "SELECT l.relation, l.identity_uid, i.uid AS ident_uid FROM links l " +
+                "LEFT JOIN identities i ON i.id = l.identity_id WHERE l.account_id=?",
+            listOf(accountId),
+        ).map { l ->
+            buildJsonObject {
+                put("relation", JsonPrimitive(l.getStringOrNull("relation") ?: "bound"))
+                // uid 回填是写盘时才做的，删得早的时候外键列可能还是空，用父表 uid 兜底
+                put(
+                    "identity_uid",
+                    JsonPrimitive(
+                        l.getStringOrNull("identity_uid")?.takeIf { it.isNotEmpty() }
+                            ?: l.getStringOrNull("ident_uid") ?: "",
+                    ),
+                )
+            }
+        }
+        val payload = buildJsonObject {
+            put("account", rowToJsonObject(row, accCols))
+            put("history", JsonArray(history))
+            put("links", JsonArray(links))
+        }
+        return (row.getStringOrNull("platform") ?: "") to payload
+    }
+
+    private fun snapshotIdentityCon(s: SqlSession, identityId: Long): Pair<String, JsonObject>? {
+        val row = s.queryOne("SELECT * FROM identities WHERE id=?", listOf(identityId)) ?: return null
+        val idCols = columnNames(s, "identities")
+        val links = s.query(
+            "SELECT l.relation, l.account_uid, a.uid AS acc_uid FROM links l " +
+                "LEFT JOIN accounts a ON a.id = l.account_id WHERE l.identity_id=?",
+            listOf(identityId),
+        ).map { l ->
+            buildJsonObject {
+                put("relation", JsonPrimitive(l.getStringOrNull("relation") ?: "bound"))
+                put(
+                    "account_uid",
+                    JsonPrimitive(
+                        l.getStringOrNull("account_uid")?.takeIf { it.isNotEmpty() }
+                            ?: l.getStringOrNull("acc_uid") ?: "",
+                    ),
+                )
+            }
+        }
+        val payload = buildJsonObject {
+            put("identity", rowToJsonObject(row, idCols))
+            put("links", JsonArray(links))
+        }
+        return (row.getStringOrNull("value") ?: "") to payload
+    }
+
+    private fun pushTrashCon(s: SqlSession, entity: String, entityUid: String, label: String, payload: JsonObject) {
+        s.execute(
+            "INSERT INTO trash(entity, entity_uid, label, payload, deleted_at) VALUES(?,?,?,?,?)",
+            listOf(entity, entityUid, label, payload.toString(), nowIso()),
+        )
+        val count = s.queryOne("SELECT COUNT(*) AS c FROM trash")?.getInt("c") ?: 0
+        val overflow = count - trashLimit
+        if (overflow > 0) {
+            s.execute("DELETE FROM trash WHERE id IN (SELECT id FROM trash ORDER BY id LIMIT ?)", listOf(overflow))
+        }
+    }
+
+    fun listTrash(): List<TrashItem> = synchronized(ioLock) {
+        val s = requireSession()
+        s.query("SELECT id, entity, label, deleted_at FROM trash ORDER BY id DESC").map { r ->
+            TrashItem(
+                id = r.getLong("id"),
+                entity = r.getString("entity"),
+                label = r.getStringOrNull("label").orEmpty(),
+                deletedAt = r.getString("deleted_at"),
+            )
+        }
+    }
+
+    /** 把一条回收站记录恢复成正式条目；返回新行号。 */
+    fun restoreTrash(trashId: Long): Long = synchronized(ioLock) {
+        val s = requireSession()
+        var newId = -1L
+        withWriteTransaction(s) {
+            val row = s.queryOne("SELECT entity, payload FROM trash WHERE id=?", listOf(trashId))
+                ?: throw IllegalArgumentException("回收站里没有这条记录")
+            val payload = trashJson.parseToJsonElement(row.getString("payload")) as? JsonObject
+                ?: throw IllegalArgumentException("这条快照已损坏，无法恢复")
+            newId = when (row.getString("entity")) {
+                "account" -> restoreAccountCon(s, payload)
+                "identity" -> restoreIdentityCon(s, payload)
+                else -> throw IllegalArgumentException("未知的回收站类型")
+            }
+            s.execute("DELETE FROM trash WHERE id=?", listOf(trashId))
+            bumpRevisionCon(s)
+        }
+        newId
+    }
+
+    private fun restoreAccountCon(s: SqlSession, payload: JsonObject): Long {
+        val accEl = payload["account"] as? JsonObject
+            ?: throw IllegalArgumentException("这条快照已损坏，无法恢复")
+        var uid = accEl["uid"].asText()
+        if (uid.isNotEmpty() && s.queryOne("SELECT 1 AS x FROM accounts WHERE uid=?", listOf(uid)) != null) {
+            throw IllegalArgumentException("这个账号已经恢复过，或已在另一端重建，不用再恢复")
+        }
+        if (uid.isEmpty()) uid = SyncProtocol.newUid()
+        // 快照是旧版本写的，列可能已变，按当前表结构过滤，不让旧快照直接报错
+        val validCols = columnNames(s, "accounts").toSet()
+        val cols = mutableListOf<String>()
+        val vals = mutableListOf<Any?>()
+        for ((k, v) in accEl) {
+            if (k == "id" || k !in validCols) continue
+            cols.add(k)
+            vals.add(if (k == "updated_at") nowIso() else v.asTextOrNull())
+        }
+        if ("uid" !in cols) {
+            cols.add("uid")
+            vals.add(uid)
+        }
+        val newId = s.insert(
+            "INSERT INTO accounts(${cols.joinToString(",")}) VALUES(${cols.joinToString(",") { "?" }})",
+            vals,
+        )
+        for (h in (payload["history"] as? JsonArray).orEmpty()) {
+            val ho = h as? JsonObject ?: continue
+            s.execute(
+                "INSERT INTO password_history(account_id, account_uid, password_enc, changed_at) VALUES(?,?,?,?)",
+                listOf(newId, uid, ho["password_enc"].asText(), ho["changed_at"].asText()),
+            )
+        }
+        val linkCols = columnNames(s, "links").toSet()
+        for (l in (payload["links"] as? JsonArray).orEmpty()) {
+            val lo = l as? JsonObject ?: continue
+            val identityUid = lo["identity_uid"].asText()
+            if (identityUid.isEmpty()) continue
+            // 身份节点可能已经被单独删掉，那一部分绑定就跳过
+            val ident = s.queryOne("SELECT id FROM identities WHERE uid=?", listOf(identityUid)) ?: continue
+            val sqlCols = mutableListOf("account_id", "identity_id", "relation")
+            val sqlVals = mutableListOf<Any?>(newId, ident.getLong("id"), lo["relation"].asText().ifEmpty { "bound" })
+            // 跨端外键列一并写回：否则这条绑定再次被删除时快照会丢身份引用
+            if ("account_uid" in linkCols) {
+                sqlCols.add("account_uid")
+                sqlVals.add(uid)
+            }
+            if ("identity_uid" in linkCols) {
+                sqlCols.add("identity_uid")
+                sqlVals.add(identityUid)
+            }
+            s.execute(
+                "INSERT OR IGNORE INTO links(${sqlCols.joinToString(",")}) VALUES(${sqlCols.joinToString(",") { "?" }})",
+                sqlVals,
+            )
+        }
+        return newId
+    }
+
+    private fun restoreIdentityCon(s: SqlSession, payload: JsonObject): Long {
+        val identEl = payload["identity"] as? JsonObject
+            ?: throw IllegalArgumentException("这条快照已损坏，无法恢复")
+        var uid = identEl["uid"].asText()
+        if (uid.isNotEmpty() && s.queryOne("SELECT 1 AS x FROM identities WHERE uid=?", listOf(uid)) != null) {
+            throw IllegalArgumentException("这个身份已经恢复过，不用再恢复")
+        }
+        if (uid.isEmpty()) uid = SyncProtocol.newUid()
+        val validCols = columnNames(s, "identities").toSet()
+        val cols = mutableListOf<String>()
+        val vals = mutableListOf<Any?>()
+        for ((k, v) in identEl) {
+            if (k == "id" || k !in validCols) continue
+            cols.add(k)
+            vals.add(if (k == "updated_at") nowIso() else v.asTextOrNull())
+        }
+        if ("uid" !in cols) {
+            cols.add("uid")
+            vals.add(uid)
+        }
+        val newId = s.insert(
+            "INSERT INTO identities(${cols.joinToString(",")}) VALUES(${cols.joinToString(",") { "?" }})",
+            vals,
+        )
+        val linkCols = columnNames(s, "links").toSet()
+        for (l in (payload["links"] as? JsonArray).orEmpty()) {
+            val lo = l as? JsonObject ?: continue
+            val accountUid = lo["account_uid"].asText()
+            if (accountUid.isEmpty()) continue
+            val acc = s.queryOne("SELECT id FROM accounts WHERE uid=?", listOf(accountUid)) ?: continue
+            val sqlCols = mutableListOf("account_id", "identity_id", "relation")
+            val sqlVals = mutableListOf<Any?>(acc.getLong("id"), newId, lo["relation"].asText().ifEmpty { "bound" })
+            if ("account_uid" in linkCols) {
+                sqlCols.add("account_uid")
+                sqlVals.add(accountUid)
+            }
+            if ("identity_uid" in linkCols) {
+                sqlCols.add("identity_uid")
+                sqlVals.add(uid)
+            }
+            s.execute(
+                "INSERT OR IGNORE INTO links(${sqlCols.joinToString(",")}) VALUES(${sqlCols.joinToString(",") { "?" }})",
+                sqlVals,
+            )
+        }
+        return newId
+    }
+
+    /** 彻底删除回收站条目；传 null 则清空。回收站不参与同步，所以不动 revision。 */
+    fun purgeTrash(trashId: Long? = null): Int = synchronized(ioLock) {
+        val s = requireSession()
+        val count = if (trashId == null) {
+            s.execute("DELETE FROM trash")
+        } else {
+            s.execute("DELETE FROM trash WHERE id=?", listOf(trashId))
+        }
+        if (count > 0) flushLocked()
+        count
     }
 
     fun link(accountId: Long, identityId: Long, relation: String = "bound") = synchronized(ioLock) {
@@ -2721,6 +2982,14 @@ class VaultRepository(
               sort_order INTEGER NOT NULL DEFAULT 0,
               created_at TEXT,
               updated_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS trash(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              entity TEXT NOT NULL,
+              entity_uid TEXT,
+              label TEXT,
+              payload TEXT NOT NULL,
+              deleted_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_pw_hist_acc ON password_history(account_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_links_acc ON links(account_id);

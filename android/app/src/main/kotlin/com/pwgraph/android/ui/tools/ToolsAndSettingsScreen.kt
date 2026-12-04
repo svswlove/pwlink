@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -498,6 +499,8 @@ private fun PasswordGeneratorTab(vm: PwGraphViewModel) {
 private fun SyncAndBackupTab(vm: PwGraphViewModel) {
     var confirmImport by remember { mutableStateOf(false) }
     var pendingImportUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var showTrash by remember { mutableStateOf(false) }
+    var confirmPurgeAll by remember { mutableStateOf(false) }
 
     val exportDbLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
@@ -511,7 +514,10 @@ private fun SyncAndBackupTab(vm: PwGraphViewModel) {
         }
     }
 
-    LaunchedEffect(Unit) { vm.refreshSyncInfo() }
+    LaunchedEffect(Unit) {
+        vm.refreshSyncInfo()
+        vm.refreshTrash()
+    }
 
     LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -533,6 +539,30 @@ private fun SyncAndBackupTab(vm: PwGraphViewModel) {
                         onClick = { vm.showSyncScreen = true },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(if (vm.lanSync.paired) "打开同步" else "扫码配对电脑") }
+                }
+            }
+        }
+
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "回收站 (${vm.trashItems.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = {
+                            vm.refreshTrash()
+                            showTrash = true
+                        }) { Text("打开") }
+                    }
+                    Text(
+                        "删除的账号与身份会在这里留一份快照，可恢复；最多留最近 200 条。回收站不参与同步，只在本机。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -596,6 +626,68 @@ private fun SyncAndBackupTab(vm: PwGraphViewModel) {
                 }
             }
         }
+    }
+
+    if (showTrash) {
+        AlertDialog(
+            onDismissRequest = { showTrash = false },
+            title = { Text("回收站 (${vm.trashItems.size})") },
+            text = {
+                if (vm.trashItems.isEmpty()) {
+                    Text("回收站是空的。删掉的账号与身份会在这里留一份，可以恢复。", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(vm.trashItems, key = { it.id }) { item ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "${if (item.entity == "account") "账号" else "身份"}：${item.label.ifEmpty { "未命名" }}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        item.deletedAt.replace('T', ' ').take(16),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                TextButton(onClick = { vm.restoreTrashItem(item.id) }) { Text("恢复") }
+                                TextButton(onClick = { vm.purgeTrashItem(item.id) }) {
+                                    Text("彻底删", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (vm.trashItems.isNotEmpty()) {
+                    TextButton(onClick = { confirmPurgeAll = true }) {
+                        Text("清空回收站", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = { showTrash = false }) { Text("关闭") } },
+        )
+    }
+
+    if (confirmPurgeAll) {
+        AlertDialog(
+            onDismissRequest = { confirmPurgeAll = false },
+            title = { Text("清空回收站？") },
+            text = { Text("这些条目会彻底消失，无法再恢复。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmPurgeAll = false
+                        showTrash = false
+                        vm.purgeTrashItem(null)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) { Text("确定清空") }
+            },
+            dismissButton = { TextButton(onClick = { confirmPurgeAll = false }) { Text("取消") } },
+        )
     }
 
     if (confirmImport) {

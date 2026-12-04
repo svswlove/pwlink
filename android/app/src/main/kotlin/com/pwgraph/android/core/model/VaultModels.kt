@@ -302,3 +302,11 @@ data class PlainImportStats(
     val addedLinks: Int,
     val addedCategories: Int,
 )
+
+/** 回收站条目摘要：只带展示信息，不带 payload（里面是整条密文与历史）。 */
+data class TrashItem(
+    val id: Long,
+    val entity: String,
+    val label: String,
+    val deletedAt: String,
+)

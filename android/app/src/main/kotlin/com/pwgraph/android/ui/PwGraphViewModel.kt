@@ -17,6 +17,17 @@ import androidx.compose.runtime.setValue
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.pwgraph.android.core.breach.BreachBucket
+import com.pwgraph.android.core.breach.absorbBucket
+import com.pwgraph.android.core.breach.BREACH_CONCURRENCY
+import com.pwgraph.android.core.breach.BREACH_STATUS_CANCELLED
+import com.pwgraph.android.core.breach.BREACH_STATUS_DONE
+import com.pwgraph.android.core.breach.BREACH_STATUS_RUNNING
+import com.pwgraph.android.core.breach.BreachHit
+import com.pwgraph.android.core.breach.BreachScanState
+import com.pwgraph.android.core.breach.buildBuckets
+import com.pwgraph.android.core.breach.groupPasswords
+import com.pwgraph.android.core.breach.queryHibpPrefix
 import com.pwgraph.android.core.crypto.AuthRateLimiter
 import com.pwgraph.android.core.crypto.KeyChangeRules
 import com.pwgraph.android.core.crypto.KfEntry
@@ -34,6 +45,7 @@ import com.pwgraph.android.core.model.PendingQuickAddItem
 import com.pwgraph.android.core.model.PlainImportStats
 import com.pwgraph.android.core.model.PrivacyMaskConfig
 import com.pwgraph.android.core.model.StoredTotpAccount
+import com.pwgraph.android.core.model.TrashItem
 import com.pwgraph.android.core.model.TotpCodeResult
 import com.pwgraph.android.core.sync.AndroidSyncState
 import com.pwgraph.android.core.model.VaultPublicStatus
@@ -51,12 +63,23 @@ import com.pwgraph.android.core.sync.SyncRemoteException
 import com.pwgraph.android.core.sync.SyncEndpoint
 import com.pwgraph.android.platform.SecureClipboardController
 import com.pwgraph.android.platform.SyncHistoryEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
+import java.util.UUID
+import kotlin.random.Random
 
 enum class AppTab(val label: String) {
     VAULT("密码库"),
@@ -147,6 +170,15 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     var quickCaps by mutableStateOf(QuickUnlockCapabilities(false, false, false))
         private set
     var snapshot by mutableStateOf<VaultSnapshot?>(null)
+        private set
+
+    /** 泄露体检的内存态：锁库即整体丢弃，连「上次检测时间」都不留。 */
+    var breachState by mutableStateOf(BreachScanState())
+        private set
+    private var breachJob: Job? = null
+
+    /** 回收站列表（只在本机，不参与同步）。 */
+    var trashItems by mutableStateOf<List<TrashItem>>(emptyList())
         private set
 
     var activeTab by mutableStateOf(AppTab.VAULT)
@@ -661,7 +693,94 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         showPendingReviewDialog = pendingQueue.isNotEmpty()
     }
 
+    /**
+     * 启动一轮在线泄露检测（只支持用户手动触发）。
+     *
+     * 只发每个密码的 SHA-1 前 5 位，不发账号、网址、明文；结果只活在内存，锁库即清。
+     * 三堆分开计数：命中 / 未发现 / 没检测成——最后一堆单独报，不并进「安全」。
+     */
+    fun startBreachScan() {
+        val snap = snapshot ?: return
+        if (breachState.status == BREACH_STATUS_RUNNING) return
+        val accounts = snap.accounts.filter { it.hasPassword }
+        if (accounts.isEmpty()) {
+            showToast("库里没有设置密码的账号，无需检测", isError = true)
+            return
+        }
+        // 先通知上一轮停止，再换新 Job：旧协程即便还卡在网络上，写结果前会核对 scanId，写不进新状态。
+        breachJob?.cancel()
+        val scanId = UUID.randomUUID().toString().replace("-", "").take(16)
+        breachState = BreachScanState(scanId = scanId, status = BREACH_STATUS_RUNNING, total = accounts.size)
+        breachJob = viewModelScope.launch {
+            try {
+                val pairs = withContext(Dispatchers.IO) {
+                    accounts.mapNotNull { a ->
+                        repo.revealPassword(a.id)?.takeIf { it.isNotEmpty() }?.let { a.id to it }
+                    }
+                }
+                if (pairs.isEmpty()) {
+                    breachState = BreachScanState()
+                    showToast("没有可检测的密码", isError = true)
+                    return@launch
+                }
+                val buckets = buildBuckets(groupPasswords(pairs))
+                breachState = breachState.copy(total = pairs.size, totalGroups = buckets.size)
+                val mutex = Mutex()
+                val sem = Semaphore(BREACH_CONCURRENCY)
+                coroutineScope {
+                    buckets.map { bucket ->
+                        async(Dispatchers.IO) {
+                            sem.acquire()
+                            val found = try {
+                                // 抖动：把并发请求的到达时间打散，不用整齐的流量特征
+                                delay(Random.nextLong(80L, 220L))
+                                queryHibpPrefix(bucket.prefix)
+                            } finally {
+                                sem.release()
+                            }
+                            mutex.withLock {
+                                if (breachState.scanId != scanId) return@async
+                                breachState = absorbBucket(breachState, bucket, found)
+                            }
+                        }
+                    }.awaitAll()
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    if (breachState.scanId == scanId && breachState.status == BREACH_STATUS_RUNNING) {
+                        breachState = breachState.copy(status = BREACH_STATUS_DONE)
+                    }
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (breachState.scanId == scanId) {
+                        breachState = breachState.copy(status = BREACH_STATUS_CANCELLED)
+                    }
+                }
+                throw e
+            } catch (e: Exception) {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (breachState.scanId == scanId) {
+                        breachState = breachState.copy(status = BREACH_STATUS_CANCELLED)
+                    }
+                }
+                showToast("检测中断：${e.message ?: "未知原因"}", isError = true)
+            }
+        }
+    }
+
+    /** 停止扫描，已查完的结果留在界面上（不抹成什么都没发生）。 */
+    fun cancelBreachScan() {
+        if (breachState.status != BREACH_STATUS_RUNNING) return
+        breachJob?.cancel()
+        breachState = breachState.copy(status = BREACH_STATUS_CANCELLED)
+    }
+
     fun lockVault(reason: String? = null) {
+        // 泄露体检结果随锁库一起丢掉：不留缓存、不留时间戳、不留任何「查过」的痕迹
+        breachJob?.cancel()
+        breachJob = null
+        breachState = BreachScanState()
+        trashItems = emptyList()
         repo.closeVault()
         clipboard.clearIfMatched()
         clipboardRemainingSec = 0
@@ -807,6 +926,46 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             withContext(Dispatchers.IO) { repo.pinAccount(accountId, pinned) }
             reloadAllUnlockedData()
             refreshSyncHistory()
+        }
+    }
+
+    // ---------- 回收站 ----------
+
+    fun refreshTrash() {
+        viewModelScope.launch {
+            trashItems = withContext(Dispatchers.IO) {
+                runCatching { repo.listTrash() }.getOrDefault(emptyList())
+            }
+        }
+    }
+
+    /** 把回收站里的一条恢复成正式条目（同步语义不变：它会在下一次同步时作为新条目推出去）。 */
+    fun restoreTrashItem(id: Long) {
+        touchActivity()
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { repo.restoreTrash(id) }
+                reloadAllUnlockedData()
+                refreshTrash()
+                refreshSyncHistory()
+                showToast("已恢复")
+            } catch (e: Exception) {
+                showToast(e.message ?: "恢复失败", isError = true)
+            }
+        }
+    }
+
+    /** 彻底删除；传 null 清空整个回收站。 */
+    fun purgeTrashItem(id: Long?) {
+        touchActivity()
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { repo.purgeTrash(id) }
+                refreshTrash()
+                showToast(if (id == null) "回收站已清空" else "已彻底删除")
+            } catch (e: Exception) {
+                showToast(e.message ?: "删除失败", isError = true)
+            }
         }
     }
 
