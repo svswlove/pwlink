@@ -260,6 +260,9 @@ function toast(msg, type = "info", duration = 2800) {
 function confirmDialog(title, desc, dangerText = "确定") {
   return new Promise(resolve => {
     openModal(title, `<p class="muted" style="line-height:1.6">${escapeHtml(desc)}</p>`, () => {
+      // 同理：不先摘掉 onCancel，closeModal() 会抢先把 Promise 解成 false，
+      // 表现是「点确认删除没任何反应」。
+      _modalCancelCb = null;
       closeModal();
       resolve(true);
     }, {
@@ -2127,7 +2130,13 @@ function askBreachConsent() {
       </ul>
       <p class="muted" style="line-height:1.7">会暴露的：你的 IP、检测时间，以及「你有多少个不同密码」这个大概数量。</p>
       <p class="muted" style="line-height:1.7">结果只放在本次解锁的内存里，锁库立即清掉，不落磁盘。随时可以停。</p>
-    `, () => { closeModal(); resolve(true); }, {
+    `, () => {
+      // closeModal() 会把 onCancel 当成「取消」再回调一次，先把回调摘掉，
+      // 否则 Promise 先被 resolve(false)，点「开始检测」就成了什么都不发生。
+      _modalCancelCb = null;
+      closeModal();
+      resolve(true);
+    }, {
       saveText: "开始检测",
       onCancel: () => resolve(false),
     });
@@ -2137,11 +2146,17 @@ function askBreachConsent() {
 async function startBreachScan() {
   const ok = await askBreachConsent();
   if (!ok) return;
-  const res = await api("/api/breach_check/start", {});
-  if (res && res.error) { toast(res.error, "warning"); return; }
-  state.breach = { status: "running", total: res.total || 0, checked: 0, hit_count: 0, clean_count: 0, failed_count: 0, hits: [], failed_ids: [] };
-  if (state.nav === "audit") renderAuditView();
-  pollBreachStatus();
+  try {
+    const res = await api("/api/breach_check/start", {});
+    if (res && res.error) { toast(res.error, "warning"); return; }
+    state.breach = { status: "running", total: res.total || 0, checked: 0, hit_count: 0, clean_count: 0, failed_count: 0, hits: [], failed_ids: [] };
+    if (state.nav === "audit") renderAuditView();
+    pollBreachStatus();
+  } catch (e) {
+    if (e && e.message !== "locked") {
+      toast("启动检测失败：" + (e.message || "请刷新页面后重试"), "warning", 4000);
+    }
+  }
 }
 
 async function stopBreachScan() {
