@@ -6283,6 +6283,14 @@ function openSettingsModal(initialTab = "sec") {
           </div>
         </div>
         <div class="cred-row">
+          <div class="cred-label"><span>从其他密码管理器导入</span></div>
+          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
+            <span class="muted small">支持 Bitwarden / Vaultwarden 的 JSON，以及 Chrome、Edge、Firefox 导出的密码 CSV。先预演再确认，重复的自动跳过。</span>
+            <input type="file" id="s-import-other-file" accept=".json,.csv,.txt" style="padding:6px">
+            <button type="button" class="sm" id="s-import-other-btn">预演导入</button>
+          </div>
+        </div>
+        <div class="cred-row">
           <div class="cred-label"><span>查看旧库文件的钥匙时间</span></div>
           <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
             <span class="muted small">手上有多个旧备份时，比对它们的「钥匙时间」，就知道该翻出哪一把 U 盘密钥。不需要密码。</span>
@@ -6729,6 +6737,64 @@ function openSettingsModal(initialTab = "sec") {
     } catch (e) {
       toast("JSON 文件解析失败", "error");
     }
+  };
+
+  // 从其他密码管理器导入：先预演再确认，写库仍走 save_account
+  $("#s-import-other-btn", body).onclick = async () => {
+    const input = $("#s-import-other-file", body);
+    const file = input && input.files ? input.files[0] : null;
+    if (!file) return toast("请先选择要导入的文件", "warn");
+    if (file.size > 16 * 1024 * 1024) return toast("文件超过 16 MB，请拆分后再导", "warn");
+    let content = "";
+    try {
+      content = await file.text();
+    } catch (e) {
+      return toast("读不到文件内容", "error");
+    }
+    let preview;
+    try {
+      preview = await api("/api/import_file/preview", { filename: file.name, content });
+    } catch (e) {
+      return toast("预演失败，请稍后重试", "error", 4000);
+    }
+    if (preview && preview.error) return toast(preview.error, "error", 5200);
+
+    const rows = (preview.preview || []).map(it => `
+      <div class="cred-row" style="padding:5px 0">
+        <div class="cred-label"><span>${escapeHtml(it.platform)}</span></div>
+        <div class="cred-val">
+          <span class="muted small">${escapeHtml(it.username || "无账号")}${it.has_totp ? " · 带 2FA" : ""}${it.category ? " · " + escapeHtml(it.category) : ""}</span>
+        </div>
+      </div>`).join("");
+    const skippedNote = preview.skipped ? `，跳过 ${preview.skipped} 条（非登录类型或信息不全）` : "";
+    const totpNote = preview.with_totp ? `其中 ${preview.with_totp} 条带 2FA 密钥。` : "";
+    const moreNote = preview.total > 20 ? `<p class="muted small">下面只列前 20 条，实际会导入 ${preview.total} 条。</p>` : "";
+
+    openModal("确认导入", `
+      <p class="muted" style="line-height:1.7">识别为 <strong>${escapeHtml(preview.format)}</strong>，
+      共 <strong>${preview.total}</strong> 条登录项${escapeHtml(skippedNote)}。${escapeHtml(totpNote)}</p>
+      <div class="note-box" style="max-height:260px;overflow:auto;margin:10px 0">${rows}</div>
+      ${moreNote}
+      <p class="muted small">库里已存在的（平台 + 账号相同）会自动跳过；邮箱和手机号会顺便建成身份节点挂到关系图谱上。</p>
+    `, async () => {
+      const saveBtn = $("#modal-save");
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const r = await api("/api/import_file/apply", { filename: file.name, content });
+        if (r && r.error) {
+          if (saveBtn) saveBtn.disabled = false;
+          return toast(r.error, "error", 5200);
+        }
+        _modalCancelCb = null;   // 否则 closeModal 会把 onCancel 当「取消」再回调一次
+        closeModal();
+        await loadData();
+        broadcastSync("reload");
+        toast(`导入完成：新增 ${r.added} 条，跳过重复 ${r.skipped} 条，新建身份 ${r.added_identities} 个`, "success", 4600);
+      } catch (e) {
+        if (saveBtn) saveBtn.disabled = false;
+        toast("导入失败，请稍后重试", "error", 4200);
+      }
+    }, { saveText: `导入 ${preview.total} 条` });
   };
 
   // 手动云盘目录同步（Google Drive 桌面版 / OneDrive / 本地文件夹）

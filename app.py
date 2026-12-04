@@ -59,6 +59,7 @@ from security import (
 from vault_db import VaultRepository
 from version import APP_VERSION, is_newer
 import breach_check
+import importer
 import keyfile_crypto as kf
 
 # 打包成单文件 exe 时：静态资源在临时解包目录（_MEIPASS），数据库必须放在 exe 旁边，
@@ -809,6 +810,73 @@ def _collect_breach_targets() -> dict:
         if plain:
             pairs.append((row["id"], plain))
     return breach_check.group_passwords(pairs)
+
+
+def _import_existing_keys() -> set:
+    """现有账号的去重键集合（平台 + 用户名，均小写），用于导入时跳过重复。"""
+    keys = set()
+    with REPO.connect() as con:
+        rows = con.execute("SELECT platform, username FROM accounts").fetchall()
+    for row in rows:
+        keys.add(((row["platform"] or "").strip().lower(), (row["username"] or "").strip().lower()))
+    return keys
+
+
+def _identity_index() -> dict:
+    """现有身份索引：(kind, value) -> id。"""
+    with REPO.connect() as con:
+        rows = con.execute("SELECT id, kind, value FROM identities").fetchall()
+    return {(row["kind"], row["value"]): row["id"] for row in rows}
+
+
+def _apply_import_items(key: bytes, items: list) -> dict:
+    """把解析好的条目写进库：重复的跳过，邮箱/手机认成身份节点并联上账号。
+
+    写库仍走 save_account 那条既有事务（密码历史、TOTP、自定义字段一次到位），
+    不给导入另开一条写入路径——两条路径早晚会走歪。
+    """
+    existing = _import_existing_keys()
+    identities = _identity_index()
+    added = skipped = added_identities = 0
+    for item in items:
+        dedupe = importer.dedupe_key(item)
+        if dedupe in existing:
+            skipped += 1
+            continue
+        body = {
+            "platform": item.platform,
+            "username": item.username,
+            "password": item.password,
+            "url": item.url,
+            "note": item.note,
+            "category": item.category,
+        }
+        if item.totp:
+            body["totp_secret"] = item.totp
+        if item.custom_fields:
+            body["custom_fields"] = item.custom_fields
+        try:
+            aid = REPO.save_account(key, body)
+        except ValueError:
+            # 单条写不进去（例如平台名为空）不能拖垮整批
+            skipped += 1
+            continue
+        existing.add(dedupe)
+        added += 1
+        guess = importer.guess_identity(item.username)
+        if guess:
+            kind, value = guess
+            iid = identities.get((kind, value))
+            if iid is None:
+                try:
+                    iid = REPO.save_identity({"kind": kind, "value": value})
+                    identities[(kind, value)] = iid
+                    added_identities += 1
+                except ValueError:
+                    iid = None
+            if iid:
+                REPO.link(int(aid), int(iid))
+    return {"added": added, "skipped": skipped, "added_identities": added_identities}
 
 
 def _get_auto_lock_minutes() -> int:
@@ -2874,6 +2942,41 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError as exc:
                 return self._json({"error": str(exc)}, 400)
             return self._json({"ok": True, **stats})
+
+        if path == "/api/import_file/preview":
+            if self._require_key() is None:
+                return
+            try:
+                result = importer.parse_export(
+                    str(body.get("filename") or ""), body.get("content") or ""
+                )
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            preview = [
+                {
+                    "platform": item.platform,
+                    "username": item.username,
+                    "url": item.url,
+                    "category": item.category,
+                    "has_password": bool(item.password),
+                    "has_totp": bool(item.totp),
+                }
+                for item in result.items[:20]
+            ]
+            return self._json({"ok": True, **result.summary(), "preview": preview})
+
+        if path == "/api/import_file/apply":
+            key = self._require_key()
+            if key is None:
+                return
+            try:
+                result = importer.parse_export(
+                    str(body.get("filename") or ""), body.get("content") or ""
+                )
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            stats = _apply_import_items(key, result.items)
+            return self._json({"ok": True, **stats, "format": result.fmt})
 
         if path == "/api/sync/pick_dir":
             if self._require_key() is None:
