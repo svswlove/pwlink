@@ -51,6 +51,7 @@ import com.pwgraph.android.core.model.TotpCodeResult
 import com.pwgraph.android.core.sync.AndroidSyncState
 import com.pwgraph.android.core.model.VaultPublicStatus
 import com.pwgraph.android.core.model.VaultSnapshot
+import com.pwgraph.android.core.storage.CorruptedVaultRowsException
 import com.pwgraph.android.core.storage.VaultRepository
 import com.pwgraph.android.platform.AndroidSqliteEngine
 import com.pwgraph.android.platform.KeystoreQuickUnlock
@@ -1281,6 +1282,10 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     showToast("主密码已更新，重加密 $changed 条密码（手机快捷解锁需重新绑定）")
                 }
+            } catch (e: CorruptedVaultRowsException) {
+                // 坏数据清单在手机上只能看到前几条；清理入口在电脑端，这里引导过去
+                val where = e.rows.take(3).joinToString("、") { (t, id, _) -> "$t#$id" }
+                showToast("有 ${e.rows.size} 条数据已损坏（$where），本次改密已取消，库没动。请到电脑端处理后再改。", isError = true)
             } catch (e: Exception) {
                 showToast(e.message ?: "修改主密码失败", isError = true)
             }

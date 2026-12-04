@@ -1723,6 +1723,12 @@ internal fun AccountDetailBottomSheet(
                 }
             }
 
+            Text(
+                "附件只在电脑端保存，手机上不显示，也不随同步走（详见「同步与备份」里的同步范围说明）。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.fillMaxWidth(),
+            )
             Spacer(Modifier.height(20.dp))
         }
     }
@@ -1761,7 +1767,12 @@ internal fun AccountDetailBottomSheet(
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("彻底删除「${account.platform}」？") },
-            text = { Text("删除后将从加密库中永久抹除该账号、历史密码与关联关系，无法撤销。") },
+            text = {
+                Text(
+                    "删除后将从加密库中永久抹除该账号、历史密码与关联关系，无法撤销。\n\n" +
+                        "附件不进回收站，会跟账号一起删掉；回收站里只留账号本身，不包含附件。",
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {

@@ -123,7 +123,28 @@ class BreachCheckTest {
     fun countRangeLinesRejectsHtmlHijack() {
         // 公共 Wi-Fi 登录页 / 防火墙劫持常见形态：HTTP 200 + 一小段 HTML，不能当「未发现」
         val html = "<html><head><title>请先登录</title></head><body>Wi-Fi 认证</body></html>"
-        assertEquals(0, countRangeLines(html))
+        assertTrue(countRangeLines(html) < BREACH_MIN_RANGE_LINES)
+    }
+
+    @Test
+    fun countRangeLinesRejectsLongHtmlPageWithInlineCss() {
+        // 关键反例：带内联 CSS/JS 的拦截页轻松超过 100 行，光看行数根本拦不住
+        val lines = (1..150).joinToString("\n") { "  .cls-$it { color: #fff; margin: ${it}px; }" }
+        val html = "<html><head><style>\n$lines\n</style></head><body>请先认证</body></html>"
+        assertEquals(-1, countRangeLines(html))
+    }
+
+    @Test
+    fun countRangeLinesRejectsMixedBodyWithOneBadLine() {
+        val good = (1..120).joinToString("\r\n") { "${"A".repeat(35)}:$it" }
+        val mixed = good + "\r\nINSERT INTO something; --"
+        assertEquals(-1, countRangeLines(mixed))
+    }
+
+    @Test
+    fun countRangeLinesToleratesBlankLines() {
+        val body = (1..120).joinToString("\r\n\r\n") { "${"A".repeat(35)}:$it" }
+        assertEquals(120, countRangeLines(body))
     }
 
     @Test

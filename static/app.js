@@ -7774,6 +7774,9 @@ function buildSyncHtml(st) {
       </div>
       <p class="muted small" style="margin-top:10px">
         只在打开期间监听，空闲 5 分钟自动关闭。库身份 ${escapeHtml(st.vault_id || "—")}。
+      </p>
+      <p class="muted small" style="margin-top:6px;line-height:1.7">
+        同步范围：账号、身份、关联与分类。附件与回收站不参与同步——手机上看不到这里的附件，回收站也各算各的。
       </p>`;
   }
 

@@ -535,6 +535,11 @@ private fun SyncAndBackupTab(vm: PwGraphViewModel) {
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Text(
+                        "同步范围：账号、身份、关联与分类。附件和回收站不参与同步，只存在各自的库文件里——手机上删的账号不会出现在电脑的回收站，反过来也一样。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Button(
                         onClick = { vm.showSyncScreen = true },
                         modifier = Modifier.fillMaxWidth(),

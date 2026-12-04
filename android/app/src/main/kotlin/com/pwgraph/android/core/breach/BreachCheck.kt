@@ -104,16 +104,21 @@ fun parseRangeBody(text: String): Map<String, Int> {
     return out
 }
 
-/** 数一数响应里有多少行真长得像 `35位Hex:数字`，用来挡掉被劫持成 HTML 的响应。 */
+private val HIBP_LINE = Regex("^[0-9A-Fa-f]{35}:\\d+$")
+
+/**
+ * 统计响应里有多少条合法行；只要出现一条非空的不合法行，返回 -1 表示整份响应不可信。
+ *
+ * 不能只看「行数够多」：捕获门户、企业代理拦截页、WAF 挑战页带着内联 CSS/JS，
+ * 轻松超过几百行。必须逐行硬校验 `35位Hex:数字`，才挡得住 HTTP 200 的脏页。
+ * 空行跳过（末尾换行是常态），必须校验的是每一条非空行。
+ */
 fun countRangeLines(text: String): Int {
     var n = 0
     for (raw in text.lineSequence()) {
-        val line = raw.trim()
+        val line = raw.trimEnd('\r').trim()
         if (line.isEmpty()) continue
-        val idx = line.indexOf(':')
-        if (idx != 35) continue
-        if (line.substring(idx + 1).toIntOrNull() == null) continue
-        if (!line.substring(0, idx).all { it.isDigit() || it in 'A'..'F' || it in 'a'..'f' }) continue
+        if (!HIBP_LINE.matches(line)) return -1
         n++
     }
     return n
@@ -154,7 +159,7 @@ fun queryHibpPrefix(prefix: String, timeoutMs: Int = BREACH_TIMEOUT_MS): Map<Str
         if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
         val raw = conn.inputStream.use { readCapped(it, BREACH_MAX_BODY_BYTES) } ?: return null
         val body = String(raw, Charsets.UTF_8)
-        // 先验形状：行数不够只可能是被劫持或服务异常，判「没查成」
+        // 先验形状：任何一条非空行不合格式，或合法行不够多，一律判「没查成」
         if (countRangeLines(body) < BREACH_MIN_RANGE_LINES) return null
         val parsed = parseRangeBody(body)
         // 开着 Add-Padding 时每个桶应有 800~1000 行，解不出东西只能是异常，当失败处理。
