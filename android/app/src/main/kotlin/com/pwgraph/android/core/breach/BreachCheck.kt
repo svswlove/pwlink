@@ -98,7 +98,11 @@ fun parseRangeBody(text: String): Map<String, Int> {
         val suffix = line.substring(0, idx).trim().uppercase()
         val countText = line.substring(idx + 1).trim()
         if (suffix.isEmpty() || countText.isEmpty()) continue
-        val count = countText.toIntOrNull() ?: continue
+        // 超大次数（超过 32 位整数）不能丢：丢了就等于把已泄露报成未发现，
+        // 统一归成 Int.MAX_VALUE——语义仍为「命中且次数极多」。
+        val count = countText.toIntOrNull()
+            ?: countText.toLongOrNull()?.let { Int.MAX_VALUE }
+            ?: continue
         if (count > 0) out[suffix] = count
     }
     return out

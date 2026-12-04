@@ -68,6 +68,14 @@ class BreachCheckTest {
     }
 
     @Test
+    fun parseKeepsHugeCountsAsHit() {
+        // 次数超过 32 位整数时不能丢行，否则会把已泄露报成未发现
+        val suffix = "A".repeat(35)
+        val parsed = parseRangeBody("$suffix:99999999999")
+        assertEquals(Int.MAX_VALUE, parsed[suffix])
+    }
+
+    @Test
     fun parseNormalisesSuffixCase() {
         assertEquals(7, parseRangeBody("abcde:7")["ABCDE"])
     }
