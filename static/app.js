@@ -6306,7 +6306,8 @@ function openSettingsModal(initialTab = "sec") {
     <div class="tabs" id="set-tabs">
       <button type="button" data-tab="sec" class="${initialTab === "sec" ? "on" : ""}">安全与锁屏</button>
       <button type="button" data-tab="key" class="${initialTab === "key" ? "on" : ""}">U 盘救援密钥</button>
-      <button type="button" data-tab="data" class="${initialTab === "data" ? "on" : ""}">备份与同步</button>
+      <button type="button" data-tab="backup" class="${initialTab === "backup" ? "on" : ""}">备份与恢复</button>
+      <button type="button" data-tab="import" class="${initialTab === "import" ? "on" : ""}">导入与迁移</button>
       <button type="button" data-tab="sync" class="${initialTab === "sync" ? "on" : ""}">设备同步</button>
       <button type="button" data-tab="about" class="${initialTab === "about" ? "on" : ""}">关于</button>
     </div>
@@ -6430,88 +6431,120 @@ function openSettingsModal(initialTab = "sec") {
       <p class="muted small">救援密钥拥有与主密码同等的解锁权限，请像保管备用钥匙一样存放。生成和移除都只认主密码，不认简易密码。</p>
     </div>
 
-    <div id="tab-data" class="gate-section" ${initialTab === "data" ? "" : "hidden"}>
-      <div class="cred-box" style="margin-bottom:10px">
-        <div class="cred-row">
-          <div class="cred-label">
-            <span>手动同步到云盘目录（Google Drive / OneDrive 等）</span>
-            <span class="muted small">全库整块加密后只写入单一文件 pwgraph-sync.db（回滚快照留在本机 data/.sync_history），仅手动点击才同步</span>
-          </div>
-          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
-            <div style="display:flex;gap:6px">
-              <input id="s-sync-dir" placeholder="如 G:\\我的云端硬盘\\密码本备份" style="flex:1;min-width:0;padding:6px 9px;font-size:12.5px">
-              <button type="button" class="sm" id="s-sync-pick">选择目录</button>
-              <button type="button" class="sm primary" id="s-sync-save">保存</button>
-            </div>
-            <div id="s-sync-candidates" style="display:flex;gap:6px;flex-wrap:wrap"></div>
-            <div id="s-sync-box" class="note-box" style="font-size:12px;line-height:1.65">正在检查本机与云端目录状态…</div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button type="button" class="sm" id="s-sync-refresh">检查新鲜度</button>
-              <button type="button" class="sm primary" id="s-sync-push">上传本机到云端</button>
-              <button type="button" class="sm" id="s-sync-pull">从云端恢复到本机</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <p class="muted small">下面三个导出都会先弹保存窗口让你选文件夹，浏览器会记住上次选的位置。</p>
+    <div id="tab-backup" class="gate-section" ${initialTab === "backup" ? "" : "hidden"}>
       <div class="cred-box">
         <div class="cred-row">
-          <div class="cred-label"><span>加密原库快照（可直接同步网盘备份）</span></div>
+          <div class="cred-label"><span>加密原库快照</span></div>
           <div class="cred-val">
-            <span class="muted small">导出全库单密文容器（PWV1），云端无法窥探任何平台与身份信息</span>
+            <span class="muted small">日常推荐备份：导出全库单密文容器（PWV1），云端无法窥探任何平台与身份信息</span>
             <button type="button" class="sm primary" id="s-backup-db">下载加密库备份</button>
           </div>
         </div>
         <div class="cred-row">
-          <div class="cred-label"><span>导出明文 JSON（仅用于迁移，妥善保管）</span></div>
-          <div class="cred-val">
-            <span class="muted small">包含全部密码与 2FA 密钥，需再次验证 PIN 码或主密码</span>
-            <button type="button" class="sm" id="s-export">验证并导出 JSON</button>
-          </div>
-        </div>
-        <div class="cred-row">
-          <div class="cred-label"><span>导入 JSON 备份（自动查重合并）</span></div>
-          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
-            <input type="file" id="s-import-file" accept=".json" style="padding:6px">
-            <button type="button" class="sm" id="s-import-btn">读取并合并导入</button>
-          </div>
-        </div>
-        <div class="cred-row">
-          <div class="cred-label"><span>从其他密码管理器导入</span></div>
-          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
-            <span class="muted small">支持 Bitwarden / Vaultwarden 的 JSON，以及 Chrome、Edge、Firefox 导出的密码 CSV。先预演再确认，重复的自动跳过。</span>
-            <input type="file" id="s-import-other-file" accept=".json,.csv,.txt" style="padding:6px">
-            <button type="button" class="sm" id="s-import-other-btn">预演导入</button>
-          </div>
-        </div>
-        <div class="cred-row">
-          <div class="cred-label"><span>回收站（已删除的条目）</span></div>
+          <div class="cred-label"><span>回收站</span></div>
           <div class="cred-val">
             <span class="muted small">删掉的账号与身份先放这里，可随时恢复或彻底清除</span>
             <button type="button" class="sm" id="s-trash-btn">查看回收站</button>
           </div>
         </div>
-        <div class="cred-row">
-          <div class="cred-label"><span>查看旧库文件的钥匙时间</span></div>
-          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
-            <span class="muted small">手上有多个旧备份时，比对它们的「钥匙时间」，就知道该翻出哪一把 U 盘密钥。不需要密码。</span>
-            <input type="file" id="s-inspect-file" accept=".db" style="padding:6px">
-            <button type="button" class="sm" id="s-inspect-btn">读取文件信息</button>
-            <div id="s-inspect-result" class="note-box" style="font-size:12.5px;line-height:1.75" hidden></div>
+      </div>
+
+      <details class="fold">
+        <summary class="fold-head">
+          <span class="fold-title">手动同步到云盘目录（Google Drive / OneDrive 等）</span>
+          <span class="badge neutral" id="s-sync-pill">未配置</span>
+        </summary>
+        <div class="fold-body">
+          <div class="cred-row">
+            <div class="cred-label">
+              <span class="muted small">全库整块加密后只写入单一文件 pwgraph-sync.db（回滚快照留在本机 data/.sync_history），仅手动点击才同步</span>
+            </div>
+            <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
+              <div style="display:flex;gap:6px">
+                <input id="s-sync-dir" placeholder="如 G:\\我的云端硬盘\\密码本备份" style="flex:1;min-width:0;padding:6px 9px;font-size:12.5px">
+                <button type="button" class="sm" id="s-sync-pick">选择目录</button>
+                <button type="button" class="sm primary" id="s-sync-save">保存</button>
+              </div>
+              <div id="s-sync-candidates" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+              <div id="s-sync-box" class="note-box" style="font-size:12px;line-height:1.65;width:100%">正在检查本机与云端目录状态…</div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button type="button" class="sm" id="s-sync-refresh">检查新鲜度</button>
+                <button type="button" class="sm primary" id="s-sync-push">上传本机到云端</button>
+                <button type="button" class="sm danger" id="s-sync-pull" style="margin-left:auto">从云端恢复到本机</button>
+              </div>
+            </div>
           </div>
         </div>
-        <div class="cred-row">
-          <div class="cred-label"><span>合并另一个库文件</span></div>
-          <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
-            <span class="muted small">用于把旧备份或手机库里的数据并进来，不会覆盖现有数据。手机库用的是另一把钥匙时，请输入那个库的主密码。</span>
-            <input type="file" id="s-merge-file" accept=".db" style="padding:6px">
-            <input type="password" id="s-merge-password" placeholder="那个库的主密码（与当前主密码相同可留空）" style="padding:6px 9px;font-size:12.5px">
-            <button type="button" class="sm primary" id="s-merge-btn">读取并合并进来</button>
-            <div id="s-merge-result" class="note-box" style="font-size:12.5px;line-height:1.75" hidden></div>
+      </details>
+
+      <details class="fold">
+        <summary class="fold-head">
+          <span class="fold-title">查看旧库文件的钥匙时间</span>
+          <span class="badge neutral">诊断</span>
+        </summary>
+        <div class="fold-body">
+          <p class="muted small" style="margin:0 0 8px">手上有多个旧备份时，比对它们的「钥匙时间」，就知道该翻出哪一把 U 盘密钥。不需要密码。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="file" id="s-inspect-file" accept=".db" style="padding:6px;flex:1;min-width:0">
+            <button type="button" class="sm" id="s-inspect-btn">读取文件信息</button>
           </div>
+          <div id="s-inspect-result" class="note-box" style="font-size:12.5px;line-height:1.75;margin-top:8px;width:100%" hidden></div>
+        </div>
+      </details>
+    </div>
+
+    <div id="tab-import" class="gate-section" ${initialTab === "import" ? "" : "hidden"}>
+      <p class="muted small" style="margin:0 0 8px">选一个来源，再选文件。已有条目会自动跳过，不会静默覆盖。</p>
+      <div class="cred-box" style="padding:12px">
+        <div class="src-switch" id="import-src">
+          <label><input type="radio" name="import-src" value="other" checked><span>其他密码管理器</span></label>
+          <label><input type="radio" name="import-src" value="json"><span>本软件 JSON 备份</span></label>
+          <label><input type="radio" name="import-src" value="db"><span>另一个加密库文件</span></label>
+        </div>
+
+        <div data-src="other">
+          <p class="muted small" style="margin:0 0 8px">支持 Bitwarden / Vaultwarden 的 JSON，以及 Chrome、Edge、Firefox 导出的密码 CSV。先预演再确认，重复的自动跳过。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="file" id="s-import-other-file" accept=".json,.csv,.txt" style="padding:6px;flex:1;min-width:0">
+            <button type="button" class="sm primary" id="s-import-other-btn">预演导入</button>
+          </div>
+        </div>
+
+        <div data-src="json" hidden>
+          <p class="muted small" style="margin:0 0 8px">导入本软件导出的 JSON 备份，按「平台 + 账号」自动查重合并。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="file" id="s-import-file" accept=".json" style="padding:6px;flex:1;min-width:0">
+            <button type="button" class="sm" id="s-import-btn">读取并合并导入</button>
+          </div>
+        </div>
+
+        <div data-src="db" hidden>
+          <p class="muted small" style="margin:0 0 8px">把旧备份或手机库里的数据并进来，不会覆盖现有数据。那个库用的是另一把钥匙时，请输入它的主密码。建议先下载一份当前库的加密快照。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="file" id="s-merge-file" accept=".db" style="padding:6px;flex:1;min-width:0">
+            <input type="password" id="s-merge-password" placeholder="那个库的主密码（与当前相同可留空）" style="padding:6px 9px;font-size:12.5px;width:260px">
+            <button type="button" class="sm danger" id="s-merge-btn">读取并合并进来</button>
+          </div>
+          <div id="s-merge-result" class="note-box" style="font-size:12.5px;line-height:1.75;margin-top:8px;width:100%" hidden></div>
         </div>
       </div>
+
+      <details class="fold fold-danger">
+        <summary class="fold-head">
+          <span class="fold-title">导出明文 JSON</span>
+          <span class="badge danger">高危 · 明文</span>
+        </summary>
+        <div class="fold-body">
+          <div class="note-box" style="font-size:12.5px;line-height:1.7;margin-bottom:8px">导出的是明文 JSON——包含全部账号、密码与 2FA 密钥，任何拿到这个文件的人都能直接读。日常备份请用「备份与恢复」里的加密原库快照。</div>
+          <div class="cred-row">
+            <div class="cred-label"><span>仅用于迁移，用后请立即销毁</span></div>
+            <div class="cred-val">
+              <span class="muted small">需要再次验证 PIN 码或主密码</span>
+              <button type="button" class="sm danger" id="s-export">验证并导出 JSON</button>
+            </div>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div id="tab-sync" class="gate-section" ${initialTab === "sync" ? "" : "hidden"}>
@@ -6540,7 +6573,8 @@ function openSettingsModal(initialTab = "sec") {
       const tab = btn.dataset.tab;
       $("#tab-sec", body).hidden = tab !== "sec";
       $("#tab-key", body).hidden = tab !== "key";
-      $("#tab-data", body).hidden = tab !== "data";
+      $("#tab-backup", body).hidden = tab !== "backup";
+      $("#tab-import", body).hidden = tab !== "import";
       const syncPane = body.querySelector("#tab-sync");
       if (syncPane) syncPane.hidden = tab !== "sync";
       const aboutPane = body.querySelector("#tab-about");
@@ -6549,6 +6583,26 @@ function openSettingsModal(initialTab = "sec") {
     };
   });
   if (initialTab === "sync") startSyncPanelPolling();
+
+  // 导入来源三选一：只切换面板，不自动提交，也不动已选文件（免得把 A 来源的文件误提交给 B）
+  const srcRoot = $("#import-src", body);
+  if (srcRoot) {
+    const syncSrcPanes = () => {
+      const checked = srcRoot.querySelector("input[name='import-src']:checked");
+      const picked = checked ? checked.value : "other";
+      body.querySelectorAll("[data-src]").forEach(pane => {
+        pane.hidden = pane.dataset.src !== picked;
+      });
+      srcRoot.querySelectorAll("label").forEach(label => {
+        const input = label.querySelector("input");
+        label.classList.toggle("on", !!input && input.checked);
+      });
+    };
+    srcRoot.querySelectorAll("input[name='import-src']").forEach(radio => {
+      radio.onchange = syncSrcPanes;
+    });
+    syncSrcPanes();
+  }
 
   // 关于 → 检查更新（只查版本号，不下载、不安装）
   const updBtn = $("#s-check-update", body);
@@ -6946,7 +7000,7 @@ function openSettingsModal(initialTab = "sec") {
       title: "二次验证 · 导出明文 JSON",
       warningText: "导出文件包含全部账号密码与 2FA 密钥明文，任何人拿到即可直接读取，仅建议迁移时临时使用并尽快删除。",
       confirmText: "验证并导出",
-      returnTab: "data",
+      returnTab: "import",
       onConfirm: async (password, setErr) => {
         const name = `pwgraph-export-${localDateStamp()}.json`;
         const pick = await pickSaveTarget(name, "json");
@@ -7091,11 +7145,32 @@ function openSettingsModal(initialTab = "sec") {
       cloud_corrupted: ["danger", "云端备份文件损坏或未同步完成"],
     };
     const [cls, txt] = badgeMap[syncSt.relation] || ["neutral", syncSt.relation || "未知"];
+    // 折叠行的徽标：只放短词，完整描述留在展开后的状态框里
+    const pill = $("#s-sync-pill", body);
+    if (pill) {
+      const shortMap = {
+        unconfigured: "未配置",
+        dir_missing: "目录不存在",
+        cloud_missing: "云端无备份",
+        in_sync: "已同步",
+        local_newer: "本机较新",
+        cloud_newer: "云端较新",
+        diverged: "版本分叉",
+        cloud_different_key: "钥匙不同",
+        cloud_corrupted: "云端损坏",
+      };
+      pill.className = "badge " + (cls || "neutral");
+      pill.textContent = shortMap[syncSt.relation] || "状态未知";
+    }
     const histLine = syncSt.sync_dir ? ` · 本机回滚快照 ${syncSt.history_count || 0} 份` : "";
-    syncBox.innerHTML = `
-      <div style="margin-bottom:4px"><span class="badge ${cls}">${escapeHtml(txt)}</span>${escapeHtml(histLine)}</div>
-      <div>${escapeHtml(formatSyncSide(syncSt.local, "本机"))}</div>
-      <div>${escapeHtml(formatSyncSide(syncSt.cloud, "云端"))}</div>`;
+    // 没内容的那几行不输出；另外必须拼成一段无空白文本——note-box 是 pre-wrap，
+    // 模板里的换行与缩进会被当成真空行渲染出来，直接把框撑成一大块空白
+    const localLine = formatSyncSide(syncSt.local, "本机");
+    const cloudLine = formatSyncSide(syncSt.cloud, "云端");
+    const parts = [`<div><span class="badge ${cls}">${escapeHtml(txt)}</span>${escapeHtml(histLine)}</div>`];
+    if (localLine) parts.push(`<div style="margin-top:4px">${escapeHtml(localLine)}</div>`);
+    if (cloudLine) parts.push(`<div style="margin-top:2px">${escapeHtml(cloudLine)}</div>`);
+    syncBox.innerHTML = parts.join("");
   };
 
   const loadSyncStatus = async () => {
@@ -7134,7 +7209,7 @@ function openSettingsModal(initialTab = "sec") {
       const detail = `${r.error}\n\n${formatSyncSide(st2.local, "本机")}\n${formatSyncSide(st2.cloud, "云端")}\n\n覆盖前会自动保留一份云端历史快照到本机 data/.sync_history 目录。确定仍要用本机覆盖云端吗？`;
       if (await confirmDialog("确认覆盖云端备份", detail, "仍要覆盖云端")) {
         await runPush(true);
-        openSettingsModal("data");
+        openSettingsModal("backup");
       }
       return;
     }
@@ -7540,7 +7615,7 @@ $("#btn-quit").onclick = async () => {
       if (r.code === "freshness_conflict") {
         closeModal();
         toast(r.error || "存在版本冲突，请在备份页核对", "warn", 4000);
-        openSettingsModal("data");
+        openSettingsModal("backup");
         return;
       }
       if (r.error) return toast(r.error, "error");

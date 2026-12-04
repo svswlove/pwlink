@@ -2297,3 +2297,109 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   border-color: var(--primary);
   color: var(--primary);
 }
+
+/* ---------------- 设置页：折叠区块与导入来源切换 ---------------- */
+/* 低频操作收进折叠面板：标题与状态常驻可见，点一次就能展开，不藏第二次点击 */
+.fold {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-app);
+  margin-top: 10px;
+  overflow: hidden;
+}
+.fold > summary.fold-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.fold > summary.fold-head::-webkit-details-marker {
+  display: none;
+}
+.fold > summary.fold-head::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 0;
+  height: 0;
+  border-left: 5px solid var(--muted);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform 0.15s ease;
+}
+.fold[open] > summary.fold-head::before {
+  transform: rotate(90deg);
+}
+.fold > summary.fold-head:hover {
+  background: var(--bg-hover);
+}
+.fold-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fold-body {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+/* 高危区块：红边红底，与普通备份在视觉上完全隔开 */
+.fold.fold-danger {
+  border-color: #f3c2c2;
+}
+.fold.fold-danger > summary.fold-head {
+  background: #fff7f7;
+}
+.fold.fold-danger > summary.fold-head:hover {
+  background: #ffefef;
+}
+.fold.fold-danger[open] > summary.fold-head {
+  border-bottom: 1px solid #f3c2c2;
+}
+.fold.fold-danger .fold-title {
+  color: #b42318;
+}
+
+/* 导入来源三选一：等宽单行，选中态用主色描边 */
+.src-switch {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.src-switch label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-2);
+  text-align: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.src-switch label:hover {
+  border-color: var(--border-strong);
+}
+.src-switch label.on {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+.src-switch input[type="radio"] {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
