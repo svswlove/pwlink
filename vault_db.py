@@ -1954,21 +1954,28 @@ class VaultRepository:
                 uid = str(acc.get("uid") or "")
                 if uid and con.execute("SELECT 1 FROM accounts WHERE uid=?", (uid,)).fetchone():
                     raise ValueError("这个账号已经恢复过，或已在另一端重建，不用再恢复")
-                cols = [k for k in acc.keys() if k != "id"]
+                # 老库快照可能没有 uid：先补齐再插，后面的密码历史与绑定才能挂到同一个 uid 上
+                if not uid:
+                    uid = self._new_uid()
+                    acc["uid"] = uid
+                # 快照是历史版本写的，列可能已经变了，按当前表结构过滤，不让旧快照直接报错
+                valid_cols = {r[1] for r in con.execute("PRAGMA table_info(accounts)")}
+                if "updated_at" in valid_cols:
+                    acc["updated_at"] = self._now_iso()   # 恢复等于一次写入，时间要刷新
+                cols = [k for k in acc.keys() if k != "id" and k in valid_cols]
                 placeholders = ",".join("?" for _ in cols)
                 cur = con.execute(
                     f"INSERT INTO accounts({','.join(cols)}) VALUES({placeholders})",
                     tuple(acc.get(k) for k in cols),
                 )
                 new_id = int(cur.lastrowid)
-                if not uid:
-                    con.execute("UPDATE accounts SET uid=? WHERE id=?", (self._new_uid(), new_id))
                 for item in payload.get("history") or []:
                     con.execute(
                         "INSERT INTO password_history(account_id, account_uid, password_enc, changed_at) "
                         "VALUES(?,?,?,?)",
                         (new_id, uid or None, item.get("password_enc"), item.get("changed_at")),
                     )
+                link_cols = {r[1] for r in con.execute("PRAGMA table_info(links)")}
                 relinked = 0
                 for link in payload.get("links") or []:
                     identity_uid = str(link.get("identity_uid") or "")
@@ -1979,9 +1986,19 @@ class VaultRepository:
                     ).fetchone()
                     if ident is None:
                         continue
+                    # 跨端外键列一并写回：否则这条绑定再次被删除时快照会丢身份引用
+                    sql_cols = ["account_id", "identity_id", "relation"]
+                    values = [new_id, ident["id"], link.get("relation") or "bound"]
+                    if "account_uid" in link_cols:
+                        sql_cols.append("account_uid")
+                        values.append(uid)
+                    if "identity_uid" in link_cols:
+                        sql_cols.append("identity_uid")
+                        values.append(identity_uid)
                     con.execute(
-                        "INSERT OR IGNORE INTO links(account_id, identity_id, relation) VALUES(?,?,?)",
-                        (new_id, ident["id"], link.get("relation") or "bound"),
+                        f"INSERT OR IGNORE INTO links({','.join(sql_cols)}) "
+                        f"VALUES({','.join('?' for _ in sql_cols)})",
+                        tuple(values),
                     )
                     relinked += 1
                 con.execute("DELETE FROM trash WHERE id=?", (trash_id,))
@@ -1994,15 +2011,20 @@ class VaultRepository:
                 uid = str(ident_raw.get("uid") or "")
                 if uid and con.execute("SELECT 1 FROM identities WHERE uid=?", (uid,)).fetchone():
                     raise ValueError("这个身份已经恢复过，不用再恢复")
-                cols = [k for k in ident_raw.keys() if k != "id"]
+                if not uid:
+                    uid = self._new_uid()
+                    ident_raw["uid"] = uid
+                valid_cols = {r[1] for r in con.execute("PRAGMA table_info(identities)")}
+                if "updated_at" in valid_cols:
+                    ident_raw["updated_at"] = self._now_iso()
+                cols = [k for k in ident_raw.keys() if k != "id" and k in valid_cols]
                 placeholders = ",".join("?" for _ in cols)
                 cur = con.execute(
                     f"INSERT INTO identities({','.join(cols)}) VALUES({placeholders})",
                     tuple(ident_raw.get(k) for k in cols),
                 )
                 new_id = int(cur.lastrowid)
-                if not uid:
-                    con.execute("UPDATE identities SET uid=? WHERE id=?", (self._new_uid(), new_id))
+                link_cols = {r[1] for r in con.execute("PRAGMA table_info(links)")}
                 relinked = 0
                 for link in payload.get("links") or []:
                     account_uid = str(link.get("account_uid") or "")
@@ -2013,9 +2035,18 @@ class VaultRepository:
                     ).fetchone()
                     if acc is None:
                         continue
+                    sql_cols = ["account_id", "identity_id", "relation"]
+                    values = [acc["id"], new_id, link.get("relation") or "bound"]
+                    if "account_uid" in link_cols:
+                        sql_cols.append("account_uid")
+                        values.append(account_uid)
+                    if "identity_uid" in link_cols:
+                        sql_cols.append("identity_uid")
+                        values.append(uid)
                     con.execute(
-                        "INSERT OR IGNORE INTO links(account_id, identity_id, relation) VALUES(?,?,?)",
-                        (acc["id"], new_id, link.get("relation") or "bound"),
+                        f"INSERT OR IGNORE INTO links({','.join(sql_cols)}) "
+                        f"VALUES({','.join('?' for _ in sql_cols)})",
+                        tuple(values),
                     )
                     relinked += 1
                 con.execute("DELETE FROM trash WHERE id=?", (trash_id,))
@@ -2063,15 +2094,16 @@ class VaultRepository:
             ).fetchone()
             if row is None:
                 raise ValueError("找不到这条历史记录")
-            acc = con.execute("SELECT password_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
+            acc = con.execute("SELECT uid, password_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
             if acc is None:
                 raise ValueError("账号不存在")
             current = acc["password_enc"]
             now = self._now_iso()
             if current:
                 con.execute(
-                    "INSERT INTO password_history(account_id, password_enc, changed_at) VALUES(?,?,?)",
-                    (account_id, current, now),
+                    "INSERT INTO password_history(account_id, account_uid, password_enc, changed_at) "
+                    "VALUES(?,?,?,?)",
+                    (account_id, acc["uid"], current, now),
                 )
             con.execute(
                 "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",

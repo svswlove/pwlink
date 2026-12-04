@@ -2240,6 +2240,7 @@ async function openTrashPanel() {
 
   openModal("回收站", `
     <p class="muted small">删掉的账号与身份先放在这里，最多保留最近 200 条。恢复会把密码历史和绑定关系一起带回来。</p>
+    <p class="muted small">注意：点「彻底删除」之前，这些条目的密文仍然在库里（加密保存），彻底删除后才真的消失。</p>
     <div class="note-box" style="max-height:320px;overflow:auto;margin:10px 0">${rows}</div>
     ${items.length ? `<div class="audit-items-row"><button type="button" class="sm ghost" data-trash-purge-all>清空回收站</button></div>` : ""}
   `, closeModal, { saveText: "关闭" });
@@ -6870,11 +6871,17 @@ function openSettingsModal(initialTab = "sec") {
       <p class="muted small">库里已存在的（平台 + 账号相同）会自动跳过；邮箱和手机号会顺便建成身份节点挂到关系图谱上。</p>
     `, async () => {
       const saveBtn = $("#modal-save");
-      if (saveBtn) saveBtn.disabled = true;
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = "正在导入…";   // 几百条要写几百次盘，不提示就像卡死
+      }
       try {
         const r = await api("/api/import_file/apply", { filename: file.name, content });
         if (r && r.error) {
-          if (saveBtn) saveBtn.disabled = false;
+          if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = `导入 ${preview.total} 条`;
+          }
           return toast(r.error, "error", 5200);
         }
         _modalCancelCb = null;   // 否则 closeModal 会把 onCancel 当「取消」再回调一次
@@ -6883,7 +6890,10 @@ function openSettingsModal(initialTab = "sec") {
         broadcastSync("reload");
         toast(`导入完成：新增 ${r.added} 条，跳过重复 ${r.skipped} 条，新建身份 ${r.added_identities} 个`, "success", 4600);
       } catch (e) {
-        if (saveBtn) saveBtn.disabled = false;
+        if (saveBtn) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = `导入 ${preview.total} 条`;
+        }
         toast("导入失败，请稍后重试", "error", 4200);
       }
     }, { saveText: `导入 ${preview.total} 条` });

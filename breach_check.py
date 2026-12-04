@@ -129,14 +129,22 @@ def query_hibp_prefix(prefix: str, timeout: float = DEFAULT_TIMEOUT):
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read(_MAX_BODY_BYTES)
+            # 多读一个字节：读满了说明响应被截断，宁可判失败，也不能把丢掉的后缀
+            # 当成「未命中」——那会把真正的泄露报成安全。
+            raw = response.read(_MAX_BODY_BYTES + 1)
     except Exception:
         # 超时 / 403 / 503 / TLS / DNS 一律算「这一次没查成」，由调用方计入失败。
         return None
+    if len(raw) > _MAX_BODY_BYTES:
+        return None
     try:
-        return parse_range_body(raw.decode("utf-8", errors="replace"))
+        parsed = parse_range_body(raw.decode("utf-8", errors="replace"))
     except Exception:
         return None
+    if not parsed:
+        # 开着 Add-Padding 时每个桶应有 800~1000 行，空体只能是异常；当失败处理。
+        return None
+    return parsed
 
 
 def _idle_state() -> dict:
@@ -169,6 +177,7 @@ class BreachScanSession:
         self._jitter = jitter
         self._timeout = timeout
         self._lock = threading.Lock()
+        # 每一轮扫描用全新的 Event：旧线程永远拿不到新事件，不会被新一轮的 clear() 复活
         self._cancel = threading.Event()
         self._thread: threading.Thread | None = None
         # 代际号：锁库/清空时 +1，后台线程每次写结果前核对，不一致就立刻停手
@@ -199,9 +208,13 @@ class BreachScanSession:
             total = sum(len(ids) for ids in password_groups.values())
             if total == 0:
                 return {"error": "empty"}
+            # 换上新事件之前先把旧的 set 掉：上一轮若还没退出，让它尽快看到取消，
+            # 不靠「代际号对不上」这一道兜底。
+            self._cancel.set()
             self._generation += 1
             generation = self._generation
-            self._cancel.clear()
+            cancel_event = threading.Event()
+            self._cancel = cancel_event
             self._state = {
                 **_idle_state(),
                 "scan_id": secrets.token_hex(8),
@@ -212,7 +225,7 @@ class BreachScanSession:
             scan_id = self._state["scan_id"]
         worker = threading.Thread(
             target=self._run,
-            args=(buckets, generation),
+            args=(buckets, generation, cancel_event),
             name="breach-scan",
             daemon=True,
         )
@@ -222,8 +235,8 @@ class BreachScanSession:
 
     def cancel(self) -> dict:
         """停止扫描，但保留已经查完的结果供查看。"""
-        self._cancel.set()
         with self._lock:
+            self._cancel.set()
             if self._state["status"] == STATUS_RUNNING:
                 self._state["status"] = STATUS_CANCELLED
                 self._state["finished_at"] = time.time()
@@ -231,8 +244,8 @@ class BreachScanSession:
 
     def cancel_and_clear(self) -> None:
         """锁库 / 切库 / 退出时调用：停线程、作废代际、清空全部结果与队列引用。"""
-        self._cancel.set()
         with self._lock:
+            self._cancel.set()
             self._generation += 1
             self._state = _idle_state()
 
@@ -248,16 +261,16 @@ class BreachScanSession:
 
     # ---------- 后台线程 ----------
 
-    def _alive(self, generation: int) -> bool:
-        return generation == self._generation and not self._cancel.is_set()
+    def _alive(self, generation: int, cancel_event: threading.Event) -> bool:
+        return generation == self._generation and not cancel_event.is_set()
 
-    def _run(self, buckets: dict, generation: int) -> None:
+    def _run(self, buckets: dict, generation: int, cancel_event: threading.Event) -> None:
         items = list(buckets.items())
         cursor = 0
         in_flight: list[tuple[threading.Thread, dict]] = []
 
         def worker(prefix: str, entries, out: dict):
-            if not self._alive(generation):
+            if not self._alive(generation, cancel_event):
                 out["skipped"] = True
                 return
             out["data"] = self._query(prefix, self._timeout)
@@ -265,7 +278,7 @@ class BreachScanSession:
         try:
             while cursor < len(items) or in_flight:
                 while cursor < len(items) and len(in_flight) < self._concurrency:
-                    if not self._alive(generation):
+                    if not self._alive(generation, cancel_event):
                         raise _Cancelled()
                     prefix, entries = items[cursor]
                     cursor += 1
@@ -280,7 +293,7 @@ class BreachScanSession:
                     break
                 thread, slot = in_flight.pop(0)
                 thread.join()
-                if not self._alive(generation):
+                if not self._alive(generation, cancel_event):
                     raise _Cancelled()
                 self._absorb(slot, generation)
 
@@ -294,7 +307,7 @@ class BreachScanSession:
                 if generation == self._generation:
                     if self._state["status"] == STATUS_RUNNING:
                         self._state["status"] = (
-                            STATUS_CANCELLED if self._cancel.is_set() else STATUS_DONE
+                            STATUS_CANCELLED if cancel_event.is_set() else STATUS_DONE
                         )
                     self._state["finished_at"] = time.time()
 

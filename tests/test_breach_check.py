@@ -13,6 +13,7 @@
 """
 import os
 import sys
+import threading
 import time
 import unittest
 
@@ -163,6 +164,88 @@ class ScanSessionTest(unittest.TestCase):
         after = session.snapshot()
         self.assertEqual(after["checked"], before["checked"])
         self.assertEqual(after["hits"], [])
+
+
+class ScanGuardTest(unittest.TestCase):
+    """扫描的两类守卫：网络层不能把异常当安全；多代际之间不能互相污染状态。"""
+
+    class _FakeResponse:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, n=-1):
+            return self._body if n is None or n < 0 else self._body[:n]
+
+    def _with_body(self, body: bytes):
+        original = bc.urllib.request.urlopen
+        bc.urllib.request.urlopen = lambda *a, **k: self._FakeResponse(body)
+        return original
+
+    def test_empty_body_counts_as_failure(self):
+        original = self._with_body(b"")
+        try:
+            self.assertIsNone(bc.query_hibp_prefix("5BAA6"), "空响应必须算未完成，不能算未命中")
+        finally:
+            bc.urllib.request.urlopen = original
+
+    def test_truncated_body_counts_as_failure(self):
+        body = (b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:1\n" * 20000)
+        self.assertGreater(len(body), bc._MAX_BODY_BYTES)
+        original = self._with_body(body)
+        try:
+            self.assertIsNone(bc.query_hibp_prefix("5BAA6"), "超长响应被截断时不能当成查完了")
+        finally:
+            bc.urllib.request.urlopen = original
+
+    def test_normal_body_is_parsed(self):
+        original = self._with_body(b"BBBB:42\r\nCCCC:0\r\n")
+        try:
+            self.assertEqual(bc.query_hibp_prefix("5BAA6"), {"BBBB": 42})
+        finally:
+            bc.urllib.request.urlopen = original
+
+
+    def test_slow_old_scan_cannot_flip_new_status(self):
+        """上一轮还卡在网络请求时又开新扫描：旧线程退出不能把新扫描的状态冲掉。"""
+        release_old = threading.Event()
+        release_new = threading.Event()
+
+        def make_query(release):
+            def query(prefix, timeout):
+                release.wait(3.0)
+                return {}
+            return query
+
+        session = bc.BreachScanSession(query_fn=make_query(release_old), concurrency=1, jitter=(0, 0))
+        first = session.start({"aaa": [1]})
+        self.assertNotIn("error", first)
+        time.sleep(0.05)
+
+        session.cancel_and_clear()          # 锁库场景
+        session._query = make_query(release_new)   # 新扫描也卡住，否则测不到旧线程的收尾
+        second = session.start({"bbb": [2]})
+        self.assertNotIn("error", second)
+        self.assertNotEqual(first["scan_id"], second["scan_id"])
+
+        release_old.set()                    # 只放旧线程，让它跑完 finally
+        time.sleep(0.4)
+        mid = session.snapshot()
+        self.assertEqual(mid["scan_id"], second["scan_id"])
+        self.assertEqual(mid["status"], bc.STATUS_RUNNING, "旧线程不得把新扫描标成已结束")
+        self.assertEqual(mid["checked"], 0, "旧线程不得往新扫描里写计数")
+
+        release_new.set()                    # 新扫描正常完成
+        state = _wait_done(session)
+        self.assertEqual(state["scan_id"], second["scan_id"], "状态必须属于新扫描")
+        self.assertEqual(state["status"], bc.STATUS_DONE)
+        self.assertEqual(state["total"], 1)
+        self.assertEqual(state["clean_count"], 1, "新扫描的结果不能被旧线程冲掉")
 
 
 if __name__ == "__main__":

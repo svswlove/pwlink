@@ -127,6 +127,61 @@ class AccountTrashTest(TrashTestBase):
         self.assertEqual(self.repo.list_trash(), [])
 
 
+    def test_restore_keeps_cross_device_uids(self):
+        """恢复后 links 与 password_history 的跨端外键列不能为空——否则二次删除时快照会丢引用。"""
+        aid, iid = self._make_account_with_identity()
+        self.repo.save_account(
+            self.key,
+            {"id": aid, "platform": "演示站", "username": "me@example.com", "password": "{{SECRET_j3lwz4ej}}"},
+        )
+        self.repo.delete_account(aid)
+        result = self.repo.restore_trash(self.repo.list_trash()[0]["id"])
+        with self.repo.connect() as con:
+            acc = con.execute("SELECT uid FROM accounts WHERE id=?", (result["id"],)).fetchone()
+            self.assertTrue(acc["uid"], "账号必须有 uid")
+            link = con.execute(
+                "SELECT account_uid, identity_uid FROM links WHERE account_id=?", (result["id"],)
+            ).fetchone()
+            self.assertEqual(link["account_uid"], acc["uid"])
+            self.assertTrue(link["identity_uid"], "绑定的身份 uid 不能丢")
+            hist = con.execute(
+                "SELECT account_uid FROM password_history WHERE account_id=?", (result["id"],)
+            ).fetchall()
+            self.assertTrue(hist, "历史应该回来了")
+            for row in hist:
+                self.assertEqual(row["account_uid"], acc["uid"])
+
+    def test_restore_refreshes_updated_at(self):
+        aid, _iid = self._make_account_with_identity()
+        with self.repo.connect() as con:
+            con.execute("UPDATE accounts SET updated_at=? WHERE id=?", ("2000-01-01T00:00:00", aid))
+        self.repo.delete_account(aid)
+        result = self.repo.restore_trash(self.repo.list_trash()[0]["id"])
+        with self.repo.connect() as con:
+            row = con.execute("SELECT updated_at FROM accounts WHERE id=?", (result["id"],)).fetchone()
+        self.assertNotEqual(row["updated_at"], "2000-01-01T00:00:00", "恢复等于一次写入，时间要刷新")
+
+
+    def test_restore_after_new_account_does_not_collide(self):
+        """删掉一条、又新建一条之后恢复：不能撞 id，绑定要指向恢复出来的新行。"""
+        aid, iid = self._make_account_with_identity("旧站", "old@example.com")
+        self.repo.delete_account(aid)
+        new_aid = self.repo.save_account(
+            self.key, {"platform": "新站", "username": "new@example.com", "password": "pw-new"}
+        )
+        result = self.repo.restore_trash(self.repo.list_trash()[0]["id"])
+        self.assertNotEqual(result["id"], new_aid, "恢复必须是新行，不能覆盖别人")
+        self.assertEqual(result["links"], 1)
+        graph = self.repo.build_graph_and_audit(self.key)
+        platforms = sorted(a["platform"] for a in graph["accounts"])
+        self.assertEqual(platforms, ["新站", "旧站"])
+        with self.repo.connect() as con:
+            link = con.execute(
+                "SELECT identity_uid FROM links WHERE account_id=?", (result["id"],)
+            ).fetchone()
+        self.assertTrue(link["identity_uid"], "绑定要挂在恢复出来的新行上")
+
+
 class IdentityTrashTest(TrashTestBase):
     def test_delete_identity_and_restore(self):
         aid, iid = self._make_account_with_identity()

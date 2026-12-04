@@ -3020,6 +3020,11 @@ class Handler(SimpleHTTPRequestHandler):
                 )
             except ValueError as exc:
                 return self._json({"error": str(exc)}, 400)
+            if len(result.items) > 500:
+                # 每条都要全库序列化一次，整库越大越慢；过千条在 Windows 上容易被云盘/杀软拖成分钟级
+                return self._json(
+                    {"error": f"单次最多导入 500 条，本次 {len(result.items)} 条，请拆分后再导"}, 400
+                )
             stats = _apply_import_items(key, result.items)
             return self._json({"ok": True, **stats, "format": result.fmt})
 
