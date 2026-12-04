@@ -1110,6 +1110,43 @@ class VaultRepository(
                 }
             }
 
+            // 附件与回收站快照里的密文同样要跟着换钥匙：漏了它们，换完主密码后附件打不开、
+            // 回收站恢复出来的密码/2FA/自定义字段全是解不开的旧密文（数据看似还在，其实已废）。
+            val attachUpdates = ArrayList<Pair<Long, ByteArray>>()
+            for (r in s.query("SELECT id, data_enc FROM attachments")) {
+                val blob = r.getBlob("data_enc") ?: continue
+                if (blob.size <= 12) continue
+                try {
+                    val plain = VaultCrypto.decryptAesGcm(
+                        oldKey,
+                        blob.copyOfRange(0, 12),
+                        blob.copyOfRange(12, blob.size),
+                        ATTACH_AAD,
+                    )
+                    val (nonce, ct) = VaultCrypto.encryptAesGcm(newKey, plain, ATTACH_AAD)
+                    val out = ByteArray(nonce.size + ct.size)
+                    System.arraycopy(nonce, 0, out, 0, nonce.size)
+                    System.arraycopy(ct, 0, out, nonce.size, ct.size)
+                    attachUpdates.add(r.getLong("id") to out)
+                } catch (_: Exception) {
+                }
+            }
+
+            val trashUpdates = ArrayList<Pair<Long, String>>()
+            for (r in s.query("SELECT id, payload FROM trash")) {
+                try {
+                    val flag = booleanArrayOf(false)
+                    val next = rekeyEncFields(
+                        trashJson.parseToJsonElement(r.getString("payload")),
+                        oldKey,
+                        newKey,
+                        flag,
+                    )
+                    if (flag[0]) trashUpdates.add(r.getLong("id") to next.toString())
+                } catch (_: Exception) {
+                }
+            }
+
             s.beginTransaction()
             try {
                 for (u in accUpdates) {
@@ -1120,6 +1157,12 @@ class VaultRepository(
                 }
                 for ((hid, enc) in histUpdates) {
                     s.execute("UPDATE password_history SET password_enc=? WHERE id=?", listOf(enc, hid))
+                }
+                for ((atid, blob) in attachUpdates) {
+                    s.execute("UPDATE attachments SET data_enc=? WHERE id=?", listOf(blob, atid))
+                }
+                for ((tid, payload) in trashUpdates) {
+                    s.execute("UPDATE trash SET payload=? WHERE id=?", listOf(payload, tid))
                 }
                 for ((k, v) in metaUpdates) {
                     setMeta(s, k, v)
@@ -1479,6 +1522,31 @@ class VaultRepository(
     // 或 {"identity":{...},"links":[...]}，字符串化后存在 trash.payload。
 
     private val trashJson = Json { ignoreUnknownKeys = true }
+
+    /** 附件密文的 AAD：与桌面端 vault_db.py 的 _ATTACH_AAD 必须逐字节一致，否则换完钥匙解不开。 */
+    private val ATTACH_AAD = "pwgraph-attachment-v1".toByteArray(Charsets.UTF_8)
+
+    /** 把快照 JSON 里所有 *_enc 字段换成新钥匙的密文；递归处理嵌套的 history / links。 */
+    private fun rekeyEncFields(
+        el: JsonElement,
+        oldKey: ByteArray,
+        newKey: ByteArray,
+        changed: BooleanArray,
+    ): JsonElement = when (el) {
+        is JsonObject -> JsonObject(
+            el.mapValues { (k, v) ->
+                if (v is JsonPrimitive && v.isString && k.endsWith("_enc") && v.content.isNotEmpty()) {
+                    val plain = VaultCrypto.decryptField(oldKey, v.content)
+                    changed[0] = true
+                    JsonPrimitive(VaultCrypto.encryptField(newKey, plain) ?: v.content)
+                } else {
+                    rekeyEncFields(v, oldKey, newKey, changed)
+                }
+            },
+        )
+        is JsonArray -> JsonArray(el.map { rekeyEncFields(it, oldKey, newKey, changed) })
+        else -> el
+    }
 
     /** 回收站只留最近 200 条，超出的按先进先出清掉（否则库会越删越大）。 */
     private val trashLimit = 200
@@ -2991,6 +3059,19 @@ class VaultRepository(
               payload TEXT NOT NULL,
               deleted_at TEXT NOT NULL
             );
+            -- 附件表：手机端不做附件界面，但必须认得它——换主密码时要重封里面的密文，
+            -- 否则手机改一次密码，电脑上的附件就全打不开了。
+            CREATE TABLE IF NOT EXISTS attachments(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              account_id INTEGER NOT NULL,
+              account_uid TEXT,
+              name TEXT NOT NULL,
+              mime TEXT,
+              size INTEGER NOT NULL DEFAULT 0,
+              data_enc BLOB NOT NULL,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_attach_acc ON attachments(account_id);
             CREATE INDEX IF NOT EXISTS idx_pw_hist_acc ON password_history(account_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_links_acc ON links(account_id);
             CREATE INDEX IF NOT EXISTS idx_links_ident ON links(identity_id);

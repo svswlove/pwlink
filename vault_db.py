@@ -1939,6 +1939,28 @@ class VaultRepository:
             raise ValueError("附件数据已损坏")
         return AESGCM(key).decrypt(raw[:12], raw[12:], self._ATTACH_AAD)
 
+    def _rekey_enc_fields(self, node, old_key: bytes, new_key: bytes) -> bool:
+        """把快照 JSON 里所有 *_enc 字段换成新钥匙的密文；返回是否真的改过。
+
+        用于换主密码时同步重封回收站里的快照：快照是整行备份，里面嵌着密码/2FA/
+        2FA／自定义字段的字段级密文，不跟着换就会变成解不开的废数据。
+        """
+        changed = False
+        if isinstance(node, dict):
+            for k, v in list(node.items()):
+                if isinstance(v, str) and k.endswith("_enc") and v:
+                    try:
+                        node[k] = encrypt(new_key, decrypt(old_key, v))
+                        changed = True
+                    except Exception:
+                        continue
+                elif isinstance(v, (dict, list)):
+                    changed = self._rekey_enc_fields(v, old_key, new_key) or changed
+        elif isinstance(node, list):
+            for item in node:
+                changed = self._rekey_enc_fields(item, old_key, new_key) or changed
+        return changed
+
     def add_attachment(self, key: bytes, account_id: int, name: str, mime: str, data: bytes) -> dict:
         """新增一个加密附件；超限直接报人话，不做静默截断。"""
         self._ensure_mounted(key)
@@ -2622,6 +2644,25 @@ class VaultRepository:
                         except Exception:
                             continue
 
+                # 附件与回收站里的密文同样要跟着换钥匙：漏了它们，换完主密码后附件打不开、
+                # 回收站恢复出来的密码/2FA/自定义字段全是解不开的旧密文（数据看似还在，其实已废）。
+                new_attach_updates = []
+                for r in con.execute("SELECT id, data_enc FROM attachments").fetchall():
+                    try:
+                        plain = self._open_bytes(old_key, r["data_enc"])
+                        new_attach_updates.append((self._seal_bytes(new_key, plain), r["id"]))
+                    except Exception:
+                        continue
+
+                new_trash_updates = []
+                for r in con.execute("SELECT id, payload FROM trash").fetchall():
+                    try:
+                        payload = json.loads(r["payload"])
+                    except Exception:
+                        continue
+                    if self._rekey_enc_fields(payload, old_key, new_key):
+                        new_trash_updates.append((json.dumps(payload, ensure_ascii=False), r["id"]))
+
                 for pw_new, totp_new, cf_new, aid in new_acc_updates:
                     con.execute(
                         "UPDATE accounts SET password_enc=?, totp_enc=?, custom_fields_enc=? WHERE id=?",
@@ -2632,6 +2673,10 @@ class VaultRepository:
                         "UPDATE password_history SET password_enc=? WHERE id=?",
                         (pw_new, hid),
                     )
+                for blob_new, atid in new_attach_updates:
+                    con.execute("UPDATE attachments SET data_enc=? WHERE id=?", (blob_new, atid))
+                for payload_new, tid in new_trash_updates:
+                    con.execute("UPDATE trash SET payload=? WHERE id=?", (payload_new, tid))
                 for k, v in meta_updates.items():
                     self.set_meta(con, k, v)
                 for k in delete_meta_keys:

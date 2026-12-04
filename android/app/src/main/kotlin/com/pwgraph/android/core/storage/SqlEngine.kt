@@ -14,6 +14,8 @@ interface SqlRow {
     fun getIntOrNull(col: String): Int?
     fun getString(col: String): String
     fun getStringOrNull(col: String): String?
+    /** BLOB 列（目前只有附件密文）：其它 getter 会把二进制变成对象地址字符串，读附件必须走这里。 */
+    fun getBlob(col: String): ByteArray? = null
     fun isNull(col: String): Boolean
 }
 

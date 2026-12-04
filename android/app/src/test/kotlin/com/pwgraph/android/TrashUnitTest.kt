@@ -158,6 +158,21 @@ class TrashUnitTest {
     }
 
     @Test
+    fun rekeyKeepsTrashSnapshotUsable() {
+        val repo = openRepo("trash-rekey.db")
+        val accId = repo.saveAccount(AccountDraft(platform = "演示站辛", username = "u8", password = pwOne))
+        repo.deleteAccount(accId)
+        val tid = repo.listTrash()[0].id
+
+        // 换主密码：库内所有密文都要跟着换钥匙，回收站里的快照不能变成解不开的废数据
+        repo.changeMasterPassword(master, "MasterTest!2027") { _, _ -> true }
+
+        val newId = repo.restoreTrash(tid)
+        assertEquals(pwOne, repo.revealPassword(newId))
+        repo.closeVault()
+    }
+
+    @Test
     fun trashSurvivesReopen() {
         val dbFile = File(tmpFolder.newFolder(), "trash-reopen.db")
         val repo = VaultRepository(dbFile, JdbcSqliteEngine())

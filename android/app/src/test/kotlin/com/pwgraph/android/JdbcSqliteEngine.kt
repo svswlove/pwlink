@@ -36,6 +36,11 @@ private class JdbcSqlRow(private val cols: Map<String, Any?>) : SqlRow {
 
     override fun getString(col: String): String = getStringOrNull(col).orEmpty()
     override fun getStringOrNull(col: String): String? = raw(col)?.toString()
+    override fun getBlob(col: String): ByteArray? = when (val v = raw(col)) {
+        is ByteArray -> v
+        is java.io.InputStream -> v.readBytes()
+        else -> null
+    }
     override fun isNull(col: String): Boolean = raw(col) == null
 }
 
@@ -157,6 +162,7 @@ private class JdbcSqlSession(private val con: Connection) : SqlSession {
                 is Double -> ps.setDouble(pIdx, v)
                 is Float -> ps.setFloat(pIdx, v)
                 is Boolean -> ps.setInt(pIdx, if (v) 1 else 0)
+                is ByteArray -> ps.setBytes(pIdx, v)
                 else -> ps.setString(pIdx, v.toString())
             }
         }

@@ -36,6 +36,7 @@ private class AndroidSqlRow(private val cols: Map<String, Any?>) : SqlRow {
 
     override fun getString(col: String): String = getStringOrNull(col).orEmpty()
     override fun getStringOrNull(col: String): String? = raw(col)?.toString()
+    override fun getBlob(col: String): ByteArray? = raw(col) as? ByteArray
     override fun isNull(col: String): Boolean = raw(col) == null
 }
 
