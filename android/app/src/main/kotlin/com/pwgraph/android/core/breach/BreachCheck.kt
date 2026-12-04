@@ -26,6 +26,15 @@ const val BREACH_CONCURRENCY = 3
 /** 单次响应读取上限（带 padding 后约 800~1000 行、几十 KB；512 KB 是防恶意响应的硬顶）。 */
 const val BREACH_MAX_BODY_BYTES = 512 * 1024
 
+/**
+ * 一个正常的桶响应至少这么多行。
+ *
+ * 开着 Add-Padding 时官方稳定返回 800~1000 行；公共 Wi-Fi 登录页、防火墙或代理劫持常回
+ * HTTP 200 + 一小段 HTML，只靠「非空、不超限」拦不住它。行数不够一律当「没查成」，
+ * 绝不能让它白白落进「未发现」那堆——那等于把已泄露的密码报成安全。
+ */
+const val BREACH_MIN_RANGE_LINES = 100
+
 const val BREACH_STATUS_IDLE = "idle"
 const val BREACH_STATUS_RUNNING = "running"
 const val BREACH_STATUS_DONE = "done"
@@ -95,6 +104,21 @@ fun parseRangeBody(text: String): Map<String, Int> {
     return out
 }
 
+/** 数一数响应里有多少行真长得像 `35位Hex:数字`，用来挡掉被劫持成 HTML 的响应。 */
+fun countRangeLines(text: String): Int {
+    var n = 0
+    for (raw in text.lineSequence()) {
+        val line = raw.trim()
+        if (line.isEmpty()) continue
+        val idx = line.indexOf(':')
+        if (idx != 35) continue
+        if (line.substring(idx + 1).toIntOrNull() == null) continue
+        if (!line.substring(0, idx).all { it.isDigit() || it in 'A'..'F' || it in 'a'..'f' }) continue
+        n++
+    }
+    return n
+}
+
 /** 读满 cap 字节就停；超限返回 null（调用方判失败），绝不悄悄截断。 */
 private fun readCapped(input: InputStream, cap: Int): ByteArray? {
     val out = ByteArrayOutputStream()
@@ -129,8 +153,11 @@ fun queryHibpPrefix(prefix: String, timeoutMs: Int = BREACH_TIMEOUT_MS): Map<Str
         }
         if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
         val raw = conn.inputStream.use { readCapped(it, BREACH_MAX_BODY_BYTES) } ?: return null
-        val parsed = parseRangeBody(String(raw, Charsets.UTF_8))
-        // 开着 Add-Padding 时每个桶应有 800~1000 行，空体只能是异常，当失败处理。
+        val body = String(raw, Charsets.UTF_8)
+        // 先验形状：行数不够只可能是被劫持或服务异常，判「没查成」
+        if (countRangeLines(body) < BREACH_MIN_RANGE_LINES) return null
+        val parsed = parseRangeBody(body)
+        // 开着 Add-Padding 时每个桶应有 800~1000 行，解不出东西只能是异常，当失败处理。
         if (parsed.isEmpty()) null else parsed
     } catch (_: Throwable) {
         // 超时 / 403 / 503 / TLS / DNS 一律算「没查成」，由调用方计数。
@@ -160,6 +187,14 @@ data class BreachScanState(
     val progress: Float
         get() = if (totalGroups <= 0) 0f else (checkedGroups.toFloat() / totalGroups).coerceIn(0f, 1f)
 }
+
+/** 把一批「解密失败 / 读不出来」的账号并入「没查成」那一堆，绝不静默蒸发。 */
+fun BreachScanState.addFailed(ids: List<Long>): BreachScanState =
+    if (ids.isEmpty()) {
+        this
+    } else {
+        copy(failedCount = failedCount + ids.size, failedAccountIds = failedAccountIds + ids)
+    }
 
 /**
  * 把一桶的查询结果并进状态：命中 / 未发现 / 没查成 三堆分开计数。

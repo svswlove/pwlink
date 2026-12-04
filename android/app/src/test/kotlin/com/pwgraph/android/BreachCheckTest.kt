@@ -4,10 +4,12 @@
 
 package com.pwgraph.android
 
+import com.pwgraph.android.core.breach.BREACH_MIN_RANGE_LINES
 import com.pwgraph.android.core.breach.BreachBucket
 import com.pwgraph.android.core.breach.BreachScanState
 import com.pwgraph.android.core.breach.absorbBucket
 import com.pwgraph.android.core.breach.buildBuckets
+import com.pwgraph.android.core.breach.countRangeLines
 import com.pwgraph.android.core.breach.groupPasswords
 import com.pwgraph.android.core.breach.parseRangeBody
 import com.pwgraph.android.core.breach.sha1Hex
@@ -115,6 +117,32 @@ class BreachCheckTest {
         val next = absorbBucket(state, bucket, emptyMap())
         assertEquals(1, next.cleanCount)
         assertEquals(0, next.failedCount)
+    }
+
+    @Test
+    fun countRangeLinesRejectsHtmlHijack() {
+        // 公共 Wi-Fi 登录页 / 防火墙劫持常见形态：HTTP 200 + 一小段 HTML，不能当「未发现」
+        val html = "<html><head><title>请先登录</title></head><body>Wi-Fi 认证</body></html>"
+        assertEquals(0, countRangeLines(html))
+    }
+
+    @Test
+    fun countRangeLinesCountsRealLookingRows() {
+        val body = (1..120).joinToString("\r\n") { "${"A".repeat(35)}:$it" }
+        assertEquals(120, countRangeLines(body))
+    }
+
+    @Test
+    fun countRangeLinesFlagsSuspiciouslyShortBody() {
+        val body = (1..99).joinToString("\r\n") { "${"B".repeat(35)}:$it" }
+        assertTrue(countRangeLines(body) < BREACH_MIN_RANGE_LINES)
+    }
+
+    @Test
+    fun countRangeLinesIgnoresPaddingZeroLines() {
+        // count=0 的填充行也是合法行形，要算进行数（它本来就该被后续解析丢掉）
+        val body = "${"C".repeat(35)}:0\r\n${"D".repeat(35)}:7"
+        assertEquals(2, countRangeLines(body))
     }
 
     @Test

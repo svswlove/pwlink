@@ -56,7 +56,7 @@ from security import (
     parse_totp_secret,
     password_candidates,
 )
-from vault_db import VaultRepository
+from vault_db import VaultRepository, CorruptedVaultRows
 from version import APP_VERSION, is_newer
 import breach_check
 import importer
@@ -178,6 +178,24 @@ def _apply_quick_wrap_meta(
     return False
 
 
+def _parse_purge_body(raw) -> dict | None:
+    """解析「用户确认删掉的坏行」清单。
+
+    形状不对就当没传：宁可停下来让用户重选，也不能自己猜着删库里的东西。
+    """
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for key in ("attachments", "trash"):
+        items = raw.get(key)
+        if not isinstance(items, (list, tuple)):
+            continue
+        ids = [int(x) for x in items if isinstance(x, int) and not isinstance(x, bool)]
+        if ids:
+            out[key] = ids
+    return out or None
+
+
 def _rekey_everything(
     old_key: bytes,
     new_key: bytes,
@@ -185,6 +203,7 @@ def _rekey_everything(
     *,
     delete_fwrap: bool = False,
     delete_meta_keys: tuple = (),
+    purge_corrupted: dict | None = None,
 ) -> tuple[int, bool]:
     """换主钥匙的唯一入口：库内重加密 + 库外配对材料重封。
 
@@ -197,6 +216,7 @@ def _rekey_everything(
         old_key, new_key, meta_updates,
         delete_fwrap=delete_fwrap,
         delete_meta_keys=tuple(delete_meta_keys),
+        purge_corrupted=purge_corrupted,
     )
     store = None
     try:
@@ -2058,6 +2078,7 @@ class Handler(SimpleHTTPRequestHandler):
 
             # 已启用密钥文件时不需要它到场：库不记历史，密钥文件保留在原位，
             # 只把它的世代号与当前拉开，界面上会写明「它只对旧备份有效」。
+            purge_corrupted = _parse_purge_body(body.get("purge_corrupted"))
             try:
                 if new:
                     changed, sync_ok = _rekey_everything(
@@ -2066,10 +2087,21 @@ class Handler(SimpleHTTPRequestHandler):
                         meta_updates,
                         delete_fwrap=False,
                         delete_meta_keys=tuple(delete_meta_keys),
+                        purge_corrupted=purge_corrupted,
                     )
                 else:
                     REPO.update_meta_batch(meta_updates, delete_keys=tuple(delete_meta_keys))
                     changed, sync_ok = 0, True
+            except CorruptedVaultRows as exc:
+                # 有解不开的密文行：整批已回滚，库一行未改。把清单交给用户，
+                # 让他选「删掉这几条再改」或「先不改」——静默跳过等于把它们永久锁死。
+                return self._json({
+                    "error": str(exc),
+                    "corrupted": [
+                        {"table": t, "id": i, "reason": r} for t, i, r in exc.rows
+                    ],
+                    "can_purge": True,
+                }, 409)
             except Exception as exc:
                 return self._json({"error": f"重加密失败，原库未受影响：{exc}"}, 500)
 

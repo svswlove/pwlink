@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 import security
-from vault_db import VaultRepository
+from vault_db import CorruptedVaultRows, VaultRepository
 
 MASTER_A = "MasterPwA!2026"
 MASTER_B = "MasterPwB!2026"
@@ -62,6 +62,62 @@ class RekeyExtrasTest(unittest.TestCase):
         new_key = self._rekey()
         restored = self.repo.restore_trash(trash[0]["id"])
         self.assertEqual(self.repo.reveal_password(new_key, restored["id"]), PW_OLD)
+
+    def test_corrupted_attachment_aborts_rekey_and_keeps_vault(self):
+        """一条解不开的附件必须让整次改密取消，且库一行不改（旧钥匙仍可开）。"""
+        aid = self.repo.save_account(
+            self.key, {"platform": "演示站", "username": "u4", "password": PW_OLD}
+        )
+        # 往附件表塞一条根本不是合法密文的垃圾（模拟旧版本漏表留下的死数据）
+        with self.repo.connect() as con:
+            con.execute(
+                "INSERT INTO attachments(account_id, name, mime, size, data_enc, created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (aid, "bad.txt", "text/plain", 5, b"garbage-not-cipher", "2026-01-01T00:00:00"),
+            )
+
+        new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        new_key = security.derive(MASTER_B, new_salt)
+        with self.assertRaises(CorruptedVaultRows) as ctx:
+            self.repo.reencrypt_all(
+                self.key,
+                new_key,
+                {"salt": new_salt, "check": security.encrypt(new_key, "vault-ok")},
+            )
+        self.assertEqual(1, len(ctx.exception.rows))
+        self.assertEqual("attachments", ctx.exception.rows[0][0])
+
+        # 库还是旧钥匙的：原密码能读出来，说明真的整批回滚了（不是改了一半）
+        self.assertEqual(self.repo.reveal_password(self.key, aid), PW_OLD)
+
+    def test_purge_corrupted_then_rekey_succeeds(self):
+        """用户确认删掉坏行后，改密应当顺利放行，且库里不再留死密文。"""
+        aid = self.repo.save_account(
+            self.key, {"platform": "演示站", "username": "u5", "password": PW_OLD}
+        )
+        good = self.repo.add_attachment(self.key, aid, "ok.txt", "text/plain", b"keep me")
+        with self.repo.connect() as con:
+            cur = con.execute(
+                "INSERT INTO attachments(account_id, name, mime, size, data_enc, created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (aid, "bad.txt", "text/plain", 5, b"garbage-not-cipher", "2026-01-01T00:00:00"),
+            )
+            bad_id = int(cur.lastrowid)
+
+        new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        new_key = security.derive(MASTER_B, new_salt)
+        self.repo.reencrypt_all(
+            self.key,
+            new_key,
+            {"salt": new_salt, "check": security.encrypt(new_key, "vault-ok")},
+            purge_corrupted={"attachments": [bad_id]},
+        )
+
+        # 好的附件跟着换了钥匙，坏的被删掉了
+        got = self.repo.get_attachment(new_key, good["id"])
+        self.assertEqual(got["data"], b"keep me")
+        self.assertIsNone(self.repo.get_attachment(new_key, bad_id))
+        self.assertEqual(self.repo.reveal_password(new_key, aid), PW_OLD)
 
     def test_trash_history_survives_rekey(self):
         aid = self.repo.save_account(

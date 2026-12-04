@@ -237,6 +237,20 @@ def is_native_email_account(platform: str, username: str) -> bool:
     return False
 
 
+class CorruptedVaultRows(Exception):
+    """换钥匙时发现解不开的密文行。
+
+    这一类错误必须 Fail-Closed：整批回滚、一行不改，把清单交给上层，
+    由用户选「先删掉这几条已损坏的数据再改」或「先不改」。
+    静默跳过是最坏的做法——库换成了新钥匙，那几行还带着旧钥匙的密文，从此永久打不开。
+    """
+
+    def __init__(self, rows):
+        # rows: [(table, row_id, reason), ...]
+        self.rows = list(rows)
+        super().__init__(f"有 {len(self.rows)} 条已损坏的数据解不开，已取消本次改密")
+
+
 class VaultRepository:
     """封装 pwgraph 全库加密容器（PWV1）及内存 SQLite 仓储与审计逻辑。"""
 
@@ -1944,16 +1958,14 @@ class VaultRepository:
 
         用于换主密码时同步重封回收站里的快照：快照是整行备份，里面嵌着密码/2FA/
         2FA／自定义字段的字段级密文，不跟着换就会变成解不开的废数据。
+        任一字段解不开就直接把异常抛给上层——不能局部成功、局部跳过。
         """
         changed = False
         if isinstance(node, dict):
             for k, v in list(node.items()):
                 if isinstance(v, str) and k.endswith("_enc") and v:
-                    try:
-                        node[k] = encrypt(new_key, decrypt(old_key, v))
-                        changed = True
-                    except Exception:
-                        continue
+                    node[k] = encrypt(new_key, decrypt(old_key, v))
+                    changed = True
                 elif isinstance(v, (dict, list)):
                     changed = self._rekey_enc_fields(v, old_key, new_key) or changed
         elif isinstance(node, list):
@@ -2594,12 +2606,22 @@ class VaultRepository:
         delete_meta_keys: tuple[str, ...] = (),
         key_epoch_override: str | None = None,
         key_id_override: str | None = None,
+        purge_corrupted: dict | None = None,
     ) -> int:
         """
         原子重加密全部密文字段并切换容器外层主密钥（主密码变更或密钥文件重置时调用）。
         先在内存解密并预生成全部新密文，确认无一失败后再在同一事务内更新并原子刷盘，
         任何异常均整事务回滚且恢复原密钥，确保不毁库。
+
+        purge_corrupted：用户已看过坏行清单、明确同意删除的条目，形如
+        {"attachments": [id, ...], "trash": [id, ...]}。不传则碰到任何解不开的行
+        直接抛 CorruptedVaultRows（整批回滚、一行不改）。
         """
+        purge = purge_corrupted or {}
+        purge_attach = set(purge.get("attachments") or ())
+        purge_trash = set(purge.get("trash") or ())
+        purge_hist = set(purge.get("password_history") or ())
+        corrupted: list[tuple[str, int, str]] = []
         with self._io_lock:
             self._ensure_mounted(old_key)
             con = self._mem_con
@@ -2637,31 +2659,54 @@ class VaultRepository:
 
                 new_hist_updates = []
                 for r in hist_rows:
+                    hid = r["id"]
+                    if hid in purge_hist:
+                        continue
                     if r["password_enc"]:
                         try:
                             plain = decrypt(old_key, r["password_enc"])
-                            new_hist_updates.append((encrypt(new_key, plain), r["id"]))
+                            new_hist_updates.append((encrypt(new_key, plain), hid))
                         except Exception:
-                            continue
+                            # 解不开就是不参与重封，但绝不能默默放过：整批会因它而取消
+                            corrupted.append(("password_history", hid, "历史密码密文解不开"))
 
                 # 附件与回收站里的密文同样要跟着换钥匙：漏了它们，换完主密码后附件打不开、
                 # 回收站恢复出来的密码/2FA/自定义字段全是解不开的旧密文（数据看似还在，其实已废）。
                 new_attach_updates = []
                 for r in con.execute("SELECT id, data_enc FROM attachments").fetchall():
+                    rid = r["id"]
+                    if rid in purge_attach:
+                        continue
                     try:
                         plain = self._open_bytes(old_key, r["data_enc"])
-                        new_attach_updates.append((self._seal_bytes(new_key, plain), r["id"]))
+                        new_attach_updates.append((self._seal_bytes(new_key, plain), rid))
                     except Exception:
-                        continue
+                        corrupted.append(("attachments", rid, "附件密文解不开"))
 
                 new_trash_updates = []
                 for r in con.execute("SELECT id, payload FROM trash").fetchall():
+                    rid = r["id"]
+                    if rid in purge_trash:
+                        continue
                     try:
                         payload = json.loads(r["payload"])
+                        if self._rekey_enc_fields(payload, old_key, new_key):
+                            new_trash_updates.append((json.dumps(payload, ensure_ascii=False), rid))
                     except Exception:
-                        continue
-                    if self._rekey_enc_fields(payload, old_key, new_key):
-                        new_trash_updates.append((json.dumps(payload, ensure_ascii=False), r["id"]))
+                        corrupted.append(("trash", rid, "回收站快照里的密文解不开"))
+
+                # 关键一步：只要有一行解不开，整批取消，库里一行也不改。
+                # 否则旧密钥随新密钥写盘而销毁，那几行就永久变成死密文，而用户还以为改密成功了。
+                if corrupted:
+                    raise CorruptedVaultRows(corrupted)
+
+                # 用户确认过的坏行，到这里才真正删掉（删除和后续更新同属一次写盘）
+                for rid in purge_attach:
+                    con.execute("DELETE FROM attachments WHERE id=?", (rid,))
+                for rid in purge_trash:
+                    con.execute("DELETE FROM trash WHERE id=?", (rid,))
+                for rid in purge_hist:
+                    con.execute("DELETE FROM password_history WHERE id=?", (rid,))
 
                 for pw_new, totp_new, cf_new, aid in new_acc_updates:
                     con.execute(

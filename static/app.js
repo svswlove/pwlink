@@ -6841,6 +6841,51 @@ function openSettingsModal(initialTab = "sec") {
       if (saveBtn) saveBtn.disabled = true;
       if (errEl) errEl.textContent = "正在重新加密…";
       const r = await api("/api/change_master", payload);
+      const restoreForm = () => restoreMasterForm({ old, nw, nw2, quick, hint, mode: pwMode, groups: payload.pw_groups, ...wordsNote });
+      if (r.corrupted && r.corrupted.length) {
+        // 有解不开的坏数据：后端已整批回滚，库一行没改。让用户选「删掉再改」或「先不改」。
+        // 静默跳过的后果是那几条带着旧钥匙的密文永久锁死，所以这里必须停下来问一句。
+        _modalCancelCb = null;
+        closeModal();
+        openSettingsModal("sec");
+        restoreForm();
+        const tableName = { attachments: "附件", trash: "回收站记录", password_history: "历史密码" };
+        const rows = r.corrupted
+          .map(c => `<li>${escapeHtml(tableName[c.table] || c.table)} #${c.id}：${escapeHtml(c.reason || "")}</li>`)
+          .join("");
+        openModal("有数据解不开，本次没有改动", `
+          <p class="muted small" style="margin:0 0 10px;line-height:1.6">库里有 ${r.corrupted.length} 条数据用现在的钥匙打不开。跳过它们直接改密会让这几条永久失效，所以这次整批取消，库里一行都没动。</p>
+          <ul class="muted small" style="margin:0 0 10px;line-height:1.7">${rows}</ul>
+          <p class="muted small" style="margin:0;line-height:1.6">它们本来就已经读不出来了。点「删掉后继续」会先清掉它们再改密；拿不准就先不改，库保持原样。</p>
+        `, async () => {
+          const purge = {};
+          for (const c of r.corrupted) {
+            (purge[c.table] = purge[c.table] || []).push(c.id);
+          }
+          const r2 = await api("/api/change_master", { ...payload, purge_corrupted: purge });
+          if (r2.error) {
+            _modalCancelCb = null;
+            closeModal();
+            openSettingsModal("sec");
+            restoreForm();
+            toast(r2.error, "error", 4200);
+            return;
+          }
+          state.status = await api("/api/status");
+          _modalCancelCb = null;
+          closeModal();
+          toast(nw ? `主密码已更新（重新加密 ${r2.reencrypted || 0} 条密码）` : "设置已更新", "success", 4200);
+        }, {
+          saveText: "删掉后继续",
+          dangerSave: true,
+          cancelText: "先不改",
+          onCancel: () => {
+            openSettingsModal("sec");
+            restoreForm();
+          },
+        });
+        return;
+      }
       if (r.error) {
         // 失败就退回设置页并回填刚填的内容：否则输错一次当前主密码就得从头再输一遍
         _modalCancelCb = null;

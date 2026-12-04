@@ -18,6 +18,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pwgraph.android.core.breach.BreachBucket
+import com.pwgraph.android.core.breach.addFailed
 import com.pwgraph.android.core.breach.absorbBucket
 import com.pwgraph.android.core.breach.BREACH_CONCURRENCY
 import com.pwgraph.android.core.breach.BREACH_STATUS_CANCELLED
@@ -72,9 +73,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
@@ -713,19 +712,38 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         breachState = BreachScanState(scanId = scanId, status = BREACH_STATUS_RUNNING, total = accounts.size)
         breachJob = viewModelScope.launch {
             try {
-                val pairs = withContext(Dispatchers.IO) {
-                    accounts.mapNotNull { a ->
-                        repo.revealPassword(a.id)?.takeIf { it.isNotEmpty() }?.let { a.id to it }
+                // 解密失败的账号也算「没查成」，不能 mapNotNull 一滤了之——
+                // 否则它们既不算命中也不算失败，界面上会凭空少几个人。
+                val (pairs, failedIds) = withContext(Dispatchers.IO) {
+                    val ok = mutableListOf<Pair<Long, String>>()
+                    val bad = mutableListOf<Long>()
+                    for (a in accounts) {
+                        val pw = runCatching { repo.revealPassword(a.id) }.getOrNull()
+                        when {
+                            pw == null -> bad.add(a.id)
+                            pw.isNotEmpty() -> ok.add(a.id to pw)
+                        }
                     }
+                    ok to bad
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    if (breachState.scanId != scanId) return@withContext
+                    breachState = breachState.addFailed(failedIds)
                 }
                 if (pairs.isEmpty()) {
-                    breachState = BreachScanState()
-                    showToast("没有可检测的密码", isError = true)
+                    withContext(Dispatchers.Main.immediate) {
+                        if (breachState.scanId == scanId) {
+                            breachState = breachState.copy(status = BREACH_STATUS_DONE)
+                        }
+                    }
                     return@launch
                 }
                 val buckets = buildBuckets(groupPasswords(pairs))
-                breachState = breachState.copy(total = pairs.size, totalGroups = buckets.size)
-                val mutex = Mutex()
+                withContext(Dispatchers.Main.immediate) {
+                    if (breachState.scanId == scanId) {
+                        breachState = breachState.copy(total = pairs.size, totalGroups = buckets.size)
+                    }
+                }
                 val sem = Semaphore(BREACH_CONCURRENCY)
                 coroutineScope {
                     buckets.map { bucket ->
@@ -738,8 +756,10 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                             } finally {
                                 sem.release()
                             }
-                            mutex.withLock {
-                                if (breachState.scanId != scanId) return@async
+                            // 状态一律回主线程改：Compose 的 mutableState 本来就该在主线程写，
+                            // 而且主线程写 + scanId 守卫才是取消与重开之间唯一干净的串行点。
+                            withContext(Dispatchers.Main.immediate) {
+                                if (breachState.scanId != scanId) return@withContext
                                 breachState = absorbBucket(breachState, bucket, found)
                             }
                         }
@@ -751,11 +771,8 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             } catch (e: CancellationException) {
-                withContext(NonCancellable + Dispatchers.Main.immediate) {
-                    if (breachState.scanId == scanId) {
-                        breachState = breachState.copy(status = BREACH_STATUS_CANCELLED)
-                    }
-                }
+                // 不在这里改状态：状态只由 cancelBreachScan 写。
+                // 否则上一轮晚到的取消回调会把刚开的新一轮打成「已取消」。
                 throw e
             } catch (e: Exception) {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
@@ -944,7 +961,9 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         touchActivity()
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { repo.restoreTrash(id) }
+                val newId = withContext(Dispatchers.IO) { repo.restoreTrash(id) }
+                // 回滚时仓储返回 -1；不检查就会把「没恢复成」报成「已恢复」
+                if (newId <= 0L) throw IllegalStateException("恢复失败，库未改动")
                 reloadAllUnlockedData()
                 refreshTrash()
                 refreshSyncHistory()

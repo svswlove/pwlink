@@ -65,6 +65,16 @@ import java.time.temporal.ChronoUnit
 import java.util.Base64
 import kotlin.math.roundToInt
 
+/**
+ * 换钥匙时发现解不开的密文行。
+ *
+ * 这类错误必须 Fail-Closed：整批回滚、一行不改，把清单交给上层由用户决定。
+ * 静默跳过是最坏的做法——库换成了新钥匙，那几行还带着旧钥匙的密文，从此永久打不开。
+ */
+class CorruptedVaultRowsException(
+    val rows: List<Triple<String, Long, String>>,
+) : IllegalStateException("有 ${rows.size} 条已损坏的数据解不开，已取消本次改密")
+
 class VaultRepository(
     private val dbFile: File,
     private val sqlEngine: SqlEngine,
@@ -1098,6 +1108,8 @@ class VaultRepository(
                 }
             }
 
+            val corrupted = ArrayList<Triple<String, Long, String>>()
+
             val histUpdates = ArrayList<Pair<Long, String>>()
             for (r in histRows) {
                 val hid = r.getLong("id")
@@ -1107,6 +1119,8 @@ class VaultRepository(
                     val reEnc = VaultCrypto.encryptField(newKey, plain)
                     if (reEnc != null) histUpdates.add(hid to reEnc)
                 } catch (_: Exception) {
+                    // 解不开就是不参与重封，但绝不能默默放过：整批会因它而取消
+                    corrupted.add(Triple("password_history", hid, "历史密码密文解不开"))
                 }
             }
 
@@ -1114,8 +1128,13 @@ class VaultRepository(
             // 回收站恢复出来的密码/2FA/自定义字段全是解不开的旧密文（数据看似还在，其实已废）。
             val attachUpdates = ArrayList<Pair<Long, ByteArray>>()
             for (r in s.query("SELECT id, data_enc FROM attachments")) {
-                val blob = r.getBlob("data_enc") ?: continue
-                if (blob.size <= 12) continue
+                val atid = r.getLong("id")
+                val blob = r.getBlob("data_enc")
+                // 合法密文至少是 12 字节 nonce + 16 字节认证标签；不足的肯定是坏数据
+                if (blob == null || blob.size < 28) {
+                    corrupted.add(Triple("attachments", atid, "附件密文长度不对"))
+                    continue
+                }
                 try {
                     val plain = VaultCrypto.decryptAesGcm(
                         oldKey,
@@ -1127,13 +1146,15 @@ class VaultRepository(
                     val out = ByteArray(nonce.size + ct.size)
                     System.arraycopy(nonce, 0, out, 0, nonce.size)
                     System.arraycopy(ct, 0, out, nonce.size, ct.size)
-                    attachUpdates.add(r.getLong("id") to out)
+                    attachUpdates.add(atid to out)
                 } catch (_: Exception) {
+                    corrupted.add(Triple("attachments", atid, "附件密文解不开"))
                 }
             }
 
             val trashUpdates = ArrayList<Pair<Long, String>>()
             for (r in s.query("SELECT id, payload FROM trash")) {
+                val tid = r.getLong("id")
                 try {
                     val flag = booleanArrayOf(false)
                     val next = rekeyEncFields(
@@ -1142,9 +1163,16 @@ class VaultRepository(
                         newKey,
                         flag,
                     )
-                    if (flag[0]) trashUpdates.add(r.getLong("id") to next.toString())
+                    if (flag[0]) trashUpdates.add(tid to next.toString())
                 } catch (_: Exception) {
+                    corrupted.add(Triple("trash", tid, "回收站快照里的密文解不开"))
                 }
+            }
+
+            // 关键一步：只要有一行解不开，整批取消，库里一行也不改。
+            // 否则旧密钥随新密钥落盘而销毁，那几行就永久变成死密文，而用户还以为改密成功了。
+            if (corrupted.isNotEmpty()) {
+                throw CorruptedVaultRowsException(corrupted)
             }
 
             s.beginTransaction()
@@ -1461,6 +1489,8 @@ class VaultRepository(
             }
             val c1 = s.execute("DELETE FROM password_history WHERE account_id=?", listOf(accountId))
             val c2 = s.execute("DELETE FROM links WHERE account_id=?", listOf(accountId))
+            // 附件不进回收站：跟账号一起硬删，否则会变成永远打不开的孤儿行
+            s.execute("DELETE FROM attachments WHERE account_id=?", listOf(accountId))
             val c3 = s.execute("DELETE FROM accounts WHERE id=?", listOf(accountId))
             if (c1 + c2 + c3 > 0) {
                 writeTombstone(s, "account", uid)
@@ -1669,6 +1699,7 @@ class VaultRepository(
                 "identity" -> restoreIdentityCon(s, payload)
                 else -> throw IllegalArgumentException("未知的回收站类型")
             }
+            if (newId <= 0L) throw IllegalStateException("恢复失败：没能写入新记录")
             s.execute("DELETE FROM trash WHERE id=?", listOf(trashId))
             bumpRevisionCon(s)
         }
