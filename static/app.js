@@ -2214,6 +2214,70 @@ function breachSectionHtml() {
   </div>`;
 }
 
+/* ---------------- 回收站 ---------------- */
+/* 设计初心：删账号是手滑代价最大的操作，所以后端采用「删除时先快照、再真删」，
+   回收站只是本机一份可恢复的备份；这里负责把它摆到人能看到、能点的地方。 */
+async function openTrashPanel() {
+  let payload;
+  try {
+    payload = await api("/api/trash");
+  } catch (e) {
+    return toast("读不到回收站，请刷新页面重试", "error", 4000);
+  }
+  if (payload && payload.error) return toast(payload.error, "error", 4000);
+  const items = payload.items || [];
+  const rows = items.length
+    ? items.map(it => `
+      <div class="cred-row" style="padding:6px 0">
+        <div class="cred-label"><span>${escapeHtml(it.label || "（无名称）")}</span></div>
+        <div class="cred-val">
+          <span class="muted small">${it.entity === "account" ? "账号" : "身份"} · ${escapeHtml(String(it.deleted_at || "").replace("T", " ").slice(0, 16))}</span>
+          <button type="button" class="sm" data-trash-restore="${it.id}">恢复</button>
+          <button type="button" class="sm ghost" data-trash-purge="${it.id}">彻底删除</button>
+        </div>
+      </div>`).join("")
+    : `<p class="muted small" style="padding:8px 0">回收站是空的。</p>`;
+
+  openModal("回收站", `
+    <p class="muted small">删掉的账号与身份先放在这里，最多保留最近 200 条。恢复会把密码历史和绑定关系一起带回来。</p>
+    <div class="note-box" style="max-height:320px;overflow:auto;margin:10px 0">${rows}</div>
+    ${items.length ? `<div class="audit-items-row"><button type="button" class="sm ghost" data-trash-purge-all>清空回收站</button></div>` : ""}
+  `, closeModal, { saveText: "关闭" });
+
+  const box = $("#modal-body");
+  box.querySelectorAll("[data-trash-restore]").forEach(b => {
+    b.onclick = async () => {
+      const res = await api("/api/trash/restore", { id: Number(b.dataset.trashRestore) });
+      if (res && res.error) return toast(res.error, "error", 4200);
+      toast(res.links ? `已恢复，带回 ${res.links} 条绑定` : "已恢复", "success", 3400);
+      await loadData();
+      broadcastSync("reload");
+      openTrashPanel();
+    };
+  });
+  box.querySelectorAll("[data-trash-purge]").forEach(b => {
+    b.onclick = async () => {
+      const ok = await confirmDialog("彻底删除", "删掉之后就真的找不回来了，确定吗？", "彻底删除");
+      if (!ok) { openTrashPanel(); return; }
+      const res = await api("/api/trash/purge", { id: Number(b.dataset.trashPurge) });
+      if (res && res.error) return toast(res.error, "error", 4000);
+      toast("已彻底删除", "success", 2600);
+      openTrashPanel();
+    };
+  });
+  const purgeAll = box.querySelector("[data-trash-purge-all]");
+  if (purgeAll) {
+    purgeAll.onclick = async () => {
+      const ok = await confirmDialog("清空回收站", "回收站里的条目会被永久删除，且无法恢复。", "清空");
+      if (!ok) { openTrashPanel(); return; }
+      const res = await api("/api/trash/purge", {});
+      if (res && res.error) return toast(res.error, "error", 4000);
+      toast(`已清空 ${res.purged} 条`, "success", 3000);
+      openTrashPanel();
+    };
+  }
+}
+
 const NATIVE_EMAIL_HOSTS = [
   { domains: ["@gmail.com", "@googlemail.com"], keywords: ["谷歌", "google", "gmail"] },
   { domains: ["@163.com", "@126.com", "@yeah.net"], keywords: ["网易", "163", "126", "yeah"] },
@@ -4479,6 +4543,7 @@ function bindAccountDetailEvents(el, a) {
               </div>
               <div class="history-item-ops">
                 <button type="button" class="icon-btn" data-copy-hist="${escapeAttr(val)}" data-copy-kind="${kind}" title="复制">${ICONS.copy}</button>
+                ${kind === "password" ? `<button type="button" class="icon-btn" data-rollback-hist="${it.id}" title="把密码退回成这一条">↺</button>` : ""}
                 <button type="button" class="icon-btn" data-del-hist="${it.id}" title="删除此条历史">${ICONS.trash}</button>
               </div>
             </div>`;
@@ -4497,6 +4562,26 @@ function bindAccountDetailEvents(el, a) {
             const acc = state.accounts.find(x => x.id === a.id);
             if (acc) acc.history_count = list.length;
             toast("已删除历史记录", "success", 1600);
+          };
+        });
+        wrap.querySelectorAll("[data-rollback-hist]").forEach(b => {
+          b.onclick = async () => {
+            const hid = Number(b.dataset.rollbackHist);
+            const ok = await confirmDialog(
+              "退回这条密码",
+              "当前密码会先存进历史，所以这一步也能再退回来。确定把这串旧密码设回当前密码吗？",
+              "退回"
+            );
+            if (!ok) return;
+            const res = await api("/api/history_rollback", { account_id: a.id, history_id: hid });
+            if (res && res.error) return toast(res.error, "error", 4200);
+            const r2 = await api("/api/history?id=" + a.id);
+            list = r2.history || [];
+            renderHistoryItems(list);
+            const acc = state.accounts.find(x => x.id === a.id);
+            if (acc) acc.history_count = list.length;
+            toast("已退回，当前密码已换成这一条", "success", 3600);
+            await loadData();
           };
         });
       };
@@ -6291,6 +6376,13 @@ function openSettingsModal(initialTab = "sec") {
           </div>
         </div>
         <div class="cred-row">
+          <div class="cred-label"><span>回收站（已删除的条目）</span></div>
+          <div class="cred-val">
+            <span class="muted small">删掉的账号与身份先放这里，可随时恢复或彻底清除</span>
+            <button type="button" class="sm" id="s-trash-btn">查看回收站</button>
+          </div>
+        </div>
+        <div class="cred-row">
           <div class="cred-label"><span>查看旧库文件的钥匙时间</span></div>
           <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
             <span class="muted small">手上有多个旧备份时，比对它们的「钥匙时间」，就知道该翻出哪一把 U 盘密钥。不需要密码。</span>
@@ -6796,6 +6888,8 @@ function openSettingsModal(initialTab = "sec") {
       }
     }, { saveText: `导入 ${preview.total} 条` });
   };
+
+  $("#s-trash-btn", body).onclick = () => openTrashPanel();
 
   // 手动云盘目录同步（Google Drive 桌面版 / OneDrive / 本地文件夹）
   const syncInput = $("#s-sync-dir", body);

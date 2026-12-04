@@ -584,6 +584,14 @@ class VaultRepository:
               acked_at TEXT,
               PRIMARY KEY(entity_type, entity_uid)
             );
+            CREATE TABLE IF NOT EXISTS trash(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              entity TEXT NOT NULL,
+              entity_uid TEXT,
+              label TEXT,
+              payload TEXT NOT NULL,
+              deleted_at TEXT NOT NULL
+            );
             """
         )
         # 墓碑表本身不算「同步标识变更」，但它被创建时也要落盘一次
@@ -1811,15 +1819,6 @@ class VaultRepository:
         except sqlite3.Error:
             pass
 
-    def delete_account(self, account_id: int):
-        with self.connect() as con:
-            c1 = con.execute("DELETE FROM password_history WHERE account_id=?", (account_id,)).rowcount
-            c2 = con.execute("DELETE FROM links WHERE account_id=?", (account_id,)).rowcount
-            c3 = con.execute("DELETE FROM accounts WHERE id=?", (account_id,)).rowcount
-            if c1 or c2 or c3:
-                self._bump_revision_con(con)
-        self._best_effort_wal_truncate()
-
     def save_identity(self, body: dict) -> int:
         iid = body.get("id")
         kind = (body.get("kind") or "email").strip()
@@ -1853,13 +1852,235 @@ class VaultRepository:
             self._bump_revision_con(con)
         return int(iid)
 
-    def delete_identity(self, identity_id: int):
+    # ---------- 回收站 ----------
+    # 设计：删账号/身份时先把整条快照（含密码历史与绑定关系）写进 trash 表，再做原来的真删。
+    # 这样同步语义完全不变（删就是删，另一端不会因为「表里还在」把条目推回来），
+    # 回收站只是本机一份可恢复的备份；跨端同步来的删除也会在删的那一端进回收站。
+
+    TRASH_LIMIT = 200
+
+    def _snapshot_account_con(self, con: sqlite3.Connection, account_id: int) -> dict | None:
+        row = con.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if row is None:
+            return None
+        history = [dict(r) for r in con.execute(
+            "SELECT password_enc, changed_at FROM password_history WHERE account_id=? ORDER BY id",
+            (account_id,),
+        )]
+        links = [dict(r) for r in con.execute(
+            "SELECT l.relation, l.identity_uid, i.uid AS ident_uid "
+            "FROM links l LEFT JOIN identities i ON i.id = l.identity_id "
+            "WHERE l.account_id=?",
+            (account_id,),
+        )]
+        for link in links:
+            # uid 回填是写盘时才做的，删得早的时候外键列可能还是空，用父表 uid 兜底
+            if not link.get("identity_uid"):
+                link["identity_uid"] = link.get("ident_uid") or ""
+        return {"account": dict(row), "history": history, "links": links}
+
+    def _snapshot_identity_con(self, con: sqlite3.Connection, identity_id: int) -> dict | None:
+        row = con.execute("SELECT * FROM identities WHERE id=?", (identity_id,)).fetchone()
+        if row is None:
+            return None
+        links = [dict(r) for r in con.execute(
+            "SELECT l.relation, l.account_uid, a.uid AS acc_uid "
+            "FROM links l LEFT JOIN accounts a ON a.id = l.account_id "
+            "WHERE l.identity_id=?",
+            (identity_id,),
+        )]
+        for link in links:
+            if not link.get("account_uid"):
+                link["account_uid"] = link.get("acc_uid") or ""
+        return {"identity": dict(row), "links": links}
+
+    def _push_trash_con(self, con: sqlite3.Connection, entity: str, entity_uid: str,
+                        label: str, payload: dict) -> None:
+        con.execute(
+            "INSERT INTO trash(entity, entity_uid, label, payload, deleted_at) VALUES(?,?,?,?,?)",
+            (entity, entity_uid or "", label or "", json.dumps(payload, ensure_ascii=False), self._now_iso()),
+        )
+        # 回收站只留最近 N 条，超出的按先进先出清掉（否则库会越删越大）
+        overflow = con.execute("SELECT COUNT(*) FROM trash").fetchone()[0] - self.TRASH_LIMIT
+        if overflow > 0:
+            con.execute(
+                "DELETE FROM trash WHERE id IN (SELECT id FROM trash ORDER BY id LIMIT ?)",
+                (overflow,),
+            )
+
+    def delete_account(self, account_id: int):
+        """删除账号：先把整条快照放进回收站，再做原来的真删。"""
         with self.connect() as con:
+            snapshot = self._snapshot_account_con(con, account_id)
+            if snapshot is None:
+                return
+            self._push_trash_con(
+                con, "account",
+                str(snapshot["account"].get("uid") or ""),
+                str(snapshot["account"].get("platform") or ""),
+                snapshot,
+            )
+            c1 = con.execute("DELETE FROM password_history WHERE account_id=?", (account_id,)).rowcount
+            c2 = con.execute("DELETE FROM links WHERE account_id=?", (account_id,)).rowcount
+            c3 = con.execute("DELETE FROM accounts WHERE id=?", (account_id,)).rowcount
+            if c1 or c2 or c3:
+                self._bump_revision_con(con)
+        self._best_effort_wal_truncate()
+
+    def list_trash(self) -> list[dict]:
+        """回收站列表：只给摘要，不回传 payload（里面是整条密文与历史）。"""
+        with self.connect() as con:
+            rows = con.execute(
+                "SELECT id, entity, entity_uid, label, deleted_at FROM trash ORDER BY id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def restore_trash(self, trash_id: int) -> dict:
+        """把一条回收站记录恢复成正式条目。
+
+        能恢复多少算多少：身份节点可能已经被单独删掉，那一部分绑定就跳过；
+        原 uid 已存在（另一端已经恢复或重建过）时直接拒绝，不让同一账号变成两份。
+        """
+        with self.connect() as con:
+            row = con.execute("SELECT * FROM trash WHERE id=?", (trash_id,)).fetchone()
+            if row is None:
+                raise ValueError("回收站里没有这条记录")
+            entity = row["entity"]
+            payload = json.loads(row["payload"])
+            if entity == "account":
+                acc = dict(payload.get("account") or {})
+                if not acc:
+                    raise ValueError("这条快照已损坏，无法恢复")
+                uid = str(acc.get("uid") or "")
+                if uid and con.execute("SELECT 1 FROM accounts WHERE uid=?", (uid,)).fetchone():
+                    raise ValueError("这个账号已经恢复过，或已在另一端重建，不用再恢复")
+                cols = [k for k in acc.keys() if k != "id"]
+                placeholders = ",".join("?" for _ in cols)
+                cur = con.execute(
+                    f"INSERT INTO accounts({','.join(cols)}) VALUES({placeholders})",
+                    tuple(acc.get(k) for k in cols),
+                )
+                new_id = int(cur.lastrowid)
+                if not uid:
+                    con.execute("UPDATE accounts SET uid=? WHERE id=?", (self._new_uid(), new_id))
+                for item in payload.get("history") or []:
+                    con.execute(
+                        "INSERT INTO password_history(account_id, account_uid, password_enc, changed_at) "
+                        "VALUES(?,?,?,?)",
+                        (new_id, uid or None, item.get("password_enc"), item.get("changed_at")),
+                    )
+                relinked = 0
+                for link in payload.get("links") or []:
+                    identity_uid = str(link.get("identity_uid") or "")
+                    if not identity_uid:
+                        continue
+                    ident = con.execute(
+                        "SELECT id FROM identities WHERE uid=?", (identity_uid,)
+                    ).fetchone()
+                    if ident is None:
+                        continue
+                    con.execute(
+                        "INSERT OR IGNORE INTO links(account_id, identity_id, relation) VALUES(?,?,?)",
+                        (new_id, ident["id"], link.get("relation") or "bound"),
+                    )
+                    relinked += 1
+                con.execute("DELETE FROM trash WHERE id=?", (trash_id,))
+                self._bump_revision_con(con)
+                return {"entity": "account", "id": new_id, "links": relinked}
+            if entity == "identity":
+                ident_raw = dict(payload.get("identity") or {})
+                if not ident_raw:
+                    raise ValueError("这条快照已损坏，无法恢复")
+                uid = str(ident_raw.get("uid") or "")
+                if uid and con.execute("SELECT 1 FROM identities WHERE uid=?", (uid,)).fetchone():
+                    raise ValueError("这个身份已经恢复过，不用再恢复")
+                cols = [k for k in ident_raw.keys() if k != "id"]
+                placeholders = ",".join("?" for _ in cols)
+                cur = con.execute(
+                    f"INSERT INTO identities({','.join(cols)}) VALUES({placeholders})",
+                    tuple(ident_raw.get(k) for k in cols),
+                )
+                new_id = int(cur.lastrowid)
+                if not uid:
+                    con.execute("UPDATE identities SET uid=? WHERE id=?", (self._new_uid(), new_id))
+                relinked = 0
+                for link in payload.get("links") or []:
+                    account_uid = str(link.get("account_uid") or "")
+                    if not account_uid:
+                        continue
+                    acc = con.execute(
+                        "SELECT id FROM accounts WHERE uid=?", (account_uid,)
+                    ).fetchone()
+                    if acc is None:
+                        continue
+                    con.execute(
+                        "INSERT OR IGNORE INTO links(account_id, identity_id, relation) VALUES(?,?,?)",
+                        (acc["id"], new_id, link.get("relation") or "bound"),
+                    )
+                    relinked += 1
+                con.execute("DELETE FROM trash WHERE id=?", (trash_id,))
+                self._bump_revision_con(con)
+                return {"entity": "identity", "id": new_id, "links": relinked}
+            raise ValueError("未知的回收站类型")
+
+    def purge_trash(self, trash_id: int | None = None) -> int:
+        """彻底删除回收站里的条目；传 None 则清空。回收站不参与同步，所以不动 revision。"""
+        with self.connect() as con:
+            if trash_id is None:
+                count = con.execute("DELETE FROM trash").rowcount
+            else:
+                count = con.execute("DELETE FROM trash WHERE id=?", (trash_id,)).rowcount
+        return int(count)
+
+    def delete_identity(self, identity_id: int):
+        """删除身份：同样先快照进回收站，再真删。"""
+        with self.connect() as con:
+            snapshot = self._snapshot_identity_con(con, identity_id)
+            if snapshot is None:
+                return
+            self._push_trash_con(
+                con, "identity",
+                str(snapshot["identity"].get("uid") or ""),
+                str(snapshot["identity"].get("value") or ""),
+                snapshot,
+            )
             c1 = con.execute("DELETE FROM links WHERE identity_id=?", (identity_id,)).rowcount
             c2 = con.execute("DELETE FROM identities WHERE id=?", (identity_id,)).rowcount
             if c1 or c2:
                 self._bump_revision_con(con)
         self._best_effort_wal_truncate()
+
+    def rollback_password_history(self, account_id: int, history_id: int) -> dict:
+        """把某条历史密码退回成当前密码。
+
+        回滚前先把当前密码写进历史，所以这一步本身也可逆；目标那条历史用完即删，
+        避免同一串密码在列表里同时出现两份。
+        """
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT id, password_enc FROM password_history WHERE id=? AND account_id=?",
+                (history_id, account_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("找不到这条历史记录")
+            acc = con.execute("SELECT password_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if acc is None:
+                raise ValueError("账号不存在")
+            current = acc["password_enc"]
+            now = self._now_iso()
+            if current:
+                con.execute(
+                    "INSERT INTO password_history(account_id, password_enc, changed_at) VALUES(?,?,?)",
+                    (account_id, current, now),
+                )
+            con.execute(
+                "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
+                (row["password_enc"], now, account_id),
+            )
+            con.execute("DELETE FROM password_history WHERE id=?", (history_id,))
+            self._bump_revision_con(con)
+        self._best_effort_wal_truncate()
+        return {"account_id": account_id}
 
     def link(self, account_id: int, identity_id: int, relation: str = "bound"):
         with self.connect() as con:

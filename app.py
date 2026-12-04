@@ -1544,6 +1544,11 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             return self._json(BREACH.snapshot())
 
+        if path == "/api/trash":
+            if self._require_key() is None:
+                return
+            return self._json({"items": REPO.list_trash()})
+
         if path == "/api/graph":
             key = self._require_key()
             if key is None:
@@ -2863,6 +2868,20 @@ class Handler(SimpleHTTPRequestHandler):
             REPO.unlink(aid, iid)
             return self._json({"ok": True})
 
+        if path == "/api/history_rollback":
+            if self._require_key() is None:
+                return
+            try:
+                aid = int(body.get("account_id"))
+                hid = int(body.get("history_id"))
+            except (TypeError, ValueError):
+                return self._json({"error": "参数不完整"}, 400)
+            try:
+                REPO.rollback_password_history(aid, hid)
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({"ok": True})
+
         if path == "/api/history_delete":
             if self._require_key() is None:
                 return
@@ -2942,6 +2961,32 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError as exc:
                 return self._json({"error": str(exc)}, 400)
             return self._json({"ok": True, **stats})
+
+        if path == "/api/trash/restore":
+            if self._require_key() is None:
+                return
+            try:
+                trash_id = int(body.get("id"))
+            except (TypeError, ValueError):
+                return self._json({"error": "缺少回收站条目 id"}, 400)
+            try:
+                result = REPO.restore_trash(trash_id)
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
+            return self._json({"ok": True, **result})
+
+        if path == "/api/trash/purge":
+            if self._require_key() is None:
+                return
+            raw_id = body.get("id")
+            if raw_id is None:
+                count = REPO.purge_trash()
+            else:
+                try:
+                    count = REPO.purge_trash(int(raw_id))
+                except (TypeError, ValueError):
+                    return self._json({"error": "id 无效"}, 400)
+            return self._json({"ok": True, "purged": count})
 
         if path == "/api/import_file/preview":
             if self._require_key() is None:
