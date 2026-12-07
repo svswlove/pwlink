@@ -101,7 +101,7 @@ def _host_of(url: str) -> str:
 def _text_of(payload: bytes | str) -> str:
     """统一解码：优先 UTF-8（含 BOM），失败退回 GBK（中文 Windows 导出常见）。"""
     if isinstance(payload, str):
-        return payload
+        return payload.lstrip("\ufeff")
     if payload.startswith(b"\xef\xbb\xbf"):
         return payload.decode("utf-8-sig", errors="replace")
     try:
@@ -192,14 +192,18 @@ def parse_bitwarden(text: str) -> ParseResult:
             category=folders.get(str(raw.get("folderId")), ""),
             totp=totp,
         )
-        # Bitwarden 的自定义字段一并带过来（文本类）
+        # Bitwarden 的自定义字段一并带过来（文本与隐藏类）
         for fld in raw.get("fields") or []:
             if not isinstance(fld, dict):
                 continue
             label = _clean(fld.get("name"))
             value = _clean(fld.get("value"))
             if label and value:
-                item.custom_fields.append({"label": label, "value": value, "secret": False})
+                item.custom_fields.append({
+                    "label": label,
+                    "value": value,
+                    "secret": fld.get("type") == 1,
+                })
         result.items.append(item)
     return result
 

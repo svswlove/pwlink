@@ -1,9 +1,5 @@
 // 职责：逻辑快照的双向转换——把本机库读成「只含合并需要的东西」的 JSON，也把远端快照读回来。
-// 设计初心：快照里带明文密码（只在 TLS 隧道内存里走），但字段口径必须与桌面 sync_protocol.py
-//          一字不差：空值是空串不是 null、指纹是 sha256 前 16 位、字段顺序固定。
-//          差一点，两端的摘要就永远对不上。
 // 数据源与口径：与桌面 view_to_snapshot / view_from_snapshot 对齐。
-// 上下游调用关系：被 SyncClient（上传/校验）与 SyncApply（算落盘摘要）使用。
 
 package com.pwgraph.android.core.sync
 
@@ -12,95 +8,147 @@ import com.pwgraph.android.core.storage.SqlSession
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.add
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonArray
 
 object SyncSnapshot {
 
     const val PROTOCOL_VERSION = 1
 
-    private val ACCOUNT_TEXT = listOf("platform", "username", "url", "category", "note", "pinned",
-        "created_at", "updated_at")
     private val IDENTITY_TEXT = listOf("kind", "value", "label", "ownership", "owner_note", "note",
         "created_at", "updated_at")
-    private val SECRETS = listOf("password", "totp", "custom_fields")
 
-    /** 从一份已解锁的 session 读成快照。密文字段解成明文——只在本机内存里存在。 */
-    fun buildFrom(session: SqlSession, key: ByteArray): JsonObject {
+    /** 从已解锁 session 单遍构建快照 + 逻辑视图，避免同一轮同步重复全库解密。 */
+    fun buildWithView(session: SqlSession, key: ByteArray): Pair<JsonObject, LogicalView> {
+        fun meta(name: String): String =
+            session.queryOne("SELECT value FROM meta WHERE key=?", listOf(name))
+                ?.getStringOrNull("value") ?: ""
+
+        val vaultId = meta("vault_id")
+        val keyEpoch = meta("key_epoch")
+        val keyId = meta("key_id")
+        val vaultRev = meta("vault_rev").toIntOrNull() ?: 0
+        val view = LogicalView(vaultId, keyEpoch, keyId, vaultRev)
+
         val accounts = buildJsonArray {
             for (r in session.query("SELECT * FROM accounts ORDER BY id")) {
+                val uid = r.getStringOrNull("uid") ?: ""
+                val platform = r.getStringOrNull("platform") ?: ""
+                val username = r.getStringOrNull("username") ?: ""
+                val url = r.getStringOrNull("url") ?: ""
+                val category = r.getStringOrNull("category") ?: ""
+                val note = r.getStringOrNull("note") ?: ""
+                val pinned = r.getStringOrNull("pinned") ?: ""
+                val pw = decrypt(key, r.getStringOrNull("password_enc"))
+                val totp = decrypt(key, r.getStringOrNull("totp_enc"))
+                val cf = decrypt(key, r.getStringOrNull("custom_fields_enc"))
+
+                view.accounts.add(LogicalAccount(
+                    uid = uid, platform = platform, username = username,
+                    url = url, category = category, note = note, pinned = pinned,
+                    password_fp = SyncProtocol.fieldFp(pw),
+                    totp_fp = SyncProtocol.fieldFp(totp),
+                    custom_fields_fp = SyncProtocol.fieldFp(cf),
+                ))
                 add(buildJsonObject {
-                    put("uid", r.getStringOrNull("uid") ?: "")
-                    for (f in ACCOUNT_TEXT) put(f, r.getStringOrNull(f) ?: "")
-                    put("password", decrypt(session, key, r.getStringOrNull("password_enc")))
-                    put("totp", decrypt(session, key, r.getStringOrNull("totp_enc")))
-                    put("custom_fields", decrypt(session, key, r.getStringOrNull("custom_fields_enc")))
+                    put("uid", uid)
+                    put("platform", platform)
+                    put("username", username)
+                    put("url", url)
+                    put("category", category)
+                    put("note", note)
+                    put("pinned", pinned)
+                    put("created_at", r.getStringOrNull("created_at") ?: "")
+                    put("updated_at", r.getStringOrNull("updated_at") ?: "")
+                    put("password", pw)
+                    put("totp", totp)
+                    put("custom_fields", cf)
                 })
             }
         }
         val identities = buildJsonArray {
             for (r in session.query("SELECT * FROM identities ORDER BY id")) {
+                val uid = r.getStringOrNull("uid") ?: ""
+                val kind = r.getStringOrNull("kind") ?: ""
+                val value = r.getStringOrNull("value") ?: ""
+                val label = r.getStringOrNull("label") ?: ""
+                val ownership = r.getStringOrNull("ownership") ?: ""
+                val ownerNote = r.getStringOrNull("owner_note") ?: ""
+                val note = r.getStringOrNull("note") ?: ""
+
+                view.identities.add(LogicalIdentity(
+                    uid = uid, kind = kind, value = value, label = label,
+                    ownership = ownership, owner_note = ownerNote, note = note,
+                ))
                 add(buildJsonObject {
-                    put("uid", r.getStringOrNull("uid") ?: "")
+                    put("uid", uid)
                     for (f in IDENTITY_TEXT) put(f, r.getStringOrNull(f) ?: "")
                 })
             }
         }
         val links = buildJsonArray {
             for (r in session.query("SELECT * FROM links")) {
+                val uid = r.getStringOrNull("uid") ?: ""
+                val aid = r.getStringOrNull("account_uid") ?: ""
+                val iid = r.getStringOrNull("identity_uid") ?: ""
+                val rel = r.getStringOrNull("relation") ?: "bound"
+                view.links.add(LogicalLink(uid, aid, iid, rel))
                 add(buildJsonObject {
-                    put("uid", r.getStringOrNull("uid") ?: "")
-                    put("account_uid", r.getStringOrNull("account_uid") ?: "")
-                    put("identity_uid", r.getStringOrNull("identity_uid") ?: "")
-                    put("relation", r.getStringOrNull("relation") ?: "bound")
+                    put("uid", uid)
+                    put("account_uid", aid)
+                    put("identity_uid", iid)
+                    put("relation", rel)
                 })
             }
         }
         val categories = buildJsonArray {
             for (r in session.query("SELECT * FROM categories")) {
+                val uid = r.getStringOrNull("uid") ?: ""
+                val name = r.getStringOrNull("name") ?: ""
+                val sortOrder = r.getStringOrNull("sort_order") ?: ""
+                view.categories.add(LogicalCategory(uid, name, sortOrder))
                 add(buildJsonObject {
-                    put("uid", r.getStringOrNull("uid") ?: "")
-                    put("name", r.getStringOrNull("name") ?: "")
-                    put("sort_order", r.getStringOrNull("sort_order")?.toString() ?: "")
+                    put("uid", uid)
+                    put("name", name)
+                    put("sort_order", sortOrder)
                 })
             }
         }
         val history = buildJsonArray {
             for (r in session.query("SELECT * FROM password_history ORDER BY id")) {
+                val uid = r.getStringOrNull("uid") ?: ""
+                val aid = r.getStringOrNull("account_uid") ?: ""
+                val pw = decrypt(key, r.getStringOrNull("password_enc"))
+                view.history.add(LogicalHistory(uid, aid, SyncProtocol.fieldFp(pw)))
                 add(buildJsonObject {
-                    put("uid", r.getStringOrNull("uid") ?: "")
-                    put("account_uid", r.getStringOrNull("account_uid") ?: "")
+                    put("uid", uid)
+                    put("account_uid", aid)
                     put("changed_at", r.getStringOrNull("changed_at") ?: "")
-                    put("password", decrypt(session, key, r.getStringOrNull("password_enc")))
+                    put("password", pw)
                 })
             }
         }
 
-        fun meta(name: String): String =
-            session.queryOne("SELECT value FROM meta WHERE key=?", listOf(name))
-                ?.getStringOrNull("value") ?: ""
-
-        return buildJsonObject {
+        val snapshot = buildJsonObject {
             put("protocol_version", PROTOCOL_VERSION)
-            put("vault_id", meta("vault_id"))
-            put("key_epoch", meta("key_epoch"))
-            put("key_id", meta("key_id"))
-            put("vault_rev", meta("vault_rev").toIntOrNull() ?: 0)
+            put("vault_id", vaultId)
+            put("key_epoch", keyEpoch)
+            put("key_id", keyId)
+            put("vault_rev", vaultRev)
             put("accounts", accounts)
             put("identities", identities)
             put("links", links)
             put("categories", categories)
             put("history", history)
         }
+        return snapshot to view
     }
 
-    /** 把快照读成逻辑视图（只用于算摘要与核对，不回写）。 */
+    fun buildFrom(session: SqlSession, key: ByteArray): JsonObject =
+        buildWithView(session, key).first
+
     fun toLogicalView(snapshot: JsonObject): LogicalView {
         val view = LogicalView(
             vaultId = snapshot.str("vault_id"),
@@ -148,12 +196,12 @@ object SyncSnapshot {
 
     fun digestOf(snapshot: JsonObject): String = SyncProtocol.logicalDigest(toLogicalView(snapshot))
 
-    private fun decrypt(session: SqlSession, key: ByteArray, blob: String?): String {
+    private fun decrypt(key: ByteArray, blob: String?): String {
         if (blob.isNullOrEmpty()) return ""
         return try {
             VaultCrypto.decryptField(key, blob)
-        } catch (_: Exception) {
-            ""
+        } catch (e: Exception) {
+            throw SyncRemoteException("decrypt_failed", "本地密文损坏，拒绝生成不完整同步快照：${e.message}")
         }
     }
 
@@ -164,7 +212,6 @@ object SyncSnapshot {
         (this[name] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
 }
 
-/** 下发通知里那几个必须核对的字段。 */
 data class SyncPlanMeta(
     val targetSyncId: String,
     val baseSyncId: String,
@@ -174,13 +221,17 @@ data class SyncPlanMeta(
     val size: Int,
 ) {
     companion object {
-        fun from(json: JsonObject): SyncPlanMeta = SyncPlanMeta(
-            targetSyncId = (json["target_sync_id"] as? JsonPrimitive)?.content ?: "",
-            baseSyncId = (json["base_sync_id"] as? JsonPrimitive)?.content ?: "",
-            containerSha256 = (json["container_sha256"] as? JsonPrimitive)?.content ?: "",
-            expectedDigest = (json["expected_digest"] as? JsonPrimitive)?.content ?: "",
-            requirePeerRekey = (json["require_peer_rekey"] as? JsonPrimitive)?.content == "true",
-            size = (json["size"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0,
-        )
+        fun from(json: JsonObject): SyncPlanMeta {
+            val rekeyPrim = json["require_peer_rekey"] as? JsonPrimitive
+            val rekey = rekeyPrim?.booleanOrNull ?: (rekeyPrim?.content == "true")
+            return SyncPlanMeta(
+                targetSyncId = (json["target_sync_id"] as? JsonPrimitive)?.content ?: "",
+                baseSyncId = (json["base_sync_id"] as? JsonPrimitive)?.content ?: "",
+                containerSha256 = (json["container_sha256"] as? JsonPrimitive)?.content ?: "",
+                expectedDigest = (json["expected_digest"] as? JsonPrimitive)?.content ?: "",
+                requirePeerRekey = rekey,
+                size = (json["size"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0,
+            )
+        }
     }
 }

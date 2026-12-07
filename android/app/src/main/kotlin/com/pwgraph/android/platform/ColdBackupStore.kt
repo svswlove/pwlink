@@ -62,13 +62,18 @@ class ColdBackupStore(
         } ?: throw IllegalStateException("无法写入目标文件（请重新选择保存位置）")
     }
 
-    fun readBytesFromUri(uri: Uri): ByteArray {
+    fun readBytesFromUri(uri: Uri, maxBytes: Int = Int.MAX_VALUE): ByteArray {
         context.contentResolver.openInputStream(uri)?.use { input ->
             val buf = ByteArrayOutputStream()
             val tmp = ByteArray(8192)
+            var total = 0L
             while (true) {
                 val n = input.read(tmp)
                 if (n <= 0) break
+                total += n
+                if (total > maxBytes.toLong()) {
+                    throw IllegalArgumentException("所选文件过大（超出上限 ${maxBytes / 1024} KB）")
+                }
                 buf.write(tmp, 0, n)
             }
             return buf.toByteArray()
@@ -101,12 +106,13 @@ class ColdBackupStore(
         val tmp = File(parent, "vault_import_${VaultCrypto.randomHex(6)}.swap")
         repo.closeVault()                          // 改名前必须先放掉文件句柄
         try {
-            tmp.writeBytes(bytes)
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                fos.fd.sync()
+            }
             if (!tmp.renameTo(vaultFile)) {
-                vaultFile.delete()
-                if (!tmp.renameTo(vaultFile)) {
-                    tmp.copyTo(vaultFile, overwrite = true)
-                }
+                tmp.copyTo(vaultFile, overwrite = true)
             }
         } finally {
             if (tmp.exists()) tmp.delete()
@@ -155,7 +161,19 @@ class ColdBackupStore(
         if (target.exists()) {
             target = File(historyDir, "$prefix-$stamp-${VaultCrypto.randomHex(2)}.db")
         }
-        target.writeBytes(blob)
+        val tmp = File(historyDir, "${target.name}.tmp")
+        try {
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(blob)
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
         val entries = historyDir.listFiles()
             ?.filter { it.isFile && it.name.endsWith(".db") }
             ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })

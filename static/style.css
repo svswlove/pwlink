@@ -497,6 +497,7 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   display: grid;
   gap: 3px;
 }
+.sb-foot-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 2px; }
 
 /* 中央工作区 */
 .workspace {
@@ -765,12 +766,7 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   #app:has(#detail:not([hidden])) .acc-chips { display: none; }
 }
 
-/* 模式 B：分类卡片网格 */
-.card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  gap: 14px;
-}
+/* 模式 B：分组卡片（已由 .matrix-board 替代旧卡片网格与 Treemap） */
 .acc-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -785,37 +781,6 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
 .acc-card.sel { border-color: var(--primary); background: var(--bg-active); }
 .acc-card-head { display: flex; align-items: center; gap: 10px; }
 .acc-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 4px; border-top: 1px dashed var(--border); }
-
-/* 模式 C：Treemap 矩阵 */
-.tm-wrap {
-  position: relative;
-  width: 100%;
-  height: calc(100vh - 150px);
-  min-height: 400px;
-}
-.tm-cell { position: absolute; padding: 4px; cursor: pointer; }
-.tm-body {
-  width: 100%;
-  height: 100%;
-  background: var(--bg-surface);
-  border: 1.5px solid var(--c);
-  border-radius: 12px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  overflow: hidden;
-  box-shadow: var(--shadow-sm);
-  transition: transform .12s, box-shadow .12s;
-}
-.tm-cell:hover .tm-body { transform: scale(0.99); box-shadow: var(--shadow-md); }
-.tm-name { font-weight: 700; font-size: 14.5px; color: var(--text); max-width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tm-count { font-size: 22px; font-weight: 800; color: var(--c); line-height: 1.1; }
-.tm-cell.md .tm-name { font-size: 12.5px; }
-.tm-cell.md .tm-count { font-size: 17px; }
-.tm-cell.sm .tm-name { font-size: 11px; }
-.tm-cell.sm .tm-count { font-size: 13.5px; }
 
 /* ---------------- 关系图谱 ---------------- */
 /* 背景（径向聚光 + 世界空间点阵）全部由 Canvas 自绘：这里只留底色兜底，
@@ -1606,7 +1571,7 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
 .pend-row input[type="checkbox"] { flex: none; width: 15px; height: 15px; accent-color: var(--primary); }
 .pend-main { font-weight: 600; font-size: 13px; flex: none; }
 .pend-sub { flex: 1 1 auto; margin-left: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pend-all { position: sticky; top: -1px; z-index: 1; background: var(--bg); border-style: dashed; }
+.pend-all { position: sticky; top: -1px; z-index: 1; background: var(--bg-surface); border-style: dashed; }
 .pend-all .pend-main { font-weight: 600; color: var(--muted); }
 @media (max-width: 720px) {
   .vf-head-side { width: 100%; justify-content: space-between; }
@@ -1720,14 +1685,25 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   background: var(--primary-soft);
   border-color: transparent;
 }
-.sb-cat-item {
+.sb-cat-row {
   position: relative;
-  gap: 7px;
-  padding-right: 6px;
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
 }
-.sb-cat-item[draggable="true"] { cursor: grab; }
-.sb-cat-item[draggable="true"]:active { cursor: grabbing; }
-.sb-cat-item .cat-grip {
+.sb-cat-row:hover { background: var(--bg-hover); }
+.sb-cat-row.active { background: var(--bg-active); }
+.sb-cat-row[draggable="true"] { cursor: grab; }
+.sb-cat-row[draggable="true"]:active { cursor: grabbing; }
+.sb-cat-item {
+  flex: 1;
+  min-width: 0;
+  gap: 7px;
+  padding-right: 4px;
+}
+.sb-cat-row .sb-cat-item:hover { background: transparent; }
+.sb-cat-row.active .sb-cat-item { background: transparent; color: var(--primary); font-weight: 600; }
+.sb-cat-row .cat-grip {
   width: 12px;
   height: 14px;
   display: inline-flex;
@@ -1739,14 +1715,15 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   margin-left: -4px;
   transition: opacity .12s;
 }
-.sb-cat-item:hover .cat-grip { opacity: 0.72; }
-.sb-cat-item .cat-more-btn {
+.sb-cat-row:hover .cat-grip { opacity: 0.72; }
+.sb-cat-row .cat-more-btn {
   border: none;
   background: transparent;
   color: var(--muted);
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   padding: 0;
+  margin-right: 4px;
   border-radius: 5px;
   font-size: 13px;
   line-height: 1;
@@ -1754,23 +1731,23 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   flex-shrink: 0;
   transition: opacity .12s, background .12s, color .12s;
 }
-.sb-cat-item:hover .cat-more-btn,
-.sb-cat-item:focus-within .cat-more-btn,
-.sb-cat-item.active .cat-more-btn { opacity: 0.75; }
-.sb-cat-item .cat-more-btn:hover {
+.sb-cat-row:hover .cat-more-btn,
+.sb-cat-row:focus-within .cat-more-btn,
+.sb-cat-row.active .cat-more-btn { opacity: 0.75; }
+.sb-cat-row .cat-more-btn:hover {
   opacity: 1;
   background: var(--bg-subtle);
   color: var(--text);
 }
-.sb-cat-item.dragging {
+.sb-cat-row.dragging {
   opacity: 0.45;
   background: var(--bg-subtle);
 }
-.sb-cat-item.drag-over-top {
+.sb-cat-row.drag-over-top {
   box-shadow: inset 0 2px 0 var(--primary);
   background: var(--primary-soft);
 }
-.sb-cat-item.drag-over-bottom {
+.sb-cat-row.drag-over-bottom {
   box-shadow: inset 0 -2px 0 var(--primary);
   background: var(--primary-soft);
 }
@@ -2348,21 +2325,21 @@ button.pw-eye:hover { background: var(--bg-subtle); color: var(--text); }
   border-top: 1px solid var(--border);
   background: var(--bg-surface);
 }
-/* 高危区块：红边红底，与普通备份在视觉上完全隔开 */
+/* 高危区块：适配明暗主题的危险色描边与底色 */
 .fold.fold-danger {
-  border-color: #f3c2c2;
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--border));
 }
 .fold.fold-danger > summary.fold-head {
-  background: #fff7f7;
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg-surface));
 }
 .fold.fold-danger > summary.fold-head:hover {
-  background: #ffefef;
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg-surface));
 }
 .fold.fold-danger[open] > summary.fold-head {
-  border-bottom: 1px solid #f3c2c2;
+  border-bottom: 1px solid color-mix(in srgb, var(--danger) 36%, var(--border));
 }
 .fold.fold-danger .fold-title {
-  color: #b42318;
+  color: var(--danger);
 }
 
 /* 导入来源三选一：等宽单行，选中态用主色描边 */

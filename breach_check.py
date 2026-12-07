@@ -266,42 +266,36 @@ class BreachScanSession:
 
     def _run(self, buckets: dict, generation: int, cancel_event: threading.Event) -> None:
         items = list(buckets.items())
-        cursor = 0
-        in_flight: list[tuple[threading.Thread, dict]] = []
+        next_idx = 0
+        idx_lock = threading.Lock()
+        low, high = self._jitter
 
-        def worker(prefix: str, entries, out: dict):
-            if not self._alive(generation, cancel_event):
-                out["skipped"] = True
-                return
-            out["data"] = self._query(prefix, self._timeout)
+        def worker():
+            nonlocal next_idx
+            while True:
+                if not self._alive(generation, cancel_event):
+                    return
+                with idx_lock:
+                    if next_idx >= len(items):
+                        return
+                    prefix, entries = items[next_idx]
+                    next_idx += 1
+                data = self._query(prefix, self._timeout)
+                if not self._alive(generation, cancel_event):
+                    return
+                self._absorb({"prefix": prefix, "entries": entries, "data": data}, generation)
+                if high > 0 and self._alive(generation, cancel_event):
+                    cancel_event.wait(random.uniform(low, high))
 
         try:
-            while cursor < len(items) or in_flight:
-                while cursor < len(items) and len(in_flight) < self._concurrency:
-                    if not self._alive(generation, cancel_event):
-                        raise _Cancelled()
-                    prefix, entries = items[cursor]
-                    cursor += 1
-                    slot: dict = {"prefix": prefix, "entries": entries}
-                    thread = threading.Thread(
-                        target=worker, args=(prefix, entries, slot), daemon=True
-                    )
-                    thread.start()
-                    in_flight.append((thread, slot))
-
-                if not in_flight:
-                    break
-                thread, slot = in_flight.pop(0)
-                thread.join()
-                if not self._alive(generation, cancel_event):
-                    raise _Cancelled()
-                self._absorb(slot, generation)
-
-                low, high = self._jitter
-                if high > 0:
-                    time.sleep(random.uniform(low, high))
-        except _Cancelled:
-            pass
+            workers = [
+                threading.Thread(target=worker, daemon=True)
+                for _ in range(min(self._concurrency, max(1, len(items))))
+            ]
+            for t in workers:
+                t.start()
+            for t in workers:
+                t.join()
         finally:
             with self._lock:
                 if generation == self._generation:
@@ -309,7 +303,7 @@ class BreachScanSession:
                         self._state["status"] = (
                             STATUS_CANCELLED if cancel_event.is_set() else STATUS_DONE
                         )
-                    self._state["finished_at"] = time.time()
+                        self._state["finished_at"] = time.time()
 
     def _absorb(self, slot: dict, generation: int) -> None:
         """把一次前缀查询的结果并进状态。data 为 None 表示这一桶没查成。"""

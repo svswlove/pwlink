@@ -3,15 +3,6 @@
 """
 职责：pwgraph 电脑端的同步服务——局域网 HTTPS 监听、配对、解锁握手、四条路由分支、
       两阶段提交闭环，以及会话级的访问控制。
-设计初心：同步服务是这台机器上唯一主动对外开的口子，所以三条规矩写死在代码里：
-          ① 只在用户主动打开同步窗口时监听，空闲五分钟自己关；
-          ② 只收私网地址（含回环，给 USB+ADB 端口转发留路），公网来源在 accept 层就丢；
-          ③ 一条连接一把钥匙，并发连接直接 409，认证连错五次当场停服并换配对码。
-          把这些做成「默认行为」而不是「配置项」，是因为一旦可配，迟早会被配错。
-数据源与口径：库里的一切走 VaultRepository 的内存库；端侧状态走 SyncStateStore；
-              上行明文只在本进程内存里存活，绝不落盘、不写日志。
-上下游调用关系：被 app.py（打开同步窗口）与 sync_client_sim.py（模拟手机）调用；
-                落地写库交给 sync_apply.py 的 stage_apply / commit_staged，不自己拼 SQL。
 """
 from __future__ import annotations
 
@@ -23,14 +14,11 @@ import json
 import os
 import secrets
 import socket
-import sqlite3
 import ssl
 import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import security
 import sync_apply
@@ -40,27 +28,20 @@ import sync_merge
 import sync_protocol as proto
 import sync_tls
 from sync_protocol import ProtocolError
-from vault_db import _PWV1_MAGIC, VaultRepository
+from vault_db import VaultRepository
 
 MODE_PAIRING = "pairing"
 MODE_SYNC = "sync"
 
-MAX_BODY = 32 * 1024 * 1024      # 一份逻辑快照最多 32MB，够几千条账号
+MAX_BODY = 32 * 1024 * 1024
 MAX_FAILURES = 5
 DEFAULT_IDLE = 300.0
-# 单条连接的空闲读超时：单会话设计下，一条挂着不动的 keep-alive 会永久占住唯一会话位，
-# 后面对端只能收到 409 busy。测试会把这个值调小来验证回收。
 SOCKET_IDLE_TIMEOUT = 60.0
-# 会话位的等待宽限：对端一请求一连接时，上一条连接的收尾可能晚几毫秒，
-# 硬等 0 会误判成并发连接（真机/CI 上表现为偶发 409 busy）。
 SESSION_ACQUIRE_GRACE = 2.0
 _TLS_HANDSHAKE_TIMEOUT = 15.0
 
-# 固定高位端口：端口一变，手机的 adb reverse 映射与旧地址全部作废。
-# 从 47821 起撞上别的程序就往后顺延，全被占才交给系统随机分配。
 DEFAULT_PORT = 47821
 _PORT_SCAN = 20
-# 等裁决的阶段不该被「空闲 5 分钟」误杀：人还在看，只是没在操作。
 _HOLD_STAGES = frozenset({
     "waiting_conflicts", "waiting_decision", "resolved_waiting_phone", "waiting_ack",
 })
@@ -87,65 +68,16 @@ def is_private_ip(host: str) -> bool:
 
 
 def local_ipv4_addresses() -> list[str]:
-    """列出本机可用于配对的私网 IPv4：剔除回环、未指定与 169.254 这类自分配地址。
-
-    顺序跟着 sync_mdns 走：物理网卡地址在前，虚拟网卡 / VPN 地址在后。
-    手机拿到二维码后是直接拿第一条地址去连的（安卓端 qr.ips.firstOrNull），
-    把 tun 地址排在前面会让配对必然失败。
-    """
-    ordered = list(sync_mdns._local_ipv4())
+    """列出本机可用于配对的私网 IPv4（物理网卡优先，复用 sync_mdns._local_ipv4）。"""
     out: list[str] = []
-    for addr in ordered:
+    for addr in sync_mdns._local_ipv4():
         try:
             ip = ipaddress.ip_address(addr)
         except ValueError:
             continue
-        if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
-            continue
-        if ip.is_private and addr not in out:
-            out.append(addr)
-    if out:
-        return out
-
-    found: set[str] = set()
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            found.add(info[4][0])
-    except OSError:
-        pass
-    try:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            probe.connect(("8.8.8.8", 80))   # UDP 不发包，只为让系统选出出口地址
-            found.add(probe.getsockname()[0])
-        finally:
-            probe.close()
-    except OSError:
-        pass
-
-    for addr in sorted(found):
-        try:
-            ip = ipaddress.ip_address(addr)
-        except ValueError:
-            continue
-        if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
-            continue
-        if ip.is_private:
+        if ip.is_private and not (ip.is_loopback or ip.is_unspecified or ip.is_link_local) and addr not in out:
             out.append(addr)
     return out
-
-
-def _view_from_container_bytes(raw: bytes, key: bytes, label: str):
-    """把一份库容器字节读成视图：用于读基线快照。"""
-    header_meta, nonce, ct = VaultRepository._parse_pwv1_bytes(raw)
-    sqlite_bytes = AESGCM(key).decrypt(nonce, ct, _PWV1_MAGIC)
-    con = sqlite3.connect(":memory:")
-    try:
-        con.deserialize(VaultRepository._normalize_sqlite_bytes(sqlite_bytes))
-        con.row_factory = sqlite3.Row
-        return sync_merge.read_view_con(con, key, label)
-    finally:
-        con.close()
 
 
 # ---------------------------------------------------------------------------
@@ -162,16 +94,8 @@ class _SyncHTTPServer(ThreadingHTTPServer):
         super().__init__(addr, handler)
 
     def get_request(self):
-        """accept + 来源白名单 + TLS 握手，三道都在进入 HTTP 之前做完。
-
-        被拒绝的连接直接抛 OSError 交回 BaseServer：不能在这里写 while 循环重试，
-        否则一旦拒掉一个连接就会阻塞在 accept 上，shutdown() 永远等不到循环退出。
-        """
+        """只做 accept + 来源白名单；TLS 握手放到工作线程，防止慢客户端卡死 accept 循环。"""
         sock, addr = self.socket.accept()
-        try:
-            sock.settimeout(_TLS_HANDSHAKE_TIMEOUT)
-        except OSError:
-            pass
         if not is_private_ip(addr[0]):
             self.sync_app.note_failure("rejected_ip", addr[0])
             try:
@@ -179,44 +103,45 @@ class _SyncHTTPServer(ThreadingHTTPServer):
             except OSError:
                 pass
             raise OSError(f"non-private source rejected: {addr[0]}")
-        try:
-            tls_sock = self.ssl_ctx.wrap_socket(sock, server_side=True)
-        except (ssl.SSLError, OSError) as exc:
-            self.sync_app.note_failure("tls", f"{addr[0]}: {exc}")
-            try:
-                sock.close()
-            except OSError:
-                pass
-            raise OSError(f"tls handshake failed: {exc}") from exc
-        tls_sock.settimeout(SOCKET_IDLE_TIMEOUT)   # 单会话设计下，空闲长连接必须死：否则一条祽掉的 keep-alive
-        # 会永久占着唯一会话位，后面对端永远收到 409 busy（真机上手机被系统杀掉就是这个场景）
-        return tls_sock, addr
-
-    def process_request(self, request, client_address):
-        if not self.sync_app.begin_session(wait_seconds=SESSION_ACQUIRE_GRACE):
-            try:
-                request.sendall(b"HTTP/1.1 409 Conflict\r\nContent-Length: 11\r\n"
-                                b"Connection: close\r\n\r\nserver busy")
-            except OSError:
-                pass
-            self.shutdown_request(request)
-            return
-        super().process_request(request, client_address)
+        return sock, addr
 
     def process_request_thread(self, request, client_address):
         try:
-            super().process_request_thread(request, client_address)
+            request.settimeout(_TLS_HANDSHAKE_TIMEOUT)
+        except OSError:
+            pass
+        try:
+            tls_sock = self.ssl_ctx.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError) as exc:
+            self.sync_app.note_failure("tls", f"{client_address[0]}: {exc}")
+            self.shutdown_request(request)
+            return
+
+        if not self.sync_app.begin_session(wait_seconds=SESSION_ACQUIRE_GRACE):
+            try:
+                tls_sock.sendall(b"HTTP/1.1 409 Conflict\r\nContent-Length: 11\r\n"
+                                 b"Connection: close\r\n\r\nserver busy")
+            except OSError:
+                pass
+            self.shutdown_request(tls_sock)
+            return
+
+        try:
+            tls_sock.settimeout(SOCKET_IDLE_TIMEOUT)
+            super().process_request_thread(tls_sock, client_address)
         finally:
             self.sync_app.end_session()
 
 
 _STATUS_FOR_CODE = {
     "invalid_pair_token": 401,
+    "auth_failed": 401,
     "not_paired": 409,
     "locked": 423,
     "no_session": 409,
     "busy": 409,
     "unresolved": 409,
+    "pair_in_progress": 409,
     "bad_choice": 400,
     "unsupported_choice": 400,
     "unsupported_conflict": 400,
@@ -230,7 +155,7 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "pwgraph-sync/1"
     sys_version = ""
 
-    def log_message(self, fmt, *args):   # 同步服务不往控制台刷连接日志
+    def log_message(self, fmt, *args):
         pass
 
     @property
@@ -251,27 +176,26 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                self._send_json({"error": "bad_length"}, 400)
+                self._send_response_bytes(400, "application/json; charset=utf-8", b'{"error":"bad_length"}')
                 return
             if length < 0 or length > MAX_BODY:
-                self._send_json({"error": "body_too_large"}, 413)
+                self._send_response_bytes(413, "application/json; charset=utf-8", b'{"error":"body_too_large"}')
                 return
             raw = self.rfile.read(length) if length else b""
             if raw:
                 try:
                     body = json.loads(raw.decode("utf-8"))
                 except Exception:
-                    self._send_json({"error": "bad_json"}, 400)
+                    self._send_response_bytes(400, "application/json; charset=utf-8", b'{"error":"bad_json"}')
                     return
                 if not isinstance(body, dict):
-                    self._send_json({"error": "bad_json"}, 400)
+                    self._send_response_bytes(400, "application/json; charset=utf-8", b'{"error":"bad_json"}')
                     return
 
         try:
             status, payload = app.route(method, self.path, body, self.connection)
         except ProtocolError as exc:
-            self._send_json({"error": exc.code, "message": str(exc)},
-                            _STATUS_FOR_CODE.get(exc.code, 400))
+            self._send_json({"error": exc.code, "message": str(exc)}, _STATUS_FOR_CODE.get(exc.code, 400))
             return
         except sync_apply.DigestMismatch as exc:
             self._send_json({"error": "digest_mismatch", "message": str(exc)}, 409)
@@ -279,32 +203,24 @@ class _Handler(BaseHTTPRequestHandler):
         except sync_apply.PlanNotReady as exc:
             self._send_json({"error": "not_ready", "message": str(exc)}, 409)
             return
-        except Exception as exc:  # 兜底：不让异常把服务打挂，但把原文告诉调用方
+        except Exception as exc:
             app.note_failure("internal", repr(exc))
             self._send_json({"error": "internal", "message": str(exc),
                              "trace": traceback.format_exc(limit=3)}, 500)
             return
 
         if isinstance(payload, (bytes, bytearray)):
-            self._send_bytes(bytes(payload))
+            self._send_response_bytes(status, "application/octet-stream", bytes(payload))
         else:
             self._send_json(payload, status)
 
     def _send_json(self, obj, status: int = 200):
         blob = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(blob)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        try:
-            self.wfile.write(blob)
-        except OSError:
-            pass
+        self._send_response_bytes(status, "application/json; charset=utf-8", blob)
 
-    def _send_bytes(self, blob: bytes):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
+    def _send_response_bytes(self, status: int, content_type: str, blob: bytes):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(blob)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -349,7 +265,6 @@ class SyncServer:
         self._sess: dict | None = None
         self._lock = threading.RLock()
 
-        # 给界面看的状态机：阶段 + 失败原因 + 空闲截止时间
         self._stage = "idle"
         self._stage_detail = ""
         self._ui_choices: dict = {}
@@ -365,14 +280,33 @@ class SyncServer:
     def idle_deadline(self) -> float:
         return self._last_activity + self._idle_timeout
 
+    def _vault_summary(self) -> dict | None:
+        """只读 meta 与 COUNT(*)，避免界面每秒轮询 console_state 时全库解密。"""
+        with self._vault._io_lock:
+            key = getattr(self._vault, "_key", None)
+            con = getattr(self._vault, "_mem_con", None)
+            if key is None or con is None:
+                return None
+
+            def meta(k: str) -> str:
+                row = con.execute("SELECT value FROM meta WHERE key=?", (k,)).fetchone()
+                return (row[0] or "") if row else ""
+
+            return {
+                "vault_id": meta("vault_id"),
+                "key_epoch": meta("key_epoch"),
+                "accounts": int(con.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]),
+                "identities": int(con.execute("SELECT COUNT(*) FROM identities").fetchone()[0]),
+                "categories": int(con.execute("SELECT COUNT(*) FROM categories").fetchone()[0]),
+            }
+
     def console_state(self) -> dict:
-        """一次性把界面要的东西全给出来：不存会话状态在页面里，刷新也能回来。"""
         with self._lock:
-            view = None
+            summary = None
             try:
-                view = self._local_view()
+                summary = self._vault_summary()
             except Exception:
-                view = None
+                summary = None
             pairing = None
             if self._pair:
                 pairing = {
@@ -397,12 +331,12 @@ class SyncServer:
                 "decision": decision,
                 "conflicts": conflicts,
                 "ui_choices": dict(self._ui_choices),
-                "unlocked": view is not None,
-                "vault_id": (view.vault_id if view else ""),
-                "key_epoch": (view.key_epoch if view else ""),
-                "accounts": len(view.accounts) if view else 0,
-                "identities": len(view.identities) if view else 0,
-                "categories": len(view.categories) if view else 0,
+                "unlocked": summary is not None,
+                "vault_id": (summary["vault_id"] if summary else ""),
+                "key_epoch": (summary["key_epoch"] if summary else ""),
+                "accounts": (summary["accounts"] if summary else 0),
+                "identities": (summary["identities"] if summary else 0),
+                "categories": (summary["categories"] if summary else 0),
                 "staged": self._staged_summary(),
                 "plan_stats": ((self._sess or {}).get("plan") or {}).get("stats") or {},
             }
@@ -411,7 +345,6 @@ class SyncServer:
             return state
 
     def submit_resolutions(self, choices: dict) -> bool:
-        """电脑端 UI 把裁决结果交进来；手机端轮询到它会自己去提交。"""
         with self._lock:
             if not self._sess or not (self._sess.get("plan") or {}).get("conflicts"):
                 return False
@@ -420,16 +353,15 @@ class SyncServer:
             return True
 
     def submit_decision(self, kind: str, choice: str, password: str = "") -> dict:
-        """电脑端 UI 的世代/跨库裁决入口（与 HTTP 路径同一套逻辑）。"""
         sess = self._sess
         if not sess:
             raise ProtocolError("还没开始同步", "no_session")
         key = self._master_key()
         body = {"kind": kind, "choice": choice, "password": password}
         if kind == "generation":
-            status, payload = self._decide_generation(body, sess, key)
+            _status, payload = self._decide_generation(body, sess, key)
         elif kind == "cross_vault":
-            status, payload = self._decide_cross_vault(body, sess, key)
+            _status, payload = self._decide_cross_vault(body, sess, key)
         else:
             raise ProtocolError(f"未知的裁决类型：{kind}", "bad_choice")
         self._set_stage("decision_done", "裁决已提交，等手机上传数据")
@@ -448,6 +380,14 @@ class SyncServer:
         peer = self._store.peer()
         if mode == MODE_SYNC and not peer:
             raise ProtocolError("还没有配对过的手机，先走配对", "not_paired")
+
+        # 解除配对后回到配对模式：清理上一任配对留下的未提交暂存，防止新配对设备重放
+        if mode == MODE_PAIRING and not peer:
+            old_staged = self._store.staged_meta()
+            if old_staged:
+                if old_staged.get("path"):
+                    sync_apply.discard_staged(old_staged["path"])
+                self._store.clear_staged()
 
         self._store.ensure_tls_identity()
         ctx = sync_tls.make_server_context(
@@ -469,7 +409,6 @@ class SyncServer:
         self._thread = threading.Thread(target=httpd.serve_forever,
                                         kwargs={"poll_interval": 0.2}, daemon=True)
         self._thread.start()
-        # 同步模式下顺手广播自己：手机不必知道你现在的 IP 也能找回来（找不到就是多一条降级路）。
         if mode == MODE_SYNC:
             try:
                 self._mdns = sync_mdns.MdnsAdvertiser(self._port)
@@ -479,8 +418,19 @@ class SyncServer:
                 self._mdns = None
         self._watchdog = threading.Thread(target=self._idle_loop, daemon=True)
         self._watchdog.start()
-        return {"port": self._port, "mode": mode, "bind": self._bind,
-                "qr": self.qr_payload()}
+        return {"port": self._port, "mode": mode, "bind": self._bind, "qr": self.qr_payload()}
+
+    def _shutdown_httpd(self, httpd: _SyncHTTPServer | None):
+        if httpd is None:
+            return
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
 
     def stop(self):
         httpd = self._httpd
@@ -495,14 +445,11 @@ class SyncServer:
             self._mdns = None
         self._set_stage("idle", "")
         if httpd is not None:
-            try:
-                httpd.shutdown()
-            except Exception:
-                pass
-            try:
-                httpd.server_close()
-            except Exception:
-                pass
+            if threading.current_thread() is self._thread:
+                # 防止在 accept 线程内调用 httpd.shutdown() 自锁
+                threading.Thread(target=self._shutdown_httpd, args=(httpd,), daemon=True).start()
+            else:
+                self._shutdown_httpd(httpd)
 
     def is_running(self) -> bool:
         return self._httpd is not None
@@ -524,32 +471,17 @@ class SyncServer:
             if self._httpd is None:
                 return
             idle_for = time.time() - self._last_activity
-            if self._stage in _HOLD_STAGES:
-                # 等人做决定的阶段只看一个更宽的上限，不按「空闲」算
-                if idle_for > _HOLD_MAX:
-                    self.stop()
-                    return
-                continue
-            if idle_for > self._idle_timeout:
+            limit = _HOLD_MAX if self._stage in _HOLD_STAGES else self._idle_timeout
+            if idle_for > limit:
                 self.stop()
                 return
 
     def _resolve_port(self, requested: int) -> int:
-        """配对切同步要同端口：先试上次用的，再试固定高位端口，都被占才随机。
-
-        这一步不是「优化」而是必需品：手机记的是配对时那个端口，桌面重启换端口的话，
-        首次同步直接失联；USB 降级的 adb reverse 映射也会一起作废。
-
-        测试里另说：固定端口会让两轮测试（尤其 Python 与安卓 JVM 并行跑时）
-        互相撞车——后启的那个会连到前一个残留的监听上，证书对不上，好端端报
-        「电脑证书指纹不符」。所以测试环境用 PWGRAPH_SYNC_RANDOM_PORT 关掉固定端口偏好。
-        """
         candidates: list[int] = []
         if requested:
             candidates.append(requested)
         pinned = os.environ.get("PWGRAPH_SYNC_RANDOM_PORT", "").strip() in ("1", "true", "yes")
         if pinned:
-            # 测试里一律随机：连「上次那个端口」也不复用，避免上一轮的残留监听还在
             return candidates[0] if candidates else 0
         if self._port and self._port not in candidates:
             candidates.append(self._port)
@@ -573,7 +505,6 @@ class SyncServer:
             probe.close()
 
     def qr_payload(self) -> dict:
-        """二维码内容：手机扫这一张就能找到电脑、认出证书、拿到一次性配对码。"""
         payload = {
             "protocol_version": proto.PROTOCOL_VERSION,
             "ips": local_ipv4_addresses(),
@@ -594,12 +525,6 @@ class SyncServer:
         return secrets.token_urlsafe(24)
 
     def begin_session(self, wait_seconds: float = 0.0) -> bool:
-        """占住唯一会话位。
-
-        wait_seconds > 0 时允许短暂等待：对端「一请求一连接」时，上一条连接的收尾
-        可能比下一条连接的握手晚几毫秒，硬等 0 会把它误判成并发连接（真机上表现为
-        偶发「服务器忙」）。真并发仍会在等待窗口过后被 409 拒掉。
-        """
         if wait_seconds > 0:
             return self._gate.acquire(timeout=wait_seconds)
         return self._gate.acquire(blocking=False)
@@ -617,7 +542,6 @@ class SyncServer:
             self._last_failure = None
 
     def note_failure(self, kind: str, detail: str = ""):
-        """认证/配对失败累计到阈值就停服并换配对码：不给对面留在线爆破的窗口。"""
         with self._fail_lock:
             self._fail_count += 1
             self._last_failure = {"kind": kind, "detail": detail[:200],
@@ -633,11 +557,10 @@ class SyncServer:
                     "tripped": self._fail_count >= self._max_failures}
 
     # ------------------------------------------------------------------
-    # 进程内接口（设置界面用，不走 HTTP）
+    # 进程内接口
     # ------------------------------------------------------------------
 
     def pending_pairing(self) -> dict | None:
-        """等用户核对的配对请求；界面上要显示这 6 位数字让人对着手机核。"""
         with self._lock:
             if not self._pair:
                 return None
@@ -661,28 +584,26 @@ class SyncServer:
                 self._pair["rejected"] = True
 
     def pending_decision(self) -> dict | None:
-        """跨世代 / 跨库这类必须由用户拍板的点，界面上要能看见。"""
         with self._lock:
-            if not self._sess:
-                return None
-            return self._sess.get("decision")
+            return self._sess.get("decision") if self._sess else None
 
     # ------------------------------------------------------------------
     # 库访问
     # ------------------------------------------------------------------
 
     def _master_key(self) -> bytes:
-        key = getattr(self._vault, "_key", None)
-        con = getattr(self._vault, "_mem_con", None)
-        if key is None or con is None:
-            raise ProtocolError("电脑端密码库处于锁定状态，先解锁再同步", "locked")
-        return key
+        with self._vault._io_lock:
+            key = getattr(self._vault, "_key", None)
+            con = getattr(self._vault, "_mem_con", None)
+            if key is None or con is None:
+                raise ProtocolError("电脑端密码库处于锁定状态，先解锁再同步", "locked")
+            return key
 
     def _local_view(self):
-        key = self._master_key()
         with self._vault._io_lock:
-            con = self._vault._mem_con
-            if con is None:
+            key = getattr(self._vault, "_key", None)
+            con = getattr(self._vault, "_mem_con", None)
+            if key is None or con is None:
                 raise ProtocolError("电脑端密码库处于锁定状态", "locked")
             return sync_merge.read_view_con(con, key, "pc")
 
@@ -698,7 +619,6 @@ class SyncServer:
         return view, state
 
     def _base_view(self, sync_id: str, key: bytes):
-        """按手机自报的基线号挑基线文件；挑不到就返回 None，让上层降级为无基线对照。"""
         st = self._store.load_state()
         slot = None
         if sync_id and sync_id == st.get("last_sync_id"):
@@ -736,14 +656,11 @@ class SyncServer:
             ("POST", "/sync/pending"): self._sync_pending,
             ("GET", "/sync/container"): self._sync_container,
             ("GET", "/sync/init_container"): self._sync_init_container,
-            ("GET", "/sync/ping"): lambda body, sock: (200, {"ok": True,
-                                                             "mode": self._mode}),
+            ("GET", "/sync/ping"): lambda _b, _s: (200, {"ok": True, "mode": self._mode}),
         }
         fn = table.get((method, path))
         if fn is None:
             raise ProtocolError(f"没有这个接口：{method} {path}", "not_found")
-        if path.startswith("/sync/"):
-            return fn(body, sock)
         return fn(body, sock)
 
     # ------------------------------------------------------------------
@@ -776,6 +693,8 @@ class SyncServer:
         server_entropy = os.urandom(32)
 
         with self._lock:
+            if self._pair and self._pair.get("approved"):
+                raise ProtocolError("已有已核对的配对正在完成，请稍候", "pair_in_progress")
             self._pair = {
                 "sas": sas,
                 "phone_device_id": phone_device_id,
@@ -783,6 +702,7 @@ class SyncServer:
                 "phone_cert_sha256": proto.cert_der_sha256(phone_der),
                 "phone_entropy": phone_entropy,
                 "server_entropy": server_entropy,
+                "pair_token": token,
                 "approved": False,
                 "rejected": False,
             }
@@ -791,6 +711,7 @@ class SyncServer:
             "ok": True,
             "sas": sas,
             "pc_cert_sha256": ident["cert_sha256"],
+            "pc_cert_pem": ident["cert_pem"],
             "pc_device_id": self._store.ensure_device_id(),
             "server_entropy": server_entropy.hex(),
         }
@@ -812,22 +733,29 @@ class SyncServer:
                 raise ProtocolError("电脑端拒绝了这次配对", "rejected")
             if not pair["approved"]:
                 raise ProtocolError("电脑端还没有核对这 6 位数字", "not_approved")
+            req_dev = str(body.get("phone_device_id") or "")
+            if req_dev and req_dev != pair["phone_device_id"]:
+                raise ProtocolError("配对完成请求的设备标识不一致", "auth_failed")
 
-            key = self._master_key()   # 配对密钥用主密钥封装，所以必须解锁态
+            key = self._master_key()
             pair_key = proto.derive_pair_key(pair["phone_entropy"], pair["server_entropy"],
-                                             self._pair_token)
+                                             pair["pair_token"])
             self._store.wrap_pair_key(key, pair_key)
             self._store.set_peer(pair["phone_device_id"], pair["phone_cert_pem"])
             self._pair = None
+            # 立即使本次一次性配对码失效，堵住切同步模式前的 1s 重放窗口
+            self._pair_token = self._new_pair_token()
+        ident = self._store.ensure_tls_identity()
         self._reset_failures()
         self._set_stage("paired", "配对完成")
-        # 配对完立刻切回同步模式（同一个端口）：手机那边是无缝衔接首次同步的，
-        # 电脑还死在「等扫码」上就会直接回 wrong_mode——那一步不该让用户手动点。
         threading.Thread(target=self._switch_to_sync_after_pair, daemon=True).start()
-        return 200, {"ok": True, "pc_device_id": self._store.ensure_device_id()}
+        return 200, {
+            "ok": True,
+            "pc_device_id": self._store.ensure_device_id(),
+            "pc_cert_pem": ident["cert_pem"],
+        }
 
     def _switch_to_sync_after_pair(self):
-        """等这一轮响应发完再重启服务：不能在处理请求的同一连接里 shutdown。"""
         time.sleep(1.0)
         try:
             if self._mode != MODE_PAIRING or not self._store.peer():
@@ -835,12 +763,12 @@ class SyncServer:
             port = self._port
             self.stop()
             self.start(MODE_SYNC, port=port)
-        except Exception as exc:      # noqa: BLE001
+        except Exception as exc:
             traceback.print_exc()
             self.note_failure("mode_switch", f"配对后切同步模式失败：{exc}")
 
     # ------------------------------------------------------------------
-    # 同步：握手
+    # 同步：握手与鉴权
     # ------------------------------------------------------------------
 
     def _peer_cert_sha(self, sock) -> str:
@@ -849,13 +777,25 @@ class SyncServer:
         except Exception as exc:
             raise ProtocolError(f"拿不到手机证书：{exc}", "no_peer_cert") from exc
 
+    def _sess_or_fail(self) -> dict:
+        with self._lock:
+            if not self._sess:
+                raise ProtocolError("还没有握手，先调 /sync/hello", "no_session")
+            return self._sess
+
+    def _authed_sess(self) -> dict:
+        sess = self._sess_or_fail()
+        if not sess.get("pair_key"):
+            raise ProtocolError("还没有通过解锁验证", "auth_failed")
+        return sess
+
     def _sync_hello(self, body: dict, sock):
         if self._mode != MODE_SYNC:
             raise ProtocolError("当前不在同步模式", "wrong_mode")
         peer = self._store.peer()
         if not peer:
             raise ProtocolError("还没有配对过的手机", "not_paired")
-        self._master_key()          # 锁库直接拒绝：内存里没有解封态密钥
+        self._master_key()
 
         nonce_phone = str(body.get("nonce_phone") or "")
         if not nonce_phone:
@@ -888,12 +828,6 @@ class SyncServer:
                      "pc_cert_sha256": self._store.cert_sha256(),
                      "protocol_version": proto.PROTOCOL_VERSION}
 
-    def _sess_or_fail(self) -> dict:
-        with self._lock:
-            if not self._sess:
-                raise ProtocolError("还没有握手，先调 /sync/hello", "no_session")
-            return self._sess
-
     def _sync_auth(self, body: dict, sock):
         sess = self._sess_or_fail()
         key = self._master_key()
@@ -909,9 +843,7 @@ class SyncServer:
         phone_state = body.get("state") or {}
         if not isinstance(phone_state, dict) or not phone_state.get("vault_id"):
             raise ProtocolError("手机没有带上状态头", "bad_state")
-        
-        # MAC 里用哪一端的 vault_id：各用各的。跨库初始化时两端 vault_id 本来就不同，
-        # 「能用自己的 vault_id 算出正确 MAC」本身就是在证明「我手里有解封态密钥且能读自己的库」。
+
         expect = proto.unlock_mac(pair_key, ctx, str(phone_state.get("vault_id") or ""))
         got = str(body.get("mac") or "")
         if not got or not hmac.compare_digest(got, expect):
@@ -919,15 +851,10 @@ class SyncServer:
             raise ProtocolError("解锁验证没通过（对方锁着库或配对关系已失效）", "auth_failed")
 
         same_gen = proto.same_generation(pc_state, phone_state)
-        # 能力位硬拦：任一方有救援密钥清单、而对端不认识 kf_v2 → 宁可不让同步，
-        # 也不允许旧端把明文头里的 kf_entries 静默抹掉。
         blocked, why = proto.capability_block(pc_state, phone_state)
         if blocked:
-            # 被拦时把会话里的旧解锁凭证一并抹掉：否则同一连接上先前建立的 pair_key 会
-            # 让手机拿着旧状态继续走 /sync/upload，护栏就成了摆设。
             with self._lock:
                 sess["pair_key"] = None
-            self.note_failure("capability", why)
             raise ProtocolError(why, "peer_too_old")
         if same_gen:
             want = proto.epoch_mac(key, ctx, str(phone_state.get("vault_id") or ""),
@@ -939,7 +866,6 @@ class SyncServer:
 
         staged = self._store.staged_meta()
         route, reason = proto.route_branch(pc_state, phone_state, staged)
-        # 复用上一份暂存包时，把它的「换了钥匙」标记一并带回来
         reuse_rekey = bool(staged and staged.get("require_peer_rekey"))
         with self._lock:
             sess["pair_key"] = pair_key
@@ -975,7 +901,6 @@ class SyncServer:
                                     "phone_vault_id": phone_state.get("vault_id")}
             self._set_stage("waiting_decision", "两端不是同一个库，等电脑端三选一")
         elif route == proto.ROUTE_INIT_FROM_PC:
-            # 手机是空库：直接走「电脑库下发」，不需要用户再点一次
             with self._lock:
                 sess["intent"] = "override_pc"
             self._set_stage("receiving", "手机是空库，准备下发电脑主库")
@@ -991,10 +916,9 @@ class SyncServer:
     # ------------------------------------------------------------------
 
     def _sync_decide(self, body: dict, sock):
-        sess = self._sess_or_fail()
+        sess = self._authed_sess()
         key = self._master_key()
         kind = str(body.get("kind") or "")
-
         if kind == "generation":
             return self._decide_generation(body, sess, key)
         if kind == "cross_vault":
@@ -1002,19 +926,11 @@ class SyncServer:
         raise ProtocolError(f"未知的裁决类型：{kind}", "bad_choice")
 
     def _decide_generation(self, body: dict, sess: dict, key: bytes):
-        """跨世代裁决：把电脑库换到用户选定的那一代，并记录要不要让手机改密码。
-
-        三种情形分开处理，不能合成一条：
-        ① 选电脑且电脑世代更高——电脑什么都不用动，只要求手机改成电脑的密码；
-        ② 选手机且手机世代更高——电脑改成手机的盐与密码，完全沿用那一代，不推世代号；
-        ③ 低世代胜出或同代分叉——必须新盐 + 新 key_id + epoch = max+1，否则下一轮又判成跨代。
-        ②③ 都需要用户输入胜出方的主密码：我们手里只有密钥，没有密码，换盐必须重新派生。
-        """
         choice = str(body.get("choice") or "")
         if choice not in (proto.KEY_GEN_KEEP_PC, proto.KEY_GEN_KEEP_PHONE):
             raise ProtocolError("世代裁决只能选 pc 或 phone", "bad_choice")
 
-        view, pc_state = self._pc_state()
+        _view, pc_state = self._pc_state()
         phone_state = sess.get("phone_state") or {}
         nxt = proto.next_generation(pc_state, phone_state, choice)
         try:
@@ -1034,19 +950,18 @@ class SyncServer:
             return derived
 
         key_from_phone = False
-        # 换钥匙不会删掉密钥文件：库不记历史，它保留在原位并变成「只对旧备份有效」，
-        # 界面上用世代号与生成时间把这件事写明白，不静默丢。
-
         if pc_wins_high:
-            pass                                    # 电脑高世代胜出，钥匙不用动
+            pass
         elif phone_wins_high:
             header = phone_state.get("container") or {}
-            new_key = _proven_key(header, str(body.get("password") or ""))
+            # 防止对端容器头声明极低 kdf_n 降级本机密钥强度
+            safe_n = max(security.parse_kdf_n(header.get("kdf_n")), security.SCRYPT_N)
+            safe_header = {"salt": str(header.get("salt") or ""),
+                           "kdf_n": str(safe_n),
+                           "check": str(header.get("check") or "")}
+            new_key = _proven_key(safe_header, str(body.get("password") or ""))
             self._vault.reencrypt_all(
-                key, new_key,
-                {"salt": str(header.get("salt") or ""),
-                 "kdf_n": str(header.get("kdf_n") or ""),
-                 "check": str(header.get("check") or "")},
+                key, new_key, safe_header,
                 delete_fwrap=False,
                 key_epoch_override=nxt["key_epoch"],
                 key_id_override=nxt["key_id"])
@@ -1054,9 +969,7 @@ class SyncServer:
             key = new_key
             key_from_phone = True
         else:
-            # 低世代胜出或同代分叉：拿胜出方密码重新开一代，避免世代号倒退
-            header = ((pc_state if choice == proto.KEY_GEN_KEEP_PC else phone_state)
-                      .get("container") or {})
+            header = ((pc_state if choice == proto.KEY_GEN_KEEP_PC else phone_state).get("container") or {})
             password = str(body.get("password") or "")
             proven = _proven_key(header, password)
             if choice == proto.KEY_GEN_KEEP_PC and not hmac.compare_digest(proven, key):
@@ -1075,8 +988,8 @@ class SyncServer:
             key = new_key
             key_from_phone = (choice == proto.KEY_GEN_KEEP_PHONE)
 
-        # 只有「保留电脑密码」才需要手机侧改密码；手机胜出时电脑去追手机，手机自己不需要动
-        require_peer_rekey = (choice == proto.KEY_GEN_KEEP_PC)
+        # 只要手机不能继续用原盐/原主密钥打开下发容器（选 pc 或电脑重新生成了盐），都必须要求对端重派生
+        require_peer_rekey = (choice == proto.KEY_GEN_KEEP_PC) or (not nxt["reuse_phone_header"])
 
         with self._lock:
             sess["route"] = proto.ROUTE_MERGE
@@ -1105,7 +1018,6 @@ class SyncServer:
         with self._lock:
             sess["decision"] = None
             sess["cross_vault_choice"] = choice
-            # 跨库之后下发的库是电脑这把钥匙加密的，手机必须改认电脑主密码
             sess["require_peer_rekey"] = True
             if choice == proto.CROSS_VAULT_PC_WINS:
                 sess["route"] = proto.ROUTE_INIT_FROM_PC
@@ -1119,25 +1031,27 @@ class SyncServer:
                               else "上传手机逻辑快照")}
 
     # ------------------------------------------------------------------
-    # 同步：上传与计划
+    # 同步：上传、裁决与暂存
     # ------------------------------------------------------------------
 
     def _sync_upload(self, body: dict, sock):
-        sess = self._sess_or_fail()
-        if not sess.get("pair_key"):
-            raise ProtocolError("还没有通过解锁验证", "auth_failed")
+        sess = self._authed_sess()
         key = self._master_key()
         intent = sess.get("intent") or "merge"
-        route = sess.get("route")
+        phone_state = sess.get("phone_state") or {}
+        expected_vault = str(phone_state.get("vault_id") or "")
 
-        remote_view = proto.view_from_snapshot(body, key, "phone")
+        local_view = self._local_view()
+        remote_view = proto.view_from_snapshot(body, key, "phone", local_view=local_view)
+        if expected_vault and remote_view.vault_id != expected_vault:
+            raise ProtocolError("上行快照的 vault_id 与握手声明不一致", "bad_snapshot")
+
         with self._lock:
             sess["remote_view"] = remote_view
             sess["plan"] = None
             sess["choices"] = {}
 
-        local_view = self._local_view()
-        base_sync_id = str((sess.get("phone_state") or {}).get("last_sync_id") or "")
+        base_sync_id = str(phone_state.get("last_sync_id") or "")
 
         if intent == "override_phone":
             plan = proto.build_override_plan(local_view, remote_view,
@@ -1171,7 +1085,7 @@ class SyncServer:
         return self._finalize_plan(sess, plan)
 
     def _sync_resolve(self, body: dict, sock):
-        sess = self._sess_or_fail()
+        sess = self._authed_sess()
         plan = sess.get("plan")
         if not plan:
             raise ProtocolError("还没有生成合并计划，先上传快照", "no_plan")
@@ -1192,9 +1106,8 @@ class SyncServer:
                                       base_sync_id=base_sync_id or None,
                                       target_sync_id=None,
                                       vault_id=local2.vault_id)
-        plan2["operations"].extend(extra)
-        # 裁决会把「落败方」的值改成胜出方的值，local2 已经不等于真实库了；
-        # 而 stage_apply 校验的是真实库的摘要，所以这里必须改回来。
+        proto.merge_extra_operations(plan2, extra)
+        plan2["stats"]["operations"] = len(plan2["operations"])
         plan2["inputs_digest"]["local"] = sync_merge.logical_digest(local_view)
         with self._lock:
             sess["plan"] = plan2
@@ -1206,22 +1119,23 @@ class SyncServer:
         return self._finalize_plan(sess, plan2)
 
     def _finalize_plan(self, sess: dict, plan: dict):
-        """分配基线号 → 暂存落地 → 把容器与摘要交给手机。"""
         key = self._master_key()
         old = self._store.staged_meta()
         if old and old.get("path"):
-            sync_apply.discard_staged(old["path"])   # 上一份没送出去的暂存包作废，不留赃
+            sync_apply.discard_staged(old["path"])
         target_sync_id = self._store.next_sync_id()
         plan["target_sync_id"] = target_sync_id
-        # 把基线号写进新库的 meta：手机落盘后若在写 sync_state 前崩了，
-        # 下次开库能靠它把自己对齐回来（库外状态文件那时还停在旧值）。
         plan["meta_ops"] = {**(plan.get("meta_ops") or {}), "last_sync_id": target_sync_id}
 
         result = sync_apply.stage_apply(plan, self._db_path, key)
         staged_path = result["staged_path"]
-        with open(staged_path, "rb") as f:
-            blob = f.read()
-        sha = hashlib.sha256(blob).hexdigest()
+        sha = result.get("sha256")
+        size = result.get("size")
+        if sha is None or size is None:
+            with open(staged_path, "rb") as f:
+                blob = f.read()
+            sha = hashlib.sha256(blob).hexdigest()
+            size = len(blob)
 
         meta = {
             "plan_id": plan["plan_id"],
@@ -1233,10 +1147,6 @@ class SyncServer:
             "created_at": time.time(),
             "mode": plan.get("mode"),
             "meta_ops": plan.get("meta_ops") or {},
-            # 暂存包是「跨世代后电脑钥匙加密的」这件事必须跟着包走。
-            # 只放会话内存的话，手机中途取消、重连时按 staged 复用这条路（RESEND_STAGED）
-            # 就丢了标记，手机会拿旧主密钥去开新容器，报「这个密码打不开下发的容器」——
-            # 而正确行为应该是再问一次新密码，让用户重试。
             "require_peer_rekey": bool(sess.get("require_peer_rekey")),
         }
         self._store.set_staged(meta)
@@ -1253,7 +1163,7 @@ class SyncServer:
             "target_sync_id": target_sync_id,
             "container_sha256": sha,
             "expected_digest": plan["expected_digest"],
-            "size": len(blob),
+            "size": size,
             "base_sync_id": meta["base_sync_id"],
             "stats": plan.get("stats") or {},
             "meta_ops": plan.get("meta_ops") or {},
@@ -1265,10 +1175,7 @@ class SyncServer:
     # ------------------------------------------------------------------
 
     def _sync_container(self, body: dict, sock):
-        sess = self._sess_or_fail()
-        # 只握手不验解锁就能拉整包，等于绕开能力位护栏：这里再卡一道
-        if not sess.get("pair_key"):
-            raise ProtocolError("还没有通过解锁验证", "auth_failed")
+        self._authed_sess()
         meta = self._store.staged_meta()
         if not meta:
             raise ProtocolError("电脑上没有待下发的暂存包", "no_staged")
@@ -1279,16 +1186,13 @@ class SyncServer:
             return 200, f.read()
 
     def _sync_init_container(self, body: dict, sock):
-        sess = self._sess_or_fail()
-        if not sess.get("pair_key"):
-            raise ProtocolError("还没有通过解锁验证", "auth_failed")
+        sess = self._authed_sess()
         if sess.get("intent") != "override_pc":
             raise ProtocolError("当前不是「电脑覆盖手机」的初始化流程", "wrong_mode")
         if not os.path.isfile(self._db_path):
             raise ProtocolError("电脑上的库文件不存在", "no_db")
         with open(self._db_path, "rb") as f:
             blob = f.read()
-        # 手机空库初始化也是两阶段：先把「手机吃下这一包」登记成待确认，收到回执才立基线。
         view, _ = self._pc_state()
         digest = proto.digest_of(view)
         target = self._store.next_sync_id()
@@ -1316,7 +1220,7 @@ class SyncServer:
                  "require_peer_rekey")}
 
     def _sync_ack(self, body: dict, sock):
-        sess = self._sess_or_fail()
+        sess = self._authed_sess()
         key = self._master_key()
         meta = self._store.staged_meta()
         if not meta:
@@ -1326,24 +1230,22 @@ class SyncServer:
         if target != meta.get("target_sync_id"):
             raise ProtocolError("回执里的基线号和电脑记录的不一致", "bad_ack")
         applied = str(body.get("applied_digest") or "")
-        if applied and applied != meta.get("expected_digest"):
+        expected_digest = str(meta.get("expected_digest") or "")
+        if expected_digest and applied != expected_digest:
             raise ProtocolError("手机落盘后的摘要与计划声明的不一致，拒绝提交", "digest_mismatch")
 
         if meta.get("mode") == "init":
-            # 手机整库换成了电脑库：正式库本身没动，不需要 commit_staged（那会把库换掉自己）
             commit = {"snapshot": ""}
         else:
-            commit = sync_apply.commit_staged(meta["path"], self._db_path)
-            # 正式库文件已经被换掉，内存里的还是旧内容：必须重开
-            self._vault.close_vault()
-            self._vault.open_vault(key)
+            with self._vault._io_lock:
+                commit = sync_apply.commit_staged(meta["path"], self._db_path)
+                self._vault.close_vault()
+                self._vault.open_vault(key)
 
         original = meta.get("base_sync_id") or ""
         peer = self._store.peer() or {}
         self._store.record_baseline(meta["target_sync_id"], original,
-                                    meta.get("expected_digest", ""),
-                                    peer.get("device_id", ""))
-        # 基线只存脱敏逻辑视图：改主密码时外层重包一遍就行，不会因为换钥匙而作废。
+                                    expected_digest, peer.get("device_id", ""))
         self._store.rotate_bases(key, proto.baseline_to_dict(self._local_view()))
         self._store.clear_staged()
 
@@ -1359,8 +1261,7 @@ class SyncServer:
                      "snapshot": commit.get("snapshot", "")}
 
     def _sync_pending(self, body: dict, sock):
-        """手机轮询这里：拿电脑端是否已裁决、裁决结果是什么。"""
-        sess = self._sess_or_fail()
+        sess = self._authed_sess()
         with self._lock:
             return 200, {
                 "ok": True,
@@ -1370,12 +1271,11 @@ class SyncServer:
                 "conflicts": ((sess.get("plan") or {}).get("conflicts") or []),
                 "choices": dict(self._ui_choices),
                 "require_peer_rekey": bool(sess.get("require_peer_rekey")),
-                # 手机靠它补交回执 / 重发暂存包，不能缺
                 "staged": self._staged_summary(),
             }
 
     def _sync_discard(self, body: dict, sock):
-        """放弃本次暂存：用户取消冲突裁决或换一台手机时用。"""
+        self._authed_sess()
         meta = self._store.staged_meta()
         if meta and meta.get("path"):
             sync_apply.discard_staged(meta["path"])

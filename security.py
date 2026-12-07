@@ -86,23 +86,23 @@ def derive(password: str, salt_b64: str, n: int | None = None) -> bytes:
     )
 
 
-def encrypt(key: bytes, text: str | None) -> str | None:
+def encrypt(key: bytes, text: str | None, cipher: AESGCM | None = None) -> str | None:
     """使用 AES-256-GCM（12 字节随机 nonce）加密文本并返回 Base64 字符串。"""
     if text is None or text == "":
         return None
     nonce = secrets.token_bytes(12)
-    ct = AESGCM(key).encrypt(nonce, text.encode("utf-8"), None)
+    ct = (cipher or AESGCM(key)).encrypt(nonce, text.encode("utf-8"), None)
     return base64.b64encode(nonce + ct).decode("ascii")
 
 
-def decrypt(key: bytes, blob: str | None) -> str:
+def decrypt(key: bytes, blob: str | None, cipher: AESGCM | None = None) -> str:
     """解密 encrypt() 生成的 Base64 密文；空值返回空串。"""
     if not blob:
         return ""
     raw = base64.b64decode(blob)
     if len(raw) < 13:
         raise ValueError("invalid ciphertext")
-    return AESGCM(key).decrypt(raw[:12], raw[12:], None).decode("utf-8")
+    return (cipher or AESGCM(key)).decrypt(raw[:12], raw[12:], None).decode("utf-8")
 
 
 def parse_positions(pos_raw) -> list[int]:
@@ -214,9 +214,8 @@ def parse_totp_secret(raw: str) -> dict:
     }
 
 
-def generate_totp(raw_secret: str, now: float | None = None) -> dict:
-    """按 RFC 6238 计算当前 TOTP 验证码与倒计时剩余秒数。"""
-    meta = parse_totp_secret(raw_secret)
+def generate_totp_from_meta(meta: dict, now: float | None = None) -> dict:
+    """基于已解析的 TOTP 元信息计算当前验证码与剩余秒数，避免批量计算重复解析。"""
     ts = time.time() if now is None else float(now)
     period = meta["period"]
     counter = int(ts // period)
@@ -241,6 +240,11 @@ def generate_totp(raw_secret: str, now: float | None = None) -> dict:
         "digits": meta["digits"],
         "algorithm": meta["algorithm"],
     }
+
+
+def generate_totp(raw_secret: str, now: float | None = None) -> dict:
+    """按 RFC 6238 计算当前 TOTP 验证码与倒计时剩余秒数。"""
+    return generate_totp_from_meta(parse_totp_secret(raw_secret), now=now)
 
 
 def generate_password(
@@ -352,8 +356,13 @@ class AuthRateLimiter:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._attempt_lock = threading.Lock()
         self._failures = 0
         self._locked_until = 0.0
+
+    def guard(self):
+        """串行化并发验密尝试，防止高并发请求同时绕过 check()->record_failure() 窗口。"""
+        return self._attempt_lock
 
     def check(self) -> int:
         """若仍在冷却期，返回剩余等待秒数；允许尝试则返回 0。"""
@@ -613,3 +622,36 @@ def password_candidates(raw: str) -> list:
     if norm == (raw or ""):
         return [norm]
     return [norm, raw]
+
+
+def replace_with_retry(src: str, dst: str, retries: int = 5, delay: float = 0.05):
+    """Windows 上杀毒软件或同步客户端偶发短暂锁定文件，替换时做瞬时退避重试。"""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay)
+
+
+def atomic_write_bytes(path: str, blob: bytes, retries: int = 5, delay: float = 0.05):
+    """原子写入二进制文件（写入同目录临时文件 -> fsync -> 重试 os.replace）。"""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{abs_path}.{secrets.token_hex(6)}.tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(blob)
+            f.flush()
+            os.fsync(f.fileno())
+        replace_with_retry(tmp_path, abs_path, retries=retries, delay=delay)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass

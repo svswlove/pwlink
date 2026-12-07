@@ -57,7 +57,6 @@ ACCOUNT_SECRET_FIELDS = (("password", "password_fp", "has_password"),
 ACCOUNT_META_FIELDS = ("created_at", "updated_at")
 
 IDENTITY_TEXT_FIELDS = ("kind", "value", "label", "ownership", "owner_note", "note")
-IDENTITY_META_FIELDS = ("created_at", "updated_at")
 
 # 定论枚举
 ST_CHANGED = "changed"              # 仅两份副本：确认两端不同，但说不出谁改的
@@ -245,34 +244,43 @@ def load_snapshot(label: str, path: str, password: str | None, header_only: bool
     return snap
 
 
-def _decrypt_fp(key: bytes | None, blob: str | None) -> str:
+def _decrypt_fp(key: bytes | None, blob: str | None, cipher=None) -> str:
     """解密密文字段并返回指纹；key 为 None 时退化为密文指纹。"""
     if not blob:
         return ""
     if key is None:
         return _fp(blob)
     try:
-        return _fp(security.decrypt(key, blob))
+        return _fp(security.decrypt(key, blob, cipher=cipher))
     except Exception:
         return _fp(blob)
 
 
-def _custom_fields_count(key: bytes | None, blob: str | None) -> int:
-    """自定义字段条数（只出数量，不出标签与值）；-1 表示无法解析。"""
-    if not blob or key is None:
-        return -1
+def _decrypt_custom_fields(key: bytes | None, blob: str | None, cipher=None) -> tuple[str, int]:
+    """一次解密同时算出 custom_fields 指纹与条数；避免同列解密两遍。"""
+    if not blob:
+        return "", -1
+    if key is None:
+        return _fp(blob), -1
     try:
-        data = json.loads(security.decrypt(key, blob) or "[]")
-        return len(data) if isinstance(data, list) else -1
+        plain = security.decrypt(key, blob, cipher=cipher)
     except Exception:
-        return -1
+        return _fp(blob), -1
+    try:
+        data = json.loads(plain or "[]")
+        cnt = len(data) if isinstance(data, list) else -1
+    except Exception:
+        cnt = -1
+    return _fp(plain), cnt
 
 
 def _load_tables(snap: Snapshot, con: sqlite3.Connection, key: bytes | None):
+    cipher = security.AESGCM(key) if key is not None else None
     for r in con.execute(
         "SELECT id, platform, username, password_enc, url, category, note, created_at, updated_at, "
         "COALESCE(pinned, 0) AS pinned, totp_enc, custom_fields_enc FROM accounts ORDER BY id"
     ).fetchall():
+        cf_fp, cf_cnt = _decrypt_custom_fields(key, r["custom_fields_enc"], cipher=cipher)
         rec = {
             "id": int(r["id"]),
             "platform": (r["platform"] or "").strip(),
@@ -284,12 +292,12 @@ def _load_tables(snap: Snapshot, con: sqlite3.Connection, key: bytes | None):
             "created_at": (r["created_at"] or "").strip(),
             "updated_at": (r["updated_at"] or "").strip(),
             "has_password": bool(r["password_enc"]),
-            "password_fp": _decrypt_fp(key, r["password_enc"]),
+            "password_fp": _decrypt_fp(key, r["password_enc"], cipher=cipher),
             "has_totp": bool(r["totp_enc"]),
-            "totp_fp": _decrypt_fp(key, r["totp_enc"]),
+            "totp_fp": _decrypt_fp(key, r["totp_enc"], cipher=cipher),
             "has_custom_fields": bool(r["custom_fields_enc"]),
-            "custom_fields_fp": _decrypt_fp(key, r["custom_fields_enc"]),
-            "custom_fields_count": _custom_fields_count(key, r["custom_fields_enc"]),
+            "custom_fields_fp": cf_fp,
+            "custom_fields_count": cf_cnt,
         }
         snap.accounts[rec["id"]] = rec
         snap.account_order.append(rec["id"])
@@ -591,23 +599,25 @@ def diff_snapshots(local: Snapshot, remote: Snapshot, base: Snapshot | None) -> 
     base_by_lid = _index_base(base, local, "account")
     base_acc_keys, base_id_keys = _base_key_sets(base)
     acc = result["accounts"]
+
+    def _add_one_sided_acc(rec: dict, side: str, matched_by: str | None = None):
+        item = _annotate_one_sided(
+            _account_brief(rec), side,
+            None if base_acc_keys is None else _account_key(rec["platform"], rec["username"]) in base_acc_keys,
+        )
+        if matched_by:
+            item["matched_by"] = matched_by
+        acc["only_local" if side == "local_only" else "only_remote"].append(item)
+
     for p in pairs["pairs"]:
         lid, rid = p["local_id"], p["remote_id"]
         la = local.accounts[lid] if lid is not None else None
         ra = remote.accounts[rid] if rid is not None else None
         if la and not ra:
-            item = _annotate_one_sided(_account_brief(la), "local_only",
-                                       None if base_acc_keys is None
-                                       else _account_key(la["platform"], la["username"]) in base_acc_keys)
-            item["matched_by"] = p["matched_by"]
-            acc["only_local"].append(item)
+            _add_one_sided_acc(la, "local_only", p["matched_by"])
             continue
         if ra and not la:
-            item = _annotate_one_sided(_account_brief(ra), "remote_only",
-                                       None if base_acc_keys is None
-                                       else _account_key(ra["platform"], ra["username"]) in base_acc_keys)
-            item["matched_by"] = p["matched_by"]
-            acc["only_remote"].append(item)
+            _add_one_sided_acc(ra, "remote_only", p["matched_by"])
             continue
         ba = base_by_lid.get(lid)
         d = diff_account(la, ra, ba)
@@ -629,15 +639,9 @@ def diff_snapshots(local: Snapshot, remote: Snapshot, base: Snapshot | None) -> 
                 "meta": d["meta"],
             })
     for lid in pairs["only_local"]:
-        rec = local.accounts[lid]
-        acc["only_local"].append(_annotate_one_sided(
-            _account_brief(rec), "local_only",
-            None if base_acc_keys is None else _account_key(rec["platform"], rec["username"]) in base_acc_keys))
+        _add_one_sided_acc(local.accounts[lid], "local_only")
     for rid in pairs["only_remote"]:
-        rec = remote.accounts[rid]
-        acc["only_remote"].append(_annotate_one_sided(
-            _account_brief(rec), "remote_only",
-            None if base_acc_keys is None else _account_key(rec["platform"], rec["username"]) in base_acc_keys))
+        _add_one_sided_acc(remote.accounts[rid], "remote_only")
     acc["paired_count"] = sum(1 for p in pairs["pairs"] if p["local_id"] is not None and p["remote_id"] is not None)
     result["matching"]["accounts"] = {
         "primary_key": "platform + username（去空白、忽略大小写）",
@@ -651,19 +655,23 @@ def diff_snapshots(local: Snapshot, remote: Snapshot, base: Snapshot | None) -> 
     base_by_iid = _index_base(base, local, "identity")
     ids = result["identities"]
     iid_map = {}
+
+    def _add_one_sided_ident(iid: int, o: dict, side: str):
+        item = _annotate_one_sided(
+            {"id": iid, "kind": o["kind"], "value": o["value"]}, side,
+            None if base_id_keys is None else _identity_key(o["kind"], o["value"]) in base_id_keys,
+        )
+        ids["only_local" if side == "local_only" else "only_remote"].append(item)
+
     for lid, rid in ip["pairs"]:
         iid_map[lid] = rid
         lo = local.identities[lid] if lid is not None else None
         ro = remote.identities[rid] if rid is not None else None
         if lo and not ro:
-            ids["only_local"].append(_annotate_one_sided(
-                {"id": lid, "kind": lo["kind"], "value": lo["value"]}, "local_only",
-                None if base_id_keys is None else _identity_key(lo["kind"], lo["value"]) in base_id_keys))
+            _add_one_sided_ident(lid, lo, "local_only")
             continue
         if ro and not lo:
-            ids["only_remote"].append(_annotate_one_sided(
-                {"id": rid, "kind": ro["kind"], "value": ro["value"]}, "remote_only",
-                None if base_id_keys is None else _identity_key(ro["kind"], ro["value"]) in base_id_keys))
+            _add_one_sided_ident(rid, ro, "remote_only")
             continue
         d = diff_identity(lo, ro, base_by_iid.get(lid))
         if d["fields"]:
@@ -673,15 +681,9 @@ def diff_snapshots(local: Snapshot, remote: Snapshot, base: Snapshot | None) -> 
                 "conflict_fields": sorted(k for k, v in d["fields"].items() if v["status"] == ST_CONFLICT),
             })
     for iid in ip["only_local"]:
-        o = local.identities[iid]
-        ids["only_local"].append(_annotate_one_sided(
-            {"id": iid, "kind": o["kind"], "value": o["value"]}, "local_only",
-            None if base_id_keys is None else _identity_key(o["kind"], o["value"]) in base_id_keys))
+        _add_one_sided_ident(iid, local.identities[iid], "local_only")
     for iid in ip["only_remote"]:
-        o = remote.identities[iid]
-        ids["only_remote"].append(_annotate_one_sided(
-            {"id": iid, "kind": o["kind"], "value": o["value"]}, "remote_only",
-            None if base_id_keys is None else _identity_key(o["kind"], o["value"]) in base_id_keys))
+        _add_one_sided_ident(iid, remote.identities[iid], "remote_only")
     ids["paired_count"] = len(ip["pairs"])
     result["matching"]["identities"] = {"primary_key": "kind + value（去空白、忽略大小写）",
                                         "ambiguous": ip["ambiguous"]}
@@ -925,7 +927,8 @@ def _read_password(args) -> str | None:
         return None
     if args.password_file:
         with open(args.password_file, "r", encoding="utf-8-sig") as f:
-            return f.read().strip()
+            lines = f.read().splitlines()
+            return lines[0].strip() if lines else ""
     if args.password is not None:
         return args.password
     env = os.environ.get("PWGRAPH_DIFF_PASSWORD")

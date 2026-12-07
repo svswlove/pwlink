@@ -1,16 +1,18 @@
 // 职责：安卓端的极简 HTTPS 客户端——只做同步协议要用的两件事（POST JSON、GET 二进制），
-//      外加「按地址列表挨个短超时试连」的探测。
-// 设计初心：不引第三方 HTTP 库。HttpsURLConnection 在 JVM 与真机上行为一致，装得下这点需求；
-//          多引一个库就多一份审计面，也多一次「测试环境能跑、真机上不行」的机会。
-//          超时分成两档：建连短（3 秒，为了多 IP 快切），读长（人工裁决可能要等）。
-// 数据源与口径：全程 TLS 1.3；错误码与桌面 /sync/* 响应的 error 字段一致。
-// 上下游调用关系：被 SyncClient 使用；依赖 SyncTls 构造好的 SSLContext。
+//      外加「按地址列表并发探测最快可达地址」。
 
 package com.pwgraph.android.core.sync
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import java.io.IOException
-import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 
@@ -31,24 +33,38 @@ class SyncHttp(
     private val connectTimeoutMs: Int = 4000,
     private val readTimeoutMs: Int = 20_000,
 ) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val socketFactory = SyncTls.forceTls13(ctx)
 
     fun postJson(path: String, body: ByteArray): ByteArray =
         exchange("POST", path, body, readTimeoutMs)
 
-    /** 人工裁决期间轮询用：读超时短，由外层循环控制总等待时间。 */
+    fun postJsonObject(path: String, payload: JsonObject = JsonObject(emptyMap())): JsonObject =
+        parseObj(postJson(path, payload.toString().toByteArray(Charsets.UTF_8)))
+
     fun postJsonShort(path: String, body: ByteArray = "{}".toByteArray()): ByteArray =
         exchange("POST", path, body, minOf(readTimeoutMs, 5_000))
+
+    fun postJsonShortObject(path: String, payload: JsonObject = JsonObject(emptyMap())): JsonObject =
+        parseObj(postJsonShort(path, payload.toString().toByteArray(Charsets.UTF_8)))
 
     fun getBytes(path: String, readTimeout: Int = readTimeoutMs): ByteArray =
         exchange("GET", path, null, readTimeout)
 
+    private fun parseObj(raw: ByteArray): JsonObject =
+        if (raw.isEmpty()) JsonObject(emptyMap())
+        else json.parseToJsonElement(raw.toString(Charsets.UTF_8)).jsonObject
+
+    private fun urlHost(): String {
+        val clean = endpoint.host.trim().removePrefix("[").removeSuffix("]")
+        return if (clean.contains(':')) "[$clean]" else clean
+    }
+
     private fun exchange(method: String, path: String, body: ByteArray?, readTimeout: Int): ByteArray {
-        val url = URL("https://${endpoint.host}:${endpoint.port}$path")
+        val url = URL("https://${urlHost()}:${endpoint.port}$path")
         val conn = url.openConnection() as HttpsURLConnection
-        SyncTls.applyTo(conn, ctx)
+        SyncTls.applyTo(conn, ctx, socketFactory)
         conn.requestMethod = method
-        // 服务端是「一条连接一把钥匙」的设计：客户端不得复用到对端的第二条连接上。
-        // 每次都明确关连接，宁可多一次握手，也不要让对端卡在 409 busy。
         conn.setRequestProperty("Connection", "close")
         conn.connectTimeout = connectTimeoutMs
         conn.readTimeout = readTimeout
@@ -82,14 +98,11 @@ class SyncHttp(
         if (data.isEmpty()) return "http_$status" to ""
         return try {
             val text = data.toString(Charsets.UTF_8)
-            val obj = kotlinx.serialization.json.Json.parseToJsonElement(text)
-                .let { it as? kotlinx.serialization.json.JsonObject }
-            val code = obj?.get("error")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
-            val msg = obj?.get("message")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+            val obj = json.parseToJsonElement(text) as? JsonObject
+            val code = (obj?.get("error") as? JsonPrimitive)?.content
+            val msg = (obj?.get("message") as? JsonPrimitive)?.content
             (code ?: "http_$status") to (msg ?: "")
         } catch (_: Exception) {
-            // 非 JSON 的错误体（例如并发保护直接回的 “server busy”）也要带出原文，
-            // 否则真机/CI 上只能看到一句空的异常
             val raw = data.toString(Charsets.UTF_8).trim().take(120)
             "http_$status" to raw
         }
@@ -98,23 +111,37 @@ class SyncHttp(
 
 object SyncProbe {
 
-    /**
-     * 按顺序试连，第一个能完成 TLS 握手并回话的地址胜出。
-     * 虚拟网卡、已失效的旧地址会在这里被自然跳过——不靠猜，靠试。
-     */
+    /** 并发探测候选地址，首个完成 TLS 握手并回话的地址立即胜出，避免死 IP 串行累加超时。 */
     fun findFirstReachable(hosts: List<String>, port: Int, ctx: SSLContext,
                            connectTimeoutMs: Int = 3000): SyncEndpoint? {
-        for (host in hosts.distinct()) {
-            val ep = SyncEndpoint(host, port)
-            try {
-                val http = SyncHttp(ep, ctx, connectTimeoutMs = connectTimeoutMs,
-                    readTimeoutMs = 3000)
-                http.getBytes("/sync/ping", readTimeout = 3000)
-                return ep
+        val unique = hosts.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (unique.isEmpty()) return null
+        if (unique.size == 1) {
+            val ep = SyncEndpoint(unique[0], port)
+            return try {
+                SyncHttp(ep, ctx, connectTimeoutMs, 3000).getBytes("/sync/ping", 3000)
+                ep
             } catch (_: Exception) {
-                continue
+                null
             }
         }
-        return null
+        val winner = AtomicReference<SyncEndpoint?>(null)
+        val remaining = AtomicInteger(unique.size)
+        val done = CountDownLatch(1)
+        val threads = unique.map { host ->
+            Thread {
+                try {
+                    val ep = SyncEndpoint(host, port)
+                    SyncHttp(ep, ctx, connectTimeoutMs, 3000).getBytes("/sync/ping", 3000)
+                    if (winner.compareAndSet(null, ep)) done.countDown()
+                } catch (_: Exception) {
+                } finally {
+                    if (remaining.decrementAndGet() == 0) done.countDown()
+                }
+            }.apply { isDaemon = true; start() }
+        }
+        done.await(connectTimeoutMs + 500L, TimeUnit.MILLISECONDS)
+        threads.forEach { if (winner.get() != null) it.interrupt() }
+        return winner.get()
     }
 }

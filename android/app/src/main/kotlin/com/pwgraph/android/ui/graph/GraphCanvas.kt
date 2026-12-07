@@ -1197,7 +1197,17 @@ private fun lerpF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 private fun ellipsize(paint: Paint, text: String, maxWidth: Float): String {
     if (text.isEmpty()) return text
     if (paint.measureText(text) <= maxWidth) return text
-    var cut = text.length
-    while (cut > 1 && paint.measureText(text.substring(0, cut) + "…") > maxWidth) cut--
-    return text.substring(0, cut) + "…"
+    var lo = 1
+    var hi = text.length - 1
+    var best = 1
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        if (paint.measureText(text.substring(0, mid) + "…") <= maxWidth) {
+            best = mid
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return text.substring(0, best) + "…"
 }

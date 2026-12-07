@@ -5,9 +5,7 @@
 
 package com.pwgraph.android.ui.tools
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -75,7 +73,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.pwgraph.android.BuildConfig
 import com.pwgraph.android.core.crypto.PasswordTools
@@ -83,13 +80,14 @@ import com.pwgraph.android.core.crypto.TotpEngine
 import com.pwgraph.android.core.model.AccountDraft
 import com.pwgraph.android.core.update.UpdateResult
 import com.pwgraph.android.core.update.fetchLatestRelease
-import com.pwgraph.android.platform.QrCodeScanner
-import com.pwgraph.android.ui.AppTab
+import com.pwgraph.android.ui.common.AccountSheetHost
+import com.pwgraph.android.ui.common.ConfirmAlertDialog
 import com.pwgraph.android.ui.common.QrCameraDialog
+import com.pwgraph.android.ui.common.SensitiveSurfaceGuard
+import com.pwgraph.android.ui.common.rememberCameraPermissionAction
+import com.pwgraph.android.ui.common.rememberQrPhotoPickerLauncher
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.theme.ColoredPasswordText
-import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
-import com.pwgraph.android.ui.vault.AccountEditorDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -122,12 +120,17 @@ fun ToolsAndSettingsScreen(
     vm: PwGraphViewModel,
     onOpenAccountDetail: (Long) -> Unit,
 ) {
-    var subTab by remember { mutableIntStateOf(0) }
+    var subTab by remember { mutableIntStateOf(vm.toolsSubTab) }
     val tabs = listOf("2FA 验证器", "密码生成", "同步与冷备", "安全设置")
     // 工具页内直接弹账号详情，不跳首页
     var detailAccountId by remember { mutableStateOf<Long?>(null) }
     var editingAcc by remember { mutableStateOf<com.pwgraph.android.core.model.AccountSummary?>(null) }
     var showEditor2 by remember { mutableStateOf(false) }
+
+    LaunchedEffect(subTab) {
+        vm.toolsSubTab = subTab
+        if (subTab == 0) vm.refreshTotpLive()
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = subTab) {
@@ -151,40 +154,19 @@ fun ToolsAndSettingsScreen(
     }
 
     val snap = vm.snapshot
-    val detailAcc = detailAccountId?.let { id -> snap?.accounts?.find { it.id == id } }
-    if (detailAcc != null && snap != null) {
-        AccountDetailBottomSheet(
-            account = detailAcc,
+    if (snap != null) {
+        AccountSheetHost(
             snap = snap,
             vm = vm,
-            onDismiss = { detailAccountId = null },
-            onEdit = {
-                editingAcc = detailAcc
+            detailAccountId = detailAccountId,
+            onDetailAccountIdChange = { detailAccountId = it },
+            editingAccount = editingAcc,
+            showEditor = showEditor2,
+            onOpenEditor = { acc ->
+                editingAcc = acc
                 showEditor2 = true
             },
-            onLocateInGraph = {
-                detailAccountId = null
-                vm.jumpToAccountInGraph(detailAcc.id)
-            },
-            onOpenOtherAccount = { target -> detailAccountId = target },
-            onDelete = {
-                detailAccountId = null
-                vm.deleteAccount(detailAcc.id)
-            },
-        )
-    }
-
-    if (showEditor2 && editingAcc != null && snap != null) {
-        AccountEditorDialog(
-            editing = editingAcc,
-            defaultCategory = editingAcc?.category.orEmpty(),
-            snap = snap,
-            vm = vm,
-            onDismiss = { showEditor2 = false },
-            onSaved = { newId ->
-                showEditor2 = false
-                detailAccountId = newId
-            },
+            onDismissEditor = { showEditor2 = false },
         )
     }
 }
@@ -194,29 +176,22 @@ private fun TotpVerifierTab(
     vm: PwGraphViewModel,
     onOpenAccountDetail: (Long) -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var showCameraScanner by remember { mutableStateOf(false) }
     var showSavePreviewDialog by remember { mutableStateOf(false) }
 
-    val qrImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val text = QrCodeScanner.decodeFromImageUri(context, uri)
-                if (text != null) {
-                    vm.evaluateTotpPreview(text)
-                    vm.showToast("已离线识别二维码")
-                } else {
-                    vm.showToast("未识别到有效二维码", isError = true)
-                }
-            }
-        }
-    }
+    SensitiveSurfaceGuard(
+        vm.totpShowCodes || vm.totpRevealedIds.isNotEmpty() || vm.totpPreviewResult != null,
+        vm,
+    )
 
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) showCameraScanner = true
-        else vm.showToast("未授予相机权限，可改用相册选图识别", isError = true)
+    val launchQrPhoto = rememberQrPhotoPickerLauncher(vm) { text ->
+        vm.evaluateTotpPreview(text)
+        vm.showToast("已离线识别二维码")
     }
+    val openCameraScanner = rememberCameraPermissionAction(
+        vm = vm,
+        deniedMessage = "未授予相机权限，可改用相册选图识别",
+    ) { showCameraScanner = true }
 
     LazyColumn(
         contentPadding = PaddingValues(14.dp),
@@ -236,13 +211,7 @@ private fun TotpVerifierTab(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
-                            onClick = {
-                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                                    showCameraScanner = true
-                                } else {
-                                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                                }
-                            },
+                            onClick = openCameraScanner,
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(Icons.Default.CameraAlt, null, Modifier.size(16.dp))
@@ -250,10 +219,7 @@ private fun TotpVerifierTab(
                             Text("相机扫码")
                         }
                         OutlinedButton(
-                            onClick = {
-                                vm.suppressShieldForPicker()
-                                qrImageLauncher.launch("image/*")
-                            },
+                            onClick = launchQrPhoto,
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(Icons.Default.QrCodeScanner, null, Modifier.size(16.dp))
@@ -306,8 +272,7 @@ private fun TotpVerifierTab(
                 Text("暂无已存 2FA 密钥的账号", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
-            items(vm.totpAccounts.size) { idx ->
-                val item = vm.totpAccounts[idx]
+            items(vm.totpAccounts, key = { it.id }) { item ->
                 val revealed = vm.totpShowCodes || item.id in vm.totpRevealedIds
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -404,6 +369,7 @@ private fun TotpVerifierTab(
 
 @Composable
 private fun PasswordGeneratorTab(vm: PwGraphViewModel) {
+    SensitiveSurfaceGuard(true, vm)
     var mode by remember { mutableStateOf("random") }
     var length by remember { mutableFloatStateOf(16f) }
     var segments by remember { mutableFloatStateOf(4f) }
@@ -677,46 +643,32 @@ private fun SyncAndBackupTab(vm: PwGraphViewModel) {
     }
 
     if (confirmPurgeAll) {
-        AlertDialog(
-            onDismissRequest = { confirmPurgeAll = false },
-            title = { Text("清空回收站？") },
-            text = { Text("这些条目会彻底消失，无法再恢复。") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmPurgeAll = false
-                        showTrash = false
-                        vm.purgeTrashItem(null)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) { Text("确定清空") }
+        ConfirmAlertDialog(
+            title = "清空回收站？",
+            message = "这些条目会彻底消失，无法再恢复。",
+            confirmText = "确定清空",
+            onDismiss = { confirmPurgeAll = false },
+            onConfirm = {
+                confirmPurgeAll = false
+                showTrash = false
+                vm.purgeTrashItem(null)
             },
-            dismissButton = { TextButton(onClick = { confirmPurgeAll = false }) { Text("取消") } },
         )
     }
 
     if (confirmImport) {
-        AlertDialog(
-            onDismissRequest = { confirmImport = false; pendingImportUri = null },
-            title = { Text("用这份文件替换本机密码库？") },
-            text = {
-                Text(
-                    "替换后本机会锁定，需要用这份库的主密码解锁。本机当前库存会先留一份快照（可在「本机回滚快照」里找回）。" +
-                        "配对关系保留，但同步基线会清空，下次连电脑做全量对照。",
-                )
+        ConfirmAlertDialog(
+            title = "用这份文件替换本机密码库？",
+            message = "替换后本机会锁定，需要用这份库的主密码解锁。本机当前库存会先留一份快照（可在「本机回滚快照」里找回）。" +
+                "配对关系保留，但同步基线会清空，下次连电脑做全量对照。",
+            confirmText = "替换并锁定",
+            onDismiss = { confirmImport = false; pendingImportUri = null },
+            onConfirm = {
+                val uri = pendingImportUri
+                confirmImport = false
+                pendingImportUri = null
+                if (uri != null) vm.importColdBackup(uri)
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val uri = pendingImportUri
-                        confirmImport = false
-                        pendingImportUri = null
-                        if (uri != null) vm.importColdBackup(uri)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) { Text("替换并锁定") }
-            },
-            dismissButton = { TextButton(onClick = { confirmImport = false; pendingImportUri = null }) { Text("取消") } },
         )
     }
 }
@@ -730,6 +682,7 @@ private fun SecuritySettingsTab(vm: PwGraphViewModel) {
 
     var showPinDialog by remember { mutableStateOf(false) }
     var showChangeMasterDialog by remember { mutableStateOf(false) }
+    SensitiveSurfaceGuard(showChangeMasterDialog || showPinDialog, vm)
     // 关于卡片：检查更新是手动动作，结果只留在这个页面，不落库、不自动跑
     var checking by remember { mutableStateOf(false) }
     var updateResult by remember { mutableStateOf<UpdateResult?>(null) }

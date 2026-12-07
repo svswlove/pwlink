@@ -7,6 +7,7 @@ package com.pwgraph.android.platform
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -52,6 +53,7 @@ data class QuickUnlockCapabilities(
 
 class KeystoreQuickUnlock(private val context: Context) {
     private val storeFile = File(context.noBackupFilesDir, "keystore_quick_unlock.json")
+    private val storeLock = Any()
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
 
     companion object {
@@ -89,6 +91,17 @@ class KeystoreQuickUnlock(private val context: Context) {
             pinEnrolledForVault = pinReady && !stale,
             biometricNeedsReverify = (bioReady || pinReady) && stale,
         )
+    }
+
+    /** 检查当前库是否存在任何本机快捷绑定（忽略 7 天过期状态，供换钥匙失效判定用）。 */
+    fun hasAnyEnrollment(vaultFp: String): Boolean {
+        if (vaultFp.isEmpty()) return false
+        val rec = loadStore().records[vaultFp] ?: return false
+        val bioPresent = !rec.bioCipherB64.isNullOrEmpty() && !rec.bioIvB64.isNullOrEmpty() &&
+            hasKeystoreKey(BIO_ALIAS_PREFIX + vaultFp)
+        val pinPresent = !rec.pinOuterCipherB64.isNullOrEmpty() && !rec.pinOuterIvB64.isNullOrEmpty() &&
+            !rec.pinSaltB64.isNullOrEmpty() && hasKeystoreKey(PIN_ALIAS_PREFIX + vaultFp)
+        return bioPresent || pinPresent
     }
 
     fun enrollBiometric(
@@ -164,15 +177,27 @@ class KeystoreQuickUnlock(private val context: Context) {
             onResult(Result.failure(IllegalStateException("尚未为当前库开启生物识别")))
             return
         }
+        if (isVerifyStale(rec!!.lastVerifiedAt, System.currentTimeMillis())) {
+            onResult(Result.failure(IllegalStateException("已超过 7 天未用主密码验证，请先手输一次主密码")))
+            return
+        }
         try {
             val alias = BIO_ALIAS_PREFIX + vaultFp
             val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
             val secretKey = ks.getKey(alias, null) as? SecretKey
-                ?: throw IllegalStateException("本机生物识别密钥已失效，请用主密码解锁后重新绑定")
-            val iv = Base64.getDecoder().decode(rec!!.bioIvB64)
+                ?: run {
+                    disableBiometric(vaultFp)
+                    throw IllegalStateException("本机生物识别密钥已失效，请用主密码解锁后重新绑定")
+                }
+            val iv = Base64.getDecoder().decode(rec.bioIvB64)
             val ct = Base64.getDecoder().decode(rec.bioCipherB64)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            try {
+                cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            } catch (e: KeyPermanentlyInvalidatedException) {
+                disableBiometric(vaultFp)
+                throw IllegalStateException("系统指纹或面容已变更，旧绑定已自动清除，请用主密码解锁后重新开启", e)
+            }
 
             val executor = ContextCompat.getMainExecutor(activity)
             val prompt = BiometricPrompt(
@@ -265,11 +290,14 @@ class KeystoreQuickUnlock(private val context: Context) {
         if (rec?.pinOuterCipherB64.isNullOrEmpty() || rec?.pinOuterIvB64.isNullOrEmpty() || rec?.pinSaltB64.isNullOrEmpty()) {
             throw IllegalStateException("尚未设置手机端快捷 PIN")
         }
+        if (isVerifyStale(rec!!.lastVerifiedAt, System.currentTimeMillis())) {
+            throw SecurityException("已超过 7 天未用主密码验证，请先手输一次主密码")
+        }
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val hwKey = ks.getKey(PIN_ALIAS_PREFIX + vaultFp, null) as? SecretKey
             ?: throw IllegalStateException("手机硬件 PIN 密钥已失效，请用主密码解锁")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        val iv = Base64.getDecoder().decode(rec!!.pinOuterIvB64)
+        val iv = Base64.getDecoder().decode(rec.pinOuterIvB64)
         cipher.init(Cipher.DECRYPT_MODE, hwKey, GCMParameterSpec(128, iv))
         val innerEnc = String(
             cipher.doFinal(Base64.getDecoder().decode(rec.pinOuterCipherB64)),
@@ -282,6 +310,7 @@ class KeystoreQuickUnlock(private val context: Context) {
                 val mkB64 = VaultCrypto.decryptField(pinKey, innerEnc)
                 val mk = Base64.getDecoder().decode(mkB64)
                 if (mk.size == VaultCrypto.KEY_LEN) return mk
+                mk.fill(0)
             } catch (_: Exception) {
             } finally {
                 pinKey.fill(0)
@@ -354,7 +383,7 @@ class KeystoreQuickUnlock(private val context: Context) {
         }
     }
 
-    private fun loadStore(): QuickUnlockStore {
+    private fun loadStore(): QuickUnlockStore = synchronized(storeLock) {
         if (!storeFile.isFile) return QuickUnlockStore()
         return try {
             json.decodeFromString<QuickUnlockStore>(storeFile.readText(Charsets.UTF_8))
@@ -363,13 +392,25 @@ class KeystoreQuickUnlock(private val context: Context) {
         }
     }
 
-    private fun saveStore(store: QuickUnlockStore) {
+    private fun saveStore(store: QuickUnlockStore) = synchronized(storeLock) {
         val parent = storeFile.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
-        storeFile.writeText(json.encodeToString(store), Charsets.UTF_8)
+        val tmp = File(parent ?: storeFile.absoluteFile.parentFile, "${storeFile.name}.tmp")
+        try {
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(json.encodeToString(store).toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(storeFile)) {
+                tmp.copyTo(storeFile, overwrite = true)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
     }
 
-    private fun updateRecord(vaultFp: String, transform: (QuickUnlockRecord?) -> QuickUnlockRecord?) {
+    private fun updateRecord(vaultFp: String, transform: (QuickUnlockRecord?) -> QuickUnlockRecord?) = synchronized(storeLock) {
         val store = loadStore()
         val next = store.records.toMutableMap()
         val updated = transform(next[vaultFp])

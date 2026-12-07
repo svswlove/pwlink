@@ -71,8 +71,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.pwgraph.android.core.graph.ForceGraphLayout
-import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
-import com.pwgraph.android.ui.vault.AccountEditorDialog
+import com.pwgraph.android.core.graph.GraphPoint
+import com.pwgraph.android.ui.common.AccountSheetHost
 import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.core.graph.GraphFilter
 import com.pwgraph.android.core.graph.GraphNode
@@ -81,8 +81,10 @@ import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.ui.PwGraphViewModel
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -91,17 +93,25 @@ fun GraphScreen(
     onOpenAccountDetail: (Long) -> Unit,
 ) {
     val snap = vm.snapshot ?: return
+    val includeReuseInLayout = vm.graphFilter == GraphFilter.REUSE
+    val layoutModel = remember(snap, includeReuseInLayout) {
+        ForceGraphLayout.buildGraphModel(
+            snap,
+            if (includeReuseInLayout) GraphFilter.REUSE else GraphFilter.ALL,
+            privacyMask = false,
+        )
+    }
     val graphModel = remember(snap, vm.graphFilter, vm.privacyMask) {
         ForceGraphLayout.buildGraphModel(snap, vm.graphFilter, vm.privacyMask)
     }
-    val positions = remember(graphModel) {
-        // 手机画布是瘦高的，力导向默认近似圆形；横向压一点、纵向拉一点，让图多占三成高度
-        val stretched = ForceGraphLayout.computeLayout(graphModel, iterations = 180)
-            .mapValues { (_, p) ->
-                com.pwgraph.android.core.graph.GraphPoint(p.x * 0.84f, p.y * 1.42f)
-            }
-        // 横向压缩会把原本刚好错开的节点挤到一起，按视觉外廓再做几轮推开
-        relaxOverlaps(graphModel.nodes, stretched)
+    var positions by remember { mutableStateOf<Map<String, GraphPoint>>(emptyMap()) }
+    LaunchedEffect(layoutModel) {
+        val computed = withContext(Dispatchers.Default) {
+            val stretched = ForceGraphLayout.computeLayout(layoutModel, iterations = 180)
+                .mapValues { (_, p) -> GraphPoint(p.x * 0.84f, p.y * 1.42f) }
+            relaxOverlaps(layoutModel.nodes, stretched)
+        }
+        positions = computed
     }
 
     val focusSubgraphIds = remember(graphModel, vm.graphFocusNodeId, vm.graphHops) {
@@ -648,50 +658,31 @@ fun GraphScreen(
     }
 
     // 图谱页内的账号详情弹窗（不切 Tab，关掉就回到图）
-    val detailAcc = detailAccountId?.let { id -> snap.accounts.find { it.id == id } }
-    if (detailAcc != null) {
-        AccountDetailBottomSheet(
-            account = detailAcc,
-            snap = snap,
-            vm = vm,
-            onDismiss = { detailAccountId = null },
-            onEdit = {
-                editingAcc = detailAcc
-                showEditor = true
-            },
-            onLocateInGraph = {
-                val targetId = "a${detailAcc.id}"
-                // 目标被当前的子图聚焦排除时，先退出聚焦，否则节点不在可见集里，定位等于没做
-                val needClearFocus = focusSubgraphIds != null && targetId !in focusSubgraphIds
-                vm.graphSelectedNodeId = targetId
-                detailAccountId = null
-                if (needClearFocus) {
-                    vm.graphFocusNodeId = null
-                } else {
-                    locateFocalNode(targetId, animateCamera = true)
-                }
-            },
-            onOpenOtherAccount = { target -> detailAccountId = target },
-            onDelete = {
-                detailAccountId = null
-                vm.deleteAccount(detailAcc.id)
-            },
-        )
-    }
-
-    if (showEditor && editingAcc != null) {
-        AccountEditorDialog(
-            editing = editingAcc,
-            defaultCategory = editingAcc?.category.orEmpty(),
-            snap = snap,
-            vm = vm,
-            onDismiss = { showEditor = false },
-            onSaved = { newId ->
-                showEditor = false
-                detailAccountId = newId
-            },
-        )
-    }
+    AccountSheetHost(
+        snap = snap,
+        vm = vm,
+        detailAccountId = detailAccountId,
+        onDetailAccountIdChange = { detailAccountId = it },
+        editingAccount = editingAcc,
+        showEditor = showEditor,
+        onOpenEditor = { acc ->
+            editingAcc = acc
+            showEditor = true
+        },
+        onDismissEditor = { showEditor = false },
+        onLocateInGraph = { acc ->
+            val targetId = "a${acc.id}"
+            // 目标被当前的子图聚焦排除时，先退出聚焦，否则节点不在可见集里，定位等于没做
+            val needClearFocus = focusSubgraphIds != null && targetId !in focusSubgraphIds
+            vm.graphSelectedNodeId = targetId
+            detailAccountId = null
+            if (needClearFocus) {
+                vm.graphFocusNodeId = null
+            } else {
+                locateFocalNode(targetId, animateCamera = true)
+            }
+        },
+    )
 }
 
 /**

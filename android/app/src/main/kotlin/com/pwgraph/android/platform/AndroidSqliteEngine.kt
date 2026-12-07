@@ -17,8 +17,13 @@ import java.io.File
 import java.io.RandomAccessFile
 
 private class AndroidSqlRow(private val cols: Map<String, Any?>) : SqlRow {
-    private val lowerCols = cols.entries.associate { it.key.lowercase() to it.value }
-    private fun raw(col: String): Any? = if (cols.containsKey(col)) cols[col] else lowerCols[col.lowercase()]
+    private fun raw(col: String): Any? {
+        if (cols.containsKey(col)) return cols[col]
+        for ((k, v) in cols) {
+            if (k.equals(col, ignoreCase = true)) return v
+        }
+        return null
+    }
 
     override fun getLong(col: String): Long = getLongOrNull(col) ?: 0L
     override fun getLongOrNull(col: String): Long? = when (val v = raw(col)) {
@@ -251,15 +256,21 @@ private class AndroidSqlSession(
         }
 
         fun shredSqliteArtifacts(baseFile: File) {
+            val zeros = ByteArray(65536)
             for (suffix in listOf("", "-journal", "-wal", "-shm")) {
                 val target = File(baseFile.absolutePath + suffix)
                 if (!target.isFile) continue
                 try {
-                    val len = target.length().coerceAtMost(4L * 1024L * 1024L).toInt()
-                    if (len > 0) {
+                    val totalLen = target.length()
+                    if (totalLen > 0L) {
                         RandomAccessFile(target, "rw").use { raf ->
                             raf.seek(0)
-                            raf.write(ByteArray(len))
+                            var remaining = totalLen
+                            while (remaining > 0L) {
+                                val chunk = minOf(remaining, zeros.size.toLong()).toInt()
+                                raf.write(zeros, 0, chunk)
+                                remaining -= chunk
+                            }
                             raf.fd.sync()
                         }
                     }
@@ -274,7 +285,13 @@ private class AndroidSqlSession(
             val out = ArrayList<String>()
             val cur = StringBuilder()
             var inSingleQuote = false
-            for (ch in sql) {
+            var i = 0
+            while (i < sql.length) {
+                val ch = sql[i]
+                if (!inSingleQuote && ch == '-' && i + 1 < sql.length && sql[i + 1] == '-') {
+                    while (i < sql.length && sql[i] != '\n') i++
+                    continue
+                }
                 if (ch == '\'') inSingleQuote = !inSingleQuote
                 if (ch == ';' && !inSingleQuote) {
                     val s = cur.toString().trim()
@@ -283,6 +300,7 @@ private class AndroidSqlSession(
                 } else {
                     cur.append(ch)
                 }
+                i++
             }
             val tail = cur.toString().trim()
             if (tail.isNotEmpty()) out.add(tail)
@@ -310,6 +328,24 @@ private class AndroidSqlSession(
 
 class AndroidSqliteEngine(context: Context) : SqlEngine {
     private val bridgeDir = File(context.noBackupFilesDir, "ram_bridge")
+
+    init {
+        cleanStaleBridgeFiles()
+    }
+
+    private fun cleanStaleBridgeFiles() {
+        if (!bridgeDir.isDirectory) return
+        val files = bridgeDir.listFiles() ?: return
+        for (f in files) {
+            if (!f.isFile) continue
+            if (f.name.endsWith("-journal") || f.name.endsWith("-wal") || f.name.endsWith("-shm")) continue
+            AndroidSqlSession.shredSqliteArtifacts(f)
+        }
+        // 兜底清除孤立的附属文件
+        bridgeDir.listFiles()?.forEach { f ->
+            if (f.isFile) AndroidSqlSession.shredSqliteArtifacts(f)
+        }
+    }
 
     override fun createEmptySession(): SqlSession {
         val memDb = SQLiteDatabase.create(null)

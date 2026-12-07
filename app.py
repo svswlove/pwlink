@@ -33,9 +33,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 from security import (
-    SCRYPT_N,
     SCRYPT_N_STRONG,
     AuthRateLimiter,
+    atomic_write_bytes,
     check_request_origin_and_csrf,
     collect_env_factors,
     current_boot_id,
@@ -47,9 +47,7 @@ from security import (
     env_kdf_secret,
     evaluate_password,
     generate_password,
-    generate_totp,
-    is_valid_host,
-    make_hint,
+    generate_totp_from_meta,
     normalize_password,
     parse_kdf_n,
     parse_positions,
@@ -186,7 +184,7 @@ def _parse_purge_body(raw) -> dict | None:
     if not isinstance(raw, dict):
         return None
     out = {}
-    for key in ("attachments", "trash"):
+    for key in ("accounts", "attachments", "trash", "password_history"):
         items = raw.get(key)
         if not isinstance(items, (list, tuple)):
             continue
@@ -194,6 +192,28 @@ def _parse_purge_body(raw) -> dict | None:
         if ids:
             out[key] = ids
     return out or None
+
+
+def _verify_master_candidates(raw_pw: str, salt: str, kdf_n: int, check: str) -> tuple[bytes | None, str]:
+    """依次尝试 NFC/strip 候选口令并返回 (key, matched_password)。"""
+    for cand_pw in _unlock_candidates(raw_pw):
+        try:
+            k_cand = derive(cand_pw, salt, n=kdf_n)
+            if decrypt(k_cand, check) == "vault-ok":
+                return k_cand, cand_pw
+        except Exception:
+            continue
+    return None, ""
+
+
+def _boot_id_changed(boot_now: str, last_boot: str) -> bool:
+    """容忍 ±1 分钟时钟边界采样抖动，避免同次开机误触发 boot_locked。"""
+    if not (boot_now and last_boot):
+        return False
+    try:
+        return abs(int(boot_now) - int(last_boot)) > 1
+    except ValueError:
+        return boot_now != last_boot
 
 
 def _rekey_everything(
@@ -681,15 +701,24 @@ def _clear_sensitive_clipboard() -> bool:
         if not expected:
             _CLIPBOARD["clear_at"] = 0.0
             return False
-        _CLIPBOARD["sha256"] = ""
-        _CLIPBOARD["clear_at"] = 0.0
-    cur_text = _win32_get_clipboard_text()
-    if cur_text is None or not cur_text:
-        return False
-    cur_hash = hashlib.sha256(cur_text.encode("utf-8")).hexdigest()
-    if not hmac.compare_digest(cur_hash, expected):
-        return False
-    return _win32_set_clipboard("", exclude_history=True)
+        cur_text = _win32_get_clipboard_text()
+        if cur_text is None:
+            # 剪贴板短暂被占用，保留状态等待下次 housekeeper 重试
+            return False
+        if not cur_text:
+            _CLIPBOARD["sha256"] = ""
+            _CLIPBOARD["clear_at"] = 0.0
+            return False
+        cur_hash = hashlib.sha256(cur_text.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(cur_hash, expected):
+            _CLIPBOARD["sha256"] = ""
+            _CLIPBOARD["clear_at"] = 0.0
+            return False
+        ok = _win32_set_clipboard("", exclude_history=True)
+        if ok:
+            _CLIPBOARD["sha256"] = ""
+            _CLIPBOARD["clear_at"] = 0.0
+        return ok
 
 
 def _maybe_clear_clipboard(now: float) -> bool:
@@ -702,86 +731,77 @@ def _maybe_clear_clipboard(now: float) -> bool:
 
 
 def _verify_master_password(raw_pw: str) -> tuple[bool, int, dict]:
-    """只认主密码的二次验密（不接受简易 PIN）。
-
-    删除救援密钥必须走这一条：手机或电脑的 4~6 位 PIN 被人瞄一眼就知道，
-    若能拿 PIN 删掉最后一把救援密钥，等于把用户的最后找回手段交给小偷。
-    """
-    wait = RATE_LIMITER.check()
-    if wait > 0:
-        return False, 429, {"error": f"尝试次数过多，请 {wait} 秒后再试", "code": "rate_limited"}
+    """只认主密码的二次验密（不接受简易 PIN），成功时附带归一化后的 matched_password。"""
     if not (raw_pw or "").strip():
         return False, 401, {"error": "请输入主密码以确认操作", "code": "master_required"}
-    with REPO.connect() as con:
-        salt = REPO.get_meta(con, "salt")
-        kdf_n = parse_kdf_n(REPO.get_meta(con, "kdf_n"))
-        check = REPO.get_meta(con, "check")
-    if not salt or not check:
-        return False, 400, {"error": "尚未初始化"}
-    for cand_pw in _unlock_candidates(raw_pw):
-        try:
-            if decrypt(derive(cand_pw, salt, n=kdf_n), check) == "vault-ok":
-                RATE_LIMITER.record_success()
-                return True, 200, {}
-        except Exception:
-            continue
-    cooldown = RATE_LIMITER.record_failure()
+    with RATE_LIMITER.guard():
+        wait = RATE_LIMITER.check()
+        if wait > 0:
+            return False, 429, {"error": f"尝试次数过多，请 {wait} 秒后再试", "code": "rate_limited"}
+        with REPO.connect() as con:
+            salt = REPO.get_meta(con, "salt")
+            kdf_n = parse_kdf_n(REPO.get_meta(con, "kdf_n"))
+            check = REPO.get_meta(con, "check")
+        if not salt or not check:
+            return False, 400, {"error": "尚未初始化"}
+        k_cand, matched_pw = _verify_master_candidates(raw_pw, salt, kdf_n, check)
+        if k_cand is not None:
+            RATE_LIMITER.record_success()
+            return True, 200, {"matched_password": matched_pw}
+        cooldown = RATE_LIMITER.record_failure()
     msg = f"主密码不对，请 {cooldown} 秒后再试" if cooldown else "主密码不对"
     return False, 401, {"error": msg, "code": "bad_master"}
 
 
 def _verify_stepup_password(raw_pw: str, current_key: bytes) -> tuple[bool, int, dict]:
     """高危操作二次验密（支持本机有效 PIN 码或主密码，共用防爆破限流）。"""
-    wait = RATE_LIMITER.check()
-    if wait > 0:
-        return False, 429, {"error": f"尝试次数过多，请 {wait} 秒后再试", "code": "rate_limited"}
     if not (raw_pw or "").strip():
         return False, 401, {"error": "请输入 PIN 码（简易密码）或主密码以确认操作", "code": "stepup_required"}
 
-    with REPO.connect() as con:
-        salt = REPO.get_meta(con, "salt")
-        kdf_n = parse_kdf_n(REPO.get_meta(con, "kdf_n"))
-        qsalt = REPO.get_meta(con, "qsalt")
-        wrap = REPO.get_meta(con, "wrap")
-        qver = (REPO.get_meta(con, "qver") or "").strip()
+    with RATE_LIMITER.guard():
+        wait = RATE_LIMITER.check()
+        if wait > 0:
+            return False, 429, {"error": f"尝试次数过多，请 {wait} 秒后再试", "code": "rate_limited"}
+        with REPO.connect() as con:
+            salt = REPO.get_meta(con, "salt")
+            kdf_n = parse_kdf_n(REPO.get_meta(con, "kdf_n"))
+            qsalt = REPO.get_meta(con, "qsalt")
+            wrap = REPO.get_meta(con, "wrap")
+            qver = (REPO.get_meta(con, "qver") or "").strip()
 
-    cands = _unlock_candidates(raw_pw)
-    env_now = _env_hash()
-    env_secret = _env_secret()
+        cands = _unlock_candidates(raw_pw)
+        env_now = _env_hash()
+        env_secret = _env_secret()
 
-    if qsalt and wrap and qver in ("2", "3"):
-        bind_material = env_secret if qver == "3" else env_now
-        if bind_material:
+        if qsalt and wrap and qver in ("2", "3"):
+            bind_material = env_secret if qver == "3" else env_now
+            if bind_material:
+                for cand_pw in cands:
+                    try:
+                        cand_key = base64.b64decode(decrypt(derive_bound(cand_pw, qsalt, bind_material), wrap))
+                        if len(cand_key) == 32 and hmac.compare_digest(cand_key, current_key):
+                            RATE_LIMITER.record_success()
+                            return True, 200, {}
+                    except Exception:
+                        continue
+
+        if salt:
             for cand_pw in cands:
                 try:
-                    cand_key = base64.b64decode(decrypt(derive_bound(cand_pw, qsalt, bind_material), wrap))
-                    if len(cand_key) == 32 and hmac.compare_digest(cand_key, current_key):
+                    k_cand = derive(cand_pw, salt, n=kdf_n)
+                    if hmac.compare_digest(k_cand, current_key):
                         RATE_LIMITER.record_success()
                         return True, 200, {}
                 except Exception:
                     continue
 
-    if salt:
-        for cand_pw in cands:
-            try:
-                k_cand = derive(cand_pw, salt, n=kdf_n)
-                if hmac.compare_digest(k_cand, current_key):
-                    RATE_LIMITER.record_success()
-                    return True, 200, {}
-            except Exception:
-                continue
-
-    cooldown = RATE_LIMITER.record_failure()
+        cooldown = RATE_LIMITER.record_failure()
     msg = f"PIN 码或主密码不对，请 {cooldown} 秒后再试" if cooldown else "PIN 码或主密码不对"
     return False, 401, {"error": msg, "code": "stepup_failed"}
 
 
 def touch_activity(refresh_idle: bool = True):
-    """刷新最近活动时间并取消待执行的空闲退出。
-
-    refresh_idle=False 用于窗口心跳：它只证明窗口还开着，不证明人在操作，
-    因此不能续命解锁态，否则自动锁屏永远不会触发。
-    """
+    """刷新最近活动时间并取消待执行的空闲退出。"""
     with _LOCK:
         SHUTDOWN_AT["t"] = 0.0
         if refresh_idle and STATE["key"] is not None:
@@ -789,31 +809,25 @@ def touch_activity(refresh_idle: bool = True):
 
 
 def cancel_shutdown():
-    SHUTDOWN_AT["t"] = 0.0
+    with _LOCK:
+        SHUTDOWN_AT["t"] = 0.0
 
 
 def _clear_key_state():
     STATE["key"] = None
     STATE["unlocked_at"] = 0.0
     STATE["last_active"] = 0.0
-    # 解锁方式跟着一起清：下次进来重新记，别让上一轮的「用密钥解锁」提示串到下一轮
     STATE["unlock_mode"] = ""
     SESSION["token"] = None
     REPO.close_vault()
     _clear_sensitive_clipboard()
-    # 锁库即作废可能还在跑的泄露扫描：不让任何后台线程拿着旧密码继续发包，
-    # 也不让旧结果留到下一次解锁（切库时更不允许串到新会话）。
     BREACH.cancel_and_clear()
 
 
 def _collect_breach_targets() -> dict:
-    """读当前账号密码，按明文聚合成 {密码: [账号 id]}。
-
-    只在已解锁时调用；单条解密失败直接跳过，不让一个坏条目拖垮整轮检测。
-    返回的明文只在内存里活一轮，交给 BREACH.start() 后马上被拆成 5 位前缀 + 35 位后缀，
-    不会进入任何响应体。
-    """
-    key = STATE["key"]
+    """读当前账号密码，按明文聚合成 {密码: [账号 id]}。"""
+    with _LOCK:
+        key = STATE["key"]
     if key is None:
         return {}
     pairs = []
@@ -822,9 +836,11 @@ def _collect_breach_targets() -> dict:
             "SELECT id, password_enc FROM accounts "
             "WHERE password_enc IS NOT NULL AND password_enc != ''"
         ).fetchall()
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    cipher = AESGCM(key)
     for row in rows:
         try:
-            plain = decrypt(key, row["password_enc"])
+            plain = decrypt(key, row["password_enc"], cipher=cipher)
         except Exception:
             continue
         if plain:
@@ -843,72 +859,61 @@ def _import_existing_keys() -> set:
 
 
 def _identity_index() -> dict:
-    """现有身份索引：(kind, value) -> id。"""
+    """现有身份索引：(kind, value.strip().lower()) -> id。"""
     with REPO.connect() as con:
         rows = con.execute("SELECT id, kind, value FROM identities").fetchall()
-    return {(row["kind"], row["value"]): row["id"] for row in rows}
+    return {(row["kind"], (row["value"] or "").strip().lower()): row["id"] for row in rows}
 
 
 def _apply_import_items(key: bytes, items: list) -> dict:
-    """把解析好的条目写进库：重复的跳过，邮箱/手机认成身份节点并联上账号。
-
-    写库仍走 save_account 那条既有事务（密码历史、TOTP、自定义字段一次到位），
-    不给导入另开一条写入路径——两条路径早晚会走歪。
-    """
-    existing = _import_existing_keys()
-    identities = _identity_index()
-    added = skipped = added_identities = 0
-    for item in items:
-        dedupe = importer.dedupe_key(item)
-        if dedupe in existing:
-            skipped += 1
-            continue
-        body = {
-            "platform": item.platform,
-            "username": item.username,
-            "password": item.password,
-            "url": item.url,
-            "note": item.note,
-            "category": item.category,
-        }
-        if item.totp:
-            body["totp_secret"] = item.totp
-        if item.custom_fields:
-            body["custom_fields"] = item.custom_fields
-        try:
-            aid = REPO.save_account(key, body)
-        except ValueError:
-            # 单条写不进去（例如平台名为空）不能拖垮整批
-            skipped += 1
-            continue
-        existing.add(dedupe)
-        added += 1
-        guess = importer.guess_identity(item.username)
-        if guess:
-            kind, value = guess
-            iid = identities.get((kind, value))
-            if iid is None:
-                try:
-                    iid = REPO.save_identity({"kind": kind, "value": value})
-                    identities[(kind, value)] = iid
-                    added_identities += 1
-                except ValueError:
-                    iid = None
-            if iid:
-                REPO.link(int(aid), int(iid))
-    return {"added": added, "skipped": skipped, "added_identities": added_identities}
+    """把解析好的条目写进库：单次批量事务落盘，重复的跳过，邮箱/手机认成身份节点并联上账号。"""
+    with REPO.batch():
+        existing = _import_existing_keys()
+        identities = _identity_index()
+        added = skipped = added_identities = 0
+        for item in items:
+            dedupe = importer.dedupe_key(item)
+            if dedupe in existing:
+                skipped += 1
+                continue
+            body = {
+                "platform": item.platform,
+                "username": item.username,
+                "password": item.password,
+                "url": item.url,
+                "note": item.note,
+                "category": item.category,
+            }
+            if item.totp:
+                body["totp_secret"] = item.totp
+            if item.custom_fields:
+                body["custom_fields"] = item.custom_fields
+            try:
+                aid = REPO.save_account(key, body)
+            except ValueError:
+                skipped += 1
+                continue
+            existing.add(dedupe)
+            added += 1
+            guess = importer.guess_identity(item.username)
+            if guess:
+                kind, value = guess
+                ikey = (kind, value.strip().lower())
+                iid = identities.get(ikey)
+                if iid is None:
+                    try:
+                        iid = REPO.save_identity({"kind": kind, "value": value})
+                        identities[ikey] = iid
+                        added_identities += 1
+                    except ValueError:
+                        iid = None
+                if iid:
+                    REPO.link(int(aid), int(iid))
+        return {"added": added, "skipped": skipped, "added_identities": added_identities}
 
 
 def _get_auto_lock_minutes() -> int:
-    try:
-        with REPO.connect() as con:
-            raw = REPO.get_meta(con, "auto_lock_minutes")
-        if raw is None:
-            return DEFAULT_AUTO_LOCK_MINUTES
-        val = int(raw)
-        return max(0, min(240, val))
-    except Exception:
-        return DEFAULT_AUTO_LOCK_MINUTES
+    return REPO.get_auto_lock_minutes(DEFAULT_AUTO_LOCK_MINUTES)
 
 
 def _cleanup_port_file():
@@ -942,34 +947,11 @@ def _load_sync_dir() -> str:
     return ""
 
 
-def _replace_with_retry(src: str, dst: str, retries: int = 5, delay: float = 0.05):
-    """Windows 上杀毒或云盘客户端短暂占用时做瞬时退避重试。"""
-    for attempt in range(retries):
-        try:
-            os.replace(src, dst)
-            return
-        except OSError:
-            if attempt == retries - 1:
-                raise
-            time.sleep(delay)
-
-
 def _save_sync_dir(sync_dir: str):
-    parent = os.path.dirname(os.path.abspath(SYNC_CONFIG_FILE))
-    os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{SYNC_CONFIG_FILE}.{secrets.token_hex(4)}.tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump({"sync_dir": sync_dir}, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        _replace_with_retry(tmp_path, SYNC_CONFIG_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_bytes(
+        SYNC_CONFIG_FILE,
+        json.dumps({"sync_dir": sync_dir}, ensure_ascii=False, indent=2).encode("utf-8"),
+    )
 
 
 def _detect_cloud_drive_candidates() -> list[str]:
@@ -997,24 +979,6 @@ def _detect_cloud_drive_candidates() -> list[str]:
     return out
 
 
-def _atomic_write_sync_file(target_path: str, blob: bytes):
-    parent = os.path.dirname(os.path.abspath(target_path))
-    os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{target_path}.{secrets.token_hex(5)}.tmp"
-    try:
-        with open(tmp_path, "wb") as f:
-            f.write(blob)
-            f.flush()
-            os.fsync(f.fileno())
-        _replace_with_retry(tmp_path, target_path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
-
 def _archive_sync_history(blob: bytes, prefix: str = "pwgraph"):
     """写入或覆盖前先在本机保留一份滚动历史快照（最多 _SYNC_HISTORY_MAX 份，绝不写进网盘同步目录）。"""
     os.makedirs(SYNC_HISTORY_DIR, exist_ok=True)
@@ -1023,7 +987,7 @@ def _archive_sync_history(blob: bytes, prefix: str = "pwgraph"):
     target = os.path.join(SYNC_HISTORY_DIR, name)
     if os.path.exists(target):
         target = os.path.join(SYNC_HISTORY_DIR, f"{prefix}-{stamp}-{secrets.token_hex(2)}.db")
-    _atomic_write_sync_file(target, blob)
+    atomic_write_bytes(target, blob)
     entries = []
     for fn in os.listdir(SYNC_HISTORY_DIR):
         if fn.endswith(".db"):
@@ -1192,29 +1156,24 @@ def housekeeper_loop():
         time.sleep(0.5)
         now = time.time()
 
-        # 1. 空闲自动锁定（清除内存密钥）与敏感剪贴板到期擦除
         _maybe_auto_lock(now)
         _maybe_clear_clipboard(now)
 
-        # 2. 清理超时失联客户端记录（>120 秒未心跳视为已关闭）
         with _LOCK:
             stale_cids = [cid for cid, ts in CLIENTS.items() if (now - ts) > 120]
             for cid in stale_cids:
                 CLIENTS.pop(cid, None)
             lost_all = bool(stale_cids) and not CLIENTS
-        # 页面全部失联（关窗时 leave 没送达也一样）：按关窗处理，宽限 3.5 秒退出
-        if lost_all and not SHUTDOWN_AT["t"]:
-            SHUTDOWN_AT["t"] = now + 3.5
-
-        # 3. 延迟退出判定（有暂存账号或仍有活跃页面则取消）
-        t = SHUTDOWN_AT["t"]
-        if t and now >= t:
-            with _LOCK:
-                has_pending = len(PENDING) > 0
-                has_clients = len(CLIENTS) > 0
-            if has_pending or has_clients:
-                SHUTDOWN_AT["t"] = 0.0
-                continue
+            if lost_all and not SHUTDOWN_AT["t"]:
+                SHUTDOWN_AT["t"] = now + 3.5
+            t = SHUTDOWN_AT["t"]
+            if t and now >= t:
+                if PENDING or CLIENTS:
+                    SHUTDOWN_AT["t"] = 0.0
+                    continue
+            else:
+                t = 0.0
+        if t:
             _cleanup_port_file()
             os._exit(0)
 
@@ -1369,25 +1328,46 @@ class Handler(SimpleHTTPRequestHandler):
     def _bytes(self, data: bytes, ctype: str, filename: str | None = None, code: int = 200):
         self.send_response(code)
         extra = {}
+        clean_ctype = (ctype or "application/octet-stream").replace("\r", "").replace("\n", "").strip() or "application/octet-stream"
         if filename:
-            # 中文文件名走 RFC 5987：只给 filename= 会在多数浏览器上乱码
-            ascii_fallback = filename.encode("ascii", "ignore").decode().strip() or "attachment"
+            safe_name = filename.replace("\r", "").replace("\n", "").replace('"', "").replace("\\", "_").replace("/", "_")
+            ascii_fallback = safe_name.encode("ascii", "ignore").decode().strip() or "attachment"
             extra["Content-Disposition"] = (
                 f'attachment; filename="{ascii_fallback}"; '
-                f"filename*=UTF-8''{quote(filename)}"
+                f"filename*=UTF-8''{quote(safe_name)}"
             )
-        self._send_common_headers(ctype, len(data), extra_headers=extra)
+        self._send_common_headers(clean_ctype, len(data), extra_headers=extra)
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_json(self) -> dict:
+    def _read_json(self) -> tuple[object, int, str]:
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0 or n > 16 * 1024 * 1024:
-                return {}
-            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except (TypeError, ValueError):
+            return None, 400, "Content-Length 无效"
+        if n <= 0:
+            return {}, 200, ""
+        if n > 16 * 1024 * 1024:
+            return None, 413, "请求体过大"
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8")), 200, ""
         except Exception:
-            return {}
+            return None, 400, "请求体不是合法 JSON"
+
+    @staticmethod
+    def _int_param(src, key: str, err_msg: str) -> int:
+        raw = src.get(key, [""])[0] if isinstance(src.get(key), list) else src.get(key)
+        try:
+            if isinstance(raw, bool):
+                raise ValueError
+            return int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(err_msg) from exc
+
+    def _finish_auth(self, key: bytes, payload: dict, mode: str = "master", code: int = 200):
+        session = _set_unlocked_state(key, mode)
+        _stamp_boot()
+        return self._json(payload, code, extra_headers={"Set-Cookie": _session_cookie_header(session)})
 
     def _require_key(self) -> bytes | None:
         with _LOCK:
@@ -1452,343 +1432,203 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _get_status(self):
+        meta, vault_encrypted = REPO.read_public_meta_fast()
+        initialized = "salt" in meta
+        has_quick = "qsalt" in meta
+        has_keyfile = "fwrap" in meta
+        qver = meta.get("qver", "").strip()
+        qenv = meta.get("qenv", "")
+        fwrap_epoch = meta.get("fwrap_key_epoch", "").strip()
+        key_epoch = meta.get("key_epoch", "").strip()
+        try:
+            pw_groups = int(meta.get("pw_groups") or 4)
+        except (TypeError, ValueError):
+            pw_groups = 4
+        with _LOCK:
+            unlocked = STATE["key"] is not None
+            pending_cnt = len(PENDING)
+            unlock_mode = str(STATE.get("unlock_mode") or "") if unlocked else ""
+        env_now = _env_hash()
+        return self._json({
+            "initialized": initialized,
+            "unlocked": unlocked,
+            "has_quick": has_quick,
+            "has_keyfile": has_keyfile,
+            "kf_count": len(kf.parse_kf_entries(meta.get("kf_entries"))),
+            "unlock_mode": unlock_mode,
+            "needs_quick_setup": initialized and unlocked and not has_quick,
+            "hint": "",
+            "pending": pending_cnt,
+            "name": meta.get("name", ""),
+            "auto_lock_minutes": _get_auto_lock_minutes(),
+            "csrf_token": CSRF_TOKEN,
+            "quick_env_bound": qver in ("2", "3"),
+            "env_changed": bool(qver in ("2", "3") and qenv and env_now and qenv != env_now),
+            "env_factors": len(ENV.get("factors") or {}) if env_now else 0,
+            "boot_lock": meta.get("boot_lock", "") == "1",
+            "pw_mode": (meta.get("pw_mode") or "single").strip() or "single",
+            "pw_groups": max(2, min(8, pw_groups)),
+            "hint_text": meta.get("hint_text", "") if has_quick else "",
+            "keyfile_created_at": meta.get("fwrap_created_at", "") if has_keyfile else "",
+            "key_created_at": meta.get("key_created_at", ""),
+            "keyfile_stale": bool(has_keyfile and fwrap_epoch and key_epoch and fwrap_epoch != key_epoch),
+            "vault_encrypted": vault_encrypted,
+            "version": APP_VERSION,
+        })
+
+    def _get_account_detail(self, path: str, qs: dict, key: bytes):
+        aid = self._int_param(qs, "id", "invalid id")
+        if path == "/api/reveal":
+            pw = REPO.reveal_password(key, aid)
+            if pw is None:
+                return self._json({"error": "not found"}, 404)
+            return self._json({"password": pw, "eval": evaluate_password(pw)})
+        if path == "/api/totp":
+            res = REPO.get_totp(key, aid, include_secret=(qs.get("secret", ["0"])[0] == "1"))
+            return self._json(res) if res is not None else self._json({"error": "not found"}, 404)
+        if path == "/api/custom_fields":
+            fields = REPO.get_custom_fields(key, aid)
+            return self._json({"fields": fields}) if fields is not None else self._json({"error": "not found"}, 404)
+        if path == "/api/recovery_codes":
+            codes = REPO.get_recovery_codes(key, aid)
+            return self._json({"codes": codes}) if codes is not None else self._json({"error": "not found"}, 404)
+        items = REPO.get_history(key, aid)
+        return self._json({"history": items}) if items is not None else self._json({"error": "not found"}, 404)
+
     # ---------- GET 路由 ----------
     def do_GET(self):
         parsed = urlparse(self.path)
-        path = parsed.path
-        qs = parse_qs(parsed.query)
-
+        path, qs = parsed.path, parse_qs(parsed.query)
         if not self._guard_request(path, "GET", qs):
             return
-
-        # 只有“人真的在操作”才续命解锁态：状态轮询、页面壳体、静态资源、
-        # 前端定时器发的自动刷新（X-PWGraph-Auto）都不算。
-        # GET 用白名单：未知路径（含 404）不能拿来刷活跃。
-        auto = (self.headers.get("X-PWGraph-Auto") or "").strip() == "1"
-        if not auto and path in _ACTIVITY_GET:
+        if (self.headers.get("X-PWGraph-Auto") or "").strip() != "1" and path in _ACTIVITY_GET:
             touch_activity()
 
-        if path == "/" or path == "/index.html":
+        if path in ("/", "/index.html"):
             return self._serve_file(os.path.join(STATIC, "index.html"), "text/html")
-
         if path.startswith("/static/"):
-            rel = path[len("/static/"):]
-            target = os.path.normpath(os.path.join(STATIC, rel))
+            target = os.path.normpath(os.path.join(STATIC, path[len("/static/"):]))
             static_root = os.path.abspath(STATIC)
             if not os.path.abspath(target).startswith(static_root + os.sep) and os.path.abspath(target) != static_root:
                 return self._json({"error": "forbidden"}, 403)
-            ctype = (
-                "application/javascript"
-                if target.endswith(".js")
-                else ("text/css" if target.endswith(".css") else "application/octet-stream")
-            )
+            ctype = "application/javascript" if target.endswith(".js") else ("text/css" if target.endswith(".css") else "application/octet-stream")
             return self._serve_file(target, ctype)
-
         if path == "/api/ping":
             if (qs.get("wake", ["0"])[0] or "").strip() == "1":
                 cancel_shutdown()
             return self._json({"ok": True, "app": "pwgraph", "port": SERVER_PORT, "db_id": _db_id()})
-
         if path == "/api/status":
-            with REPO.connect() as con:
-                initialized = REPO.get_meta(con, "salt") is not None
-                has_quick = REPO.get_meta(con, "qsalt") is not None
-                has_keyfile = REPO.get_meta(con, "fwrap") is not None
-                hint = REPO.get_meta(con, "hint") or ""
-                name = REPO.get_meta(con, "name") or ""
-                hint_pos = parse_positions(REPO.get_meta(con, "hint_positions"))
-                qver = (REPO.get_meta(con, "qver") or "").strip()
-                qenv = REPO.get_meta(con, "qenv") or ""
-                boot_lock = (REPO.get_meta(con, "boot_lock") or "") == "1"
-                hint_text = REPO.get_meta(con, "hint_text") or ""
-                keyfile_created_at = REPO.get_meta(con, "fwrap_created_at") or ""
-                key_created_at = REPO.get_meta(con, "key_created_at") or ""
-                fwrap_epoch = (REPO.get_meta(con, "fwrap_key_epoch") or "").strip()
-                key_epoch = (REPO.get_meta(con, "key_epoch") or "").strip()
-                pw_mode = (REPO.get_meta(con, "pw_mode") or "single").strip() or "single"
-                # 锁定态也能从明文头投影里数出登记了几把新版救援密钥（里面没有备注名）
-                kf_count = len(kf.parse_kf_entries(REPO.get_meta(con, "kf_entries")))
-                try:
-                    pw_groups = int(REPO.get_meta(con, "pw_groups") or 4)
-                except (TypeError, ValueError):
-                    pw_groups = 4
-            with _LOCK:
-                unlocked = STATE["key"] is not None
-                pending_cnt = len(PENDING)
-                # 与 unlocked 同一把锁里读，避免出现「已锁但带着上一轮的解锁方式」的中间态
-                unlock_mode = str(STATE.get("unlock_mode") or "") if unlocked else ""
-            env_now = _env_hash()
-            resp = {
-                "initialized": initialized,
-                "unlocked": unlocked,
-                "has_quick": has_quick,
-                "has_keyfile": has_keyfile,
-                "kf_count": kf_count,
-                # 这次是怎么进来的：keyfile 表示用户手上只有救援密钥，
-                # 界面据此提醒他重设主密码——那种人往往已经忘了旧主密码。
-                "unlock_mode": unlock_mode,
-                "needs_quick_setup": initialized and unlocked and not has_quick,
-                "hint": "",
-                "pending": pending_cnt,
-                "name": name,
-                "auto_lock_minutes": _get_auto_lock_minutes(),
-                "csrf_token": CSRF_TOKEN,
-                "quick_env_bound": qver in ("2", "3"),
-                "env_changed": bool(qver in ("2", "3") and qenv and env_now and qenv != env_now),
-                "env_factors": len(ENV.get("factors") or {}) if env_now else 0,
-                "boot_lock": boot_lock,
-                "pw_mode": pw_mode,
-                "pw_groups": max(2, min(8, pw_groups)),
-                "hint_text": hint_text if has_quick else "",
-                "keyfile_created_at": keyfile_created_at if has_keyfile else "",
-                "key_created_at": key_created_at,
-                # 密钥文件包的是哪一代钥匙；与当前世代不同 = 它打不开现在的库，只对旧备份有效
-                "keyfile_stale": bool(has_keyfile and fwrap_epoch and key_epoch and fwrap_epoch != key_epoch),
-                "vault_encrypted": REPO.is_encrypted_container(),
-                "version": APP_VERSION,
-            }
-            return self._json(resp)
+            return self._get_status()
+        if path == "/api/export":
+            return self._json({"error": "导出明文 JSON 需通过 POST 二次验证密码"}, 405)
 
+        key = self._require_key()
+        if key is None:
+            return
         if path == "/api/pending_list":
-            if self._require_key() is None:
-                return
             with _LOCK:
                 items = [{
-                    "idx": i,
-                    "platform": _as_str(x.get("platform")),
-                    "username": _as_str(x.get("username")),
-                    "url": _as_str(x.get("url")),
-                    "category": _as_str(x.get("category")),
-                    "note": _as_str(x.get("note")),
-                    "created_at": _as_str(x.get("created_at")),
+                    "idx": i, "platform": _as_str(x.get("platform")), "username": _as_str(x.get("username")),
+                    "url": _as_str(x.get("url")), "category": _as_str(x.get("category")),
+                    "note": _as_str(x.get("note")), "created_at": _as_str(x.get("created_at")),
                 } for i, x in enumerate(PENDING) if isinstance(x, dict)]
             return self._json({"items": items, "count": len(items)})
-
         if path == "/api/breach_check/status":
-            if self._require_key() is None:
-                return
             return self._json(BREACH.snapshot())
-
         if path == "/api/trash":
-            if self._require_key() is None:
-                return
             return self._json({"items": REPO.list_trash()})
-
         if path == "/api/attachment/list":
-            if self._require_key() is None:
-                return
             try:
-                account_id = int(qs.get("account_id", [""])[0])
-            except (TypeError, ValueError):
-                return self._json({"error": "缺少账号 id"}, 400)
+                account_id = self._int_param(qs, "account_id", "缺少账号 id")
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
             return self._json({"items": REPO.list_attachments(account_id)})
-
         if path == "/api/attachment":
-            key = self._require_key()
-            if key is None:
-                return
             try:
-                attachment_id = int(qs.get("id", [""])[0])
-            except (TypeError, ValueError):
-                return self._json({"error": "缺少附件 id"}, 400)
+                attachment_id = self._int_param(qs, "id", "缺少附件 id")
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, 400)
             try:
                 att = REPO.get_attachment(key, attachment_id)
             except Exception:
                 return self._json({"error": "附件解密失败，可能已损坏"}, 500)
             if att is None:
                 return self._json({"error": "附件不存在"}, 404)
-            return self._bytes(
-                att["data"],
-                att["mime"] or "application/octet-stream",
-                att["name"] or "attachment",
-            )
-
+            return self._bytes(att["data"], att["mime"] or "application/octet-stream", att["name"] or "attachment")
         if path == "/api/graph":
-            key = self._require_key()
-            if key is None:
-                return
             return self._json(REPO.build_graph_and_audit(key))
-
-        if path == "/api/reveal":
-            key = self._require_key()
-            if key is None:
-                return
+        if path in ("/api/reveal", "/api/totp", "/api/custom_fields", "/api/recovery_codes", "/api/history"):
             try:
-                aid = int(qs.get("id", [""])[0])
-            except ValueError:
-                return self._json({"error": "invalid id"}, 400)
-            try:
-                pw = REPO.reveal_password(key, aid)
-            except Exception:
-                return self._json({"error": "decrypt failed"}, 500)
-            if pw is None:
-                return self._json({"error": "not found"}, 404)
-            return self._json({"password": pw, "eval": evaluate_password(pw)})
-
-        if path == "/api/totp":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                aid = int(qs.get("id", [""])[0])
-            except ValueError:
-                return self._json({"error": "invalid id"}, 400)
-            include_secret = qs.get("secret", ["0"])[0] == "1"
-            try:
-                res = REPO.get_totp(key, aid, include_secret=include_secret)
+                return self._get_account_detail(path, qs, key)
             except ValueError as exc:
                 return self._json({"error": str(exc)}, 400)
             except Exception:
                 return self._json({"error": "decrypt failed"}, 500)
-            if res is None:
-                return self._json({"error": "not found"}, 404)
-            return self._json(res)
-
         if path == "/api/totp_all":
-            key = self._require_key()
-            if key is None:
-                return
             return self._json({"items": REPO.list_totp(key)})
-
-        if path == "/api/custom_fields":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                aid = int(qs.get("id", [""])[0])
-            except ValueError:
-                return self._json({"error": "invalid id"}, 400)
-            try:
-                fields = REPO.get_custom_fields(key, aid)
-            except Exception:
-                return self._json({"error": "decrypt failed"}, 500)
-            if fields is None:
-                return self._json({"error": "not found"}, 404)
-            return self._json({"fields": fields})
-
-        if path == "/api/recovery_codes":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                aid = int(qs.get("id", [""])[0])
-            except ValueError:
-                return self._json({"error": "invalid id"}, 400)
-            try:
-                codes = REPO.get_recovery_codes(key, aid)
-            except Exception:
-                return self._json({"error": "decrypt failed"}, 500)
-            if codes is None:
-                return self._json({"error": "not found"}, 404)
-            return self._json({"codes": codes})
-
-        if path == "/api/history":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                aid = int(qs.get("id", [""])[0])
-            except ValueError:
-                return self._json({"error": "invalid id"}, 400)
-            items = REPO.get_history(key, aid)
-            if items is None:
-                return self._json({"error": "not found"}, 404)
-            return self._json({"history": items})
-
-        if path == "/api/export":
-            return self._json({"error": "导出明文 JSON 需通过 POST 二次验证密码"}, 405)
-
         if path == "/api/backup_db":
-            key = self._require_key()
-            if key is None:
-                return
-            raw = REPO.backup_sqlite_bytes()
             stamp = datetime.date.today().isoformat()
-            return self._bytes(raw, "application/octet-stream", filename=f"pwgraph-vault-{stamp}.db")
-
+            return self._bytes(REPO.backup_sqlite_bytes(), "application/octet-stream", filename=f"pwgraph-vault-{stamp}.db")
         if path == "/api/sync/console":
-            key = self._require_key()
-            if key is None:
-                return
             return self._json(_sync_console())
-
         if path == "/api/sync/status":
-            key = self._require_key()
-            if key is None:
-                return
             return self._json(_build_sync_status(key))
-
         return self._json({"error": "not found"}, 404)
 
-    # ---------- POST 路由 ----------
-    def do_POST(self):
-        global PENDING, _PENDING_SEQ
-        parsed = urlparse(self.path)
-        path = parsed.path
-        qs = parse_qs(parsed.query)
+    def _exec_rekey(
+        self,
+        old_key: bytes,
+        new_key: bytes,
+        meta_updates: dict,
+        *,
+        delete_fwrap: bool = False,
+        delete_meta_keys: tuple = (),
+        purge_corrupted: dict | None = None,
+        err_prefix: str = "重加密失败，原库未受影响",
+    ) -> tuple[bool, int, bool]:
+        """统一执行库内重加密+同步外壳迁移，并把 CorruptedVaultRows 转为 409 清单响应。"""
+        try:
+            changed, sync_ok = _rekey_everything(
+                old_key, new_key, meta_updates,
+                delete_fwrap=delete_fwrap,
+                delete_meta_keys=delete_meta_keys,
+                purge_corrupted=purge_corrupted,
+            )
+            return True, changed, sync_ok
+        except CorruptedVaultRows as exc:
+            self._json({
+                "error": str(exc),
+                "corrupted": [{"table": t, "id": i, "reason": r} for t, i, r in exc.rows],
+                "can_purge": True,
+            }, 409)
+            return False, 0, False
+        except Exception as exc:
+            self._json({"error": f"{err_prefix}：{exc}"}, 500)
+            return False, 0, False
 
-        if not self._guard_request(path, "POST", qs):
-            return
+    def _post_init(self, body: dict):
+        master = normalize_password((body.get("master") or "").strip())
+        quick = normalize_password((body.get("quick") or "").strip())
+        if len(master) < 8:
+            return self._json({"error": "主密码至少 8 位"}, 400)
+        if len(quick) < 4:
+            return self._json({"error": "简易密码至少 4 位"}, 400)
+        if quick == master:
+            return self._json({"error": "简易密码不能和主密码一样"}, 400)
 
-        if path not in ("/api/shutdown", "/api/client_leave"):
-            if path == "/api/client_heartbeat":
-                # 心跳只续命服务，不续命解锁态
-                touch_activity(refresh_idle=False)
-            elif path in _ACTIVITY_EXEMPT_POST:
-                # 解锁尝试（无论成败）不续命解锁态，否则错密码重试能无限保活
-                pass
-            elif (self.headers.get("X-PWGraph-Auto") or "").strip() != "1":
-                touch_activity()
-
-        body = self._read_json()
-        if path != "/api/quick_add_batch" and not isinstance(body, dict):
-            return self._json({"error": "请求体必须为 JSON 对象"}, 400)
-
-        if path == "/api/client_heartbeat":
-            cid = str(body.get("cid") or "").strip()
-            with _LOCK:
-                if cid:
-                    CLIENTS[cid] = time.time()
-                # 心跳顺带回报解锁态：空闲锁定发生在 housekeeper 线程里，前端收不到任何通知，
-                # 不在这里告诉它，界面就会一直摆着已经解密的账号，直到下一次点击撞上 401。
-                unlocked = STATE["key"] is not None
-            return self._json({"ok": True, "unlocked": unlocked})
-
-        if path == "/api/client_leave":
-            cid = str((qs.get("cid", [""])[0]) or body.get("cid") or "").strip()
-            with _LOCK:
-                if cid:
-                    CLIENTS.pop(cid, None)
-                remaining_clients = len(CLIENTS)
-                has_pending = len(PENDING) > 0
-            if remaining_clients == 0 and not has_pending:
-                SHUTDOWN_AT["t"] = time.time() + 3.5
-            return self._json({"ok": True})
-
-        if path == "/api/init":
-            master = normalize_password((body.get("master") or "").strip())
-            quick = normalize_password((body.get("quick") or "").strip())
-            if len(master) < 8:
-                return self._json({"error": "主密码至少 8 位"}, 400)
-            if len(quick) < 4:
-                return self._json({"error": "简易密码至少 4 位"}, 400)
-            if quick == master:
-                return self._json({"error": "简易密码不能和主密码一样"}, 400)
-
-            env_now = _env_hash()
-            env_secret = _env_secret()
-            with _LOCK:
-                with REPO.connect() as con:
-                    if REPO.get_meta(con, "salt") is not None:
-                        return self._json({"error": "already initialized"}, 400)
-                salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-                key = derive(master, salt, n=SCRYPT_N_STRONG)
-
-                quick_meta = {}
-                quick_del = ["hint", "hint_positions"]
-                quick_bound = _apply_quick_wrap_meta(quick_meta, quick_del, quick, key, env_now, env_secret)
-
-                REPO.open_vault(key)
+        env_now, env_secret = _env_hash(), _env_secret()
+        with _LOCK:
+            with REPO.connect() as con:
+                if REPO.get_meta(con, "salt") is not None:
+                    return self._json({"error": "already initialized"}, 400)
+            salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            key = derive(master, salt, n=SCRYPT_N_STRONG)
+            quick_meta: dict[str, str] = {}
+            quick_del = ["hint", "hint_positions"]
+            quick_bound = _apply_quick_wrap_meta(quick_meta, quick_del, quick, key, env_now, env_secret)
+            REPO.open_vault(key)
+            with REPO.batch():
                 with REPO.connect() as con:
                     REPO.set_meta(con, "salt", salt)
                     REPO.set_meta(con, "kdf_n", str(SCRYPT_N_STRONG))
@@ -1813,419 +1653,255 @@ class Handler(SimpleHTTPRequestHandler):
                         except (TypeError, ValueError):
                             groups = 4
                         REPO.set_meta(con, "pw_groups", str(groups))
-                session = _set_unlocked_state_locked(key)
-            committed = 0  # 暂存不再自动入库：解锁后由前端逐条确认
-            return self._json({
-                "ok": True,
-                "hint": "",
-                "quick_disabled": not quick_bound,
-                "pending_committed": committed,
-            }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
+            session = _set_unlocked_state_locked(key)
+        return self._json({
+            "ok": True, "hint": "", "quick_disabled": not quick_bound, "pending_committed": 0,
+        }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
 
-        if path == "/api/unlock":
+    def _post_unlock(self, body: dict):
+        raw_pw = body.get("password") or ""
+        cands = _unlock_candidates(raw_pw)
+        env_now, env_secret, boot_now = _env_hash(), _env_secret(), current_boot_id()
+
+        with RATE_LIMITER.guard():
             wait = RATE_LIMITER.check()
             if wait > 0:
                 return self._json({"error": f"尝试次数过多，请 {wait} 秒后再试"}, 429)
-
-            with REPO.connect() as con:
-                salt = REPO.get_meta(con, "salt")
-                kdf_n = parse_kdf_n(REPO.get_meta(con, "kdf_n"))
-                check = REPO.get_meta(con, "check")
-                qsalt = REPO.get_meta(con, "qsalt")
-                wrap = REPO.get_meta(con, "wrap")
-                qver = (REPO.get_meta(con, "qver") or "").strip()
-                boot_lock = (REPO.get_meta(con, "boot_lock") or "") == "1"
-                last_boot = REPO.get_meta(con, "last_boot") or ""
+            meta, _ = REPO.read_public_meta_fast()
+            salt = meta.get("salt")
             if not salt:
                 return self._json({"error": "尚未初始化"}, 400)
-            raw_pw = body.get("password") or ""
-            cands = _unlock_candidates(raw_pw)
-            env_now = _env_hash()
-            env_secret = _env_secret()
-            boot_now = current_boot_id()
+            kdf_n = parse_kdf_n(meta.get("kdf_n"))
+            check = meta.get("check") or ""
+            qsalt, wrap, qver = meta.get("qsalt"), meta.get("wrap"), meta.get("qver", "").strip()
+            boot_blocked = bool(qsalt and wrap and meta.get("boot_lock") == "1" and _boot_id_changed(boot_now, meta.get("last_boot", "")))
 
-            # “每次开机需主密码”：开机标识不一致时，只拦所有版本简易密码，不拦主密码
-            boot_blocked = bool(
-                qsalt and wrap and boot_lock and last_boot and boot_now and boot_now != last_boot
-            )
-
+            master_key = None
+            upgrade_from_pw = None
             if qsalt and wrap and not boot_blocked:
-                master_key = None
-                upgrade_from_pw = None
                 for cand_pw in cands:
-                    if qver == "3":
-                        if env_secret:
-                            try:
-                                cand = base64.b64decode(decrypt(derive_bound(cand_pw, qsalt, env_secret), wrap))
-                                if decrypt(cand, check) == "vault-ok":
-                                    master_key = cand
-                                    break
-                            except Exception:
-                                master_key = None
-                    elif qver == "2":
-                        if env_now:
-                            try:
-                                cand = base64.b64decode(decrypt(derive_bound(cand_pw, qsalt, env_now), wrap))
-                                if decrypt(cand, check) == "vault-ok":
-                                    master_key = cand
-                                    upgrade_from_pw = normalize_password(cand_pw)
-                                    break
-                            except Exception:
-                                master_key = None
-                    elif env_now and env_secret:
-                        # 旧库（未绑定环境）：仅在当前硬件特征可用时用纯口令解一次，成功后立即升级为 qver=3 隔离绑定
-                        try:
+                    try:
+                        if qver == "3" and env_secret:
+                            cand = base64.b64decode(decrypt(derive_bound(cand_pw, qsalt, env_secret), wrap))
+                        elif qver == "2" and env_now:
+                            cand = base64.b64decode(decrypt(derive_bound(cand_pw, qsalt, env_now), wrap))
+                            upgrade_from_pw = normalize_password(cand_pw)
+                        elif qver not in ("2", "3") and env_now and env_secret:
                             cand = base64.b64decode(decrypt(derive(cand_pw, qsalt), wrap))
-                            if decrypt(cand, check) == "vault-ok":
-                                master_key = cand
-                                upgrade_from_pw = normalize_password(cand_pw)
-                                break
-                        except Exception:
-                            master_key = None
-                if master_key is not None:
-                    open_err = _open_vault_for_unlock(master_key)
-                    if open_err:
-                        return self._json({"error": open_err}, 500)
-                    if upgrade_from_pw is not None and env_now and env_secret:
-                        try:
-                            with REPO.connect() as con2:
-                                REPO.set_meta(con2, "wrap", encrypt(
-                                    derive_bound(upgrade_from_pw, qsalt, env_secret),
-                                    base64.b64encode(master_key).decode("ascii"),
-                                ))
-                                REPO.set_meta(con2, "qver", "3")
-                                REPO.set_meta(con2, "qenv", env_now)
-                        except Exception:
-                            pass
-                    RATE_LIMITER.record_success()
-                    session = _set_unlocked_state(master_key)
-                    _stamp_boot()
-                    committed = 0  # 暂存不再自动入库
-                    return self._json({"ok": True, "mode": "quick", "pending_committed": committed},
-                                      extra_headers={"Set-Cookie": _session_cookie_header(session)})
+                            upgrade_from_pw = normalize_password(cand_pw)
+                        else:
+                            continue
+                        if decrypt(cand, check) == "vault-ok":
+                            master_key = cand
+                            break
+                    except Exception:
+                        continue
 
-            key = None
-            for cand_pw in cands:
+            if master_key is not None:
+                RATE_LIMITER.record_success()
+                unlock_mode = "quick"
+                key_to_open = master_key
+            else:
+                key_to_open, _ = _verify_master_candidates(raw_pw, salt, kdf_n, check)
+                if key_to_open is None:
+                    cooldown = RATE_LIMITER.record_failure()
+                    if boot_blocked:
+                        msg = f"刚重启过，需要先用主密码解锁一次（请 {cooldown} 秒后再试）" if cooldown else "刚重启过，需要先用主密码解锁一次"
+                        return self._json({"error": msg, "code": "boot_locked"}, 403)
+                    return self._json({"error": f"密码不对，请 {cooldown} 秒后再试" if cooldown else "密码不对"}, 401)
+                RATE_LIMITER.record_success()
+                unlock_mode = "master"
+
+        open_err = _open_vault_for_unlock(key_to_open)
+        if open_err:
+            return self._json({"error": open_err}, 500)
+        with REPO.batch():
+            if unlock_mode == "quick" and upgrade_from_pw is not None and env_now and env_secret:
                 try:
-                    k_cand = derive(cand_pw, salt, n=kdf_n)
-                    if decrypt(k_cand, check) == "vault-ok":
-                        key = k_cand
-                        break
+                    REPO.update_meta_batch({
+                        "wrap": encrypt(derive_bound(upgrade_from_pw, qsalt, env_secret), base64.b64encode(key_to_open).decode("ascii")),
+                        "qver": "3",
+                        "qenv": env_now,
+                    })
                 except Exception:
-                    continue
-            if key is None:
-                cooldown = RATE_LIMITER.record_failure()
-                if boot_blocked:
-                    msg = (
-                        f"刚重启过，需要先用主密码解锁一次（请 {cooldown} 秒后再试）"
-                        if cooldown else "刚重启过，需要先用主密码解锁一次"
-                    )
-                    return self._json({
-                        "error": msg,
-                        "code": "boot_locked",
-                    }, 403)
-                msg = f"密码不对，请 {cooldown} 秒后再试" if cooldown else "密码不对"
-                return self._json({"error": msg}, 401)
-
-            open_err = _open_vault_for_unlock(key)
-            if open_err:
-                return self._json({"error": open_err}, 500)
-            RATE_LIMITER.record_success()
-            session = _set_unlocked_state(key)
+                    pass
             _stamp_boot()
-            committed = 0  # 暂存不再自动入库
-            return self._json({
-                "ok": True,
-                "mode": "master",
-                "needs_quick_setup": qsalt is None,
-                "pending_committed": committed,
-            }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
+        payload = {"ok": True, "mode": unlock_mode, "pending_committed": 0}
+        if unlock_mode == "master":
+            payload["needs_quick_setup"] = qsalt is None
+        return self._finish_auth(key_to_open, payload)
 
-        if path == "/api/quick":
+    def _post_quick(self, body: dict):
+        raw_master = body.get("master") or ""
+        quick = normalize_password((body.get("quick") or "").strip())
+        if len(quick) < 4:
+            return self._json({"error": "简易密码至少 4 位"}, 400)
+        with RATE_LIMITER.guard():
             wait = RATE_LIMITER.check()
             if wait > 0:
                 return self._json({"error": f"尝试次数过多，请 {wait} 秒后再试"}, 429)
-            raw_master = body.get("master") or ""
-            quick = normalize_password((body.get("quick") or "").strip())
-            if len(quick) < 4:
-                return self._json({"error": "简易密码至少 4 位"}, 400)
-
-            with REPO.connect() as con:
-                salt = REPO.get_meta(con, "salt")
-                kdf_n = parse_kdf_n(REPO.get_meta(con, "kdf_n"))
-                check = REPO.get_meta(con, "check")
-                old_positions = parse_positions(REPO.get_meta(con, "hint_positions"))
+            meta, _ = REPO.read_public_meta_fast()
+            salt = meta.get("salt")
             if not salt:
                 return self._json({"error": "尚未初始化"}, 400)
-
-            key = None
-            matched_master = ""
-            for cand_pw in _unlock_candidates(raw_master):
-                try:
-                    k_cand = derive(cand_pw, salt, n=kdf_n)
-                    if decrypt(k_cand, check) == "vault-ok":
-                        key = k_cand
-                        matched_master = cand_pw
-                        break
-                except Exception:
-                    continue
+            key, matched_master = _verify_master_candidates(raw_master, salt, parse_kdf_n(meta.get("kdf_n")), meta.get("check") or "")
             if key is None:
                 cooldown = RATE_LIMITER.record_failure()
-                msg = f"主密码不对，请 {cooldown} 秒后再试" if cooldown else "主密码不对"
-                return self._json({"error": msg}, 401)
-
+                return self._json({"error": f"主密码不对，请 {cooldown} 秒后再试" if cooldown else "主密码不对"}, 401)
             if quick == normalize_password(matched_master.strip()):
                 return self._json({"error": "简易密码不能和主密码一样"}, 400)
-
-            open_err = _open_vault_for_unlock(key)
-            if open_err:
-                return self._json({"error": open_err}, 500)
             RATE_LIMITER.record_success()
-            env_now = _env_hash()
-            env_secret = _env_secret()
-            quick_meta = {}
-            quick_del = ["hint", "hint_positions"]
-            quick_bound = _apply_quick_wrap_meta(quick_meta, quick_del, quick, key, env_now, env_secret)
-            REPO.update_meta_batch(quick_meta, delete_keys=tuple(quick_del))
-            session = _set_unlocked_state(key, "quick")
-            _stamp_boot()
-            if not quick_bound:
-                return self._json({
-                    "error": "当前环境无法采集本机硬件特征，已停用简易密码以防离线爆破，请使用主密码解锁",
-                    "code": "env_unavailable",
-                }, 400, extra_headers={"Set-Cookie": _session_cookie_header(session)})
-            committed = 0  # 暂存不再自动入库
-            return self._json({"ok": True, "hint": "", "pending_committed": committed},
-                              extra_headers={"Set-Cookie": _session_cookie_header(session)})
 
-        if path == "/api/change_master":
+        open_err = _open_vault_for_unlock(key)
+        if open_err:
+            return self._json({"error": open_err}, 500)
+        quick_meta: dict[str, str] = {}
+        quick_del = ["hint", "hint_positions"]
+        quick_bound = _apply_quick_wrap_meta(quick_meta, quick_del, quick, key, _env_hash(), _env_secret())
+        with REPO.batch():
+            REPO.update_meta_batch(quick_meta, delete_keys=tuple(quick_del))
+            _stamp_boot()
+        if not quick_bound:
+            return self._finish_auth(key, {
+                "error": "当前环境无法采集本机硬件特征，已停用简易密码以防离线爆破，请使用主密码解锁",
+                "code": "env_unavailable",
+            }, mode="quick", code=400)
+        return self._finish_auth(key, {"ok": True, "hint": "", "pending_committed": 0}, mode="quick")
+
+    def _post_change_master(self, body: dict):
+        raw_old = body.get("old") or ""
+        new = normalize_password((body.get("new") or "").strip())
+        quick = normalize_password((body.get("quick") or "").strip())
+        with RATE_LIMITER.guard():
             wait = RATE_LIMITER.check()
             if wait > 0:
                 return self._json({"error": f"尝试次数过多，请 {wait} 秒后再试"}, 429)
-            raw_old = body.get("old") or ""
-            new = normalize_password((body.get("new") or "").strip())
-            quick = normalize_password((body.get("quick") or "").strip())
-            positions = parse_positions(body.get("positions"))
-
-            with REPO.connect() as con:
-                salt = REPO.get_meta(con, "salt")
-                kdf_n = parse_kdf_n(REPO.get_meta(con, "kdf_n"))
-                check = REPO.get_meta(con, "check")
-                old_pos = parse_positions(REPO.get_meta(con, "hint_positions"))
+            meta, _ = REPO.read_public_meta_fast()
+            salt = meta.get("salt")
             if not salt:
                 return self._json({"error": "尚未初始化"}, 400)
-
-            old_key = None
-            matched_old = ""
-            for cand_pw in _unlock_candidates(raw_old):
-                try:
-                    k_cand = derive(cand_pw, salt, n=kdf_n)
-                    if decrypt(k_cand, check) == "vault-ok":
-                        old_key = k_cand
-                        matched_old = cand_pw
-                        break
-                except Exception:
-                    continue
+            old_key, matched_old = _verify_master_candidates(raw_old, salt, parse_kdf_n(meta.get("kdf_n")), meta.get("check") or "")
             if old_key is None:
                 cooldown = RATE_LIMITER.record_failure()
-                msg = f"原主密码不对，请 {cooldown} 秒后再试" if cooldown else "原主密码不对"
-                return self._json({"error": msg}, 401)
+                return self._json({"error": f"原主密码不对，请 {cooldown} 秒后再试" if cooldown else "原主密码不对"}, 401)
             RATE_LIMITER.record_success()
 
-            if new:
-                if len(new) < 8:
-                    return self._json({"error": "新主密码至少 8 位"}, 400)
-                if quick and quick == new:
-                    return self._json({"error": "简易密码不能和主密码一样"}, 400)
-                new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-                new_key = derive(new, new_salt, n=SCRYPT_N_STRONG)
-            else:
-                if quick and quick == normalize_password(matched_old.strip()):
-                    return self._json({"error": "简易密码不能和主密码一样"}, 400)
-                new_salt, new_key = salt, old_key
+        if new:
+            if len(new) < 8:
+                return self._json({"error": "新主密码至少 8 位"}, 400)
+            if quick and quick == new:
+                return self._json({"error": "简易密码不能和主密码一样"}, 400)
+            new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            new_key = derive(new, new_salt, n=SCRYPT_N_STRONG)
+        else:
+            if quick and quick == normalize_password(matched_old.strip()):
+                return self._json({"error": "简易密码不能和主密码一样"}, 400)
+            new_salt, new_key = salt, old_key
 
-            meta_updates = {}
-            if new:
-                meta_updates["salt"] = new_salt
-                meta_updates["kdf_n"] = str(SCRYPT_N_STRONG)
-                meta_updates["check"] = encrypt(new_key, "vault-ok")
-            if "hint_text" in body:
-                meta_updates["hint_text"] = str(body.get("hint_text") or "").strip()[:200]
-            if "pw_mode" in body:
-                mode = "words" if str(body.get("pw_mode")) == "words" else "single"
-                meta_updates["pw_mode"] = mode
-                if mode == "words":
-                    try:
-                        groups = max(2, min(8, int(body.get("pw_groups") or 4)))
-                    except (TypeError, ValueError):
-                        groups = 4
-                    meta_updates["pw_groups"] = str(groups)
-            delete_meta_keys: list[str] = ["hint", "hint_positions"]
-            quick_bound = True
-            if quick:
-                if len(quick) < 4:
-                    return self._json({"error": "简易密码至少 4 位"}, 400)
-                env_now = _env_hash()
-                env_secret = _env_secret()
-                quick_bound = _apply_quick_wrap_meta(meta_updates, delete_meta_keys, quick, new_key, env_now, env_secret)
-            elif new:
-                # 改了主密码但没重新传简易密码时，旧 wrap 仍包裹着 old_key，必须提示或要求传 quick
-                return self._json({"error": "修改主密码时请同时输入当前或新的简易密码"}, 400)
-
-            open_err = _open_vault_for_unlock(old_key)
-            if open_err:
-                return self._json({"error": open_err}, 500)
-
-            # 已启用密钥文件时不需要它到场：库不记历史，密钥文件保留在原位，
-            # 只把它的世代号与当前拉开，界面上会写明「它只对旧备份有效」。
-            purge_corrupted = _parse_purge_body(body.get("purge_corrupted"))
-            try:
-                if new:
-                    changed, sync_ok = _rekey_everything(
-                        old_key,
-                        new_key,
-                        meta_updates,
-                        delete_fwrap=False,
-                        delete_meta_keys=tuple(delete_meta_keys),
-                        purge_corrupted=purge_corrupted,
-                    )
-                else:
-                    REPO.update_meta_batch(meta_updates, delete_keys=tuple(delete_meta_keys))
-                    changed, sync_ok = 0, True
-            except CorruptedVaultRows as exc:
-                # 有解不开的密文行：整批已回滚，库一行未改。把清单交给用户，
-                # 让他选「删掉这几条再改」或「先不改」——静默跳过等于把它们永久锁死。
-                return self._json({
-                    "error": str(exc),
-                    "corrupted": [
-                        {"table": t, "id": i, "reason": r} for t, i, r in exc.rows
-                    ],
-                    "can_purge": True,
-                }, 409)
-            except Exception as exc:
-                return self._json({"error": f"重加密失败，原库未受影响：{exc}"}, 500)
-
-            session = _set_unlocked_state(new_key)
-            _stamp_boot()
-            return self._json({
-                "ok": True,
-                "hint": "",
-                "quick_disabled": not quick_bound,
-                "reencrypted": changed,
-                "sync_repair_needed": not sync_ok,
-                "keyfile_reset": False,
-            }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
-
-        if path == "/api/update_check":
-            # 手动检查更新：只问一次 GitHub，不碰库内任何数据；带 60 秒缓存
-            return self._json(fetch_latest_release())
-
-        if path == "/api/inspect_vault_file":
-            if self._require_key() is None:
-                return
-            try:
-                blob = base64.b64decode(str(body.get("data") or ""), validate=True)
-            except Exception:
-                return self._json({"error": "文件内容读不出来"}, 400)
-            if not blob.startswith(b"PWGRAPH_VAULT_V1"):
-                return self._json({"error": "这不是 pwgraph 的加密库文件"}, 400)
-            try:
-                meta, _nonce, _ct = VaultRepository._parse_pwv1_bytes(blob)
-            except Exception as exc:
-                return self._json({"error": f"库文件结构损坏：{exc}"}, 400)
-            return self._json({
-                "ok": True,
-                "name": str(meta.get("name") or ""),
-                "key_created_at": str(meta.get("key_created_at") or ""),
-                "has_keyfile": bool(meta.get("fwrap")),
-                "keyfile_created_at": str(meta.get("fwrap_created_at") or ""),
-                "size": len(blob),
-            })
-
-        if path == "/api/import_vault_merge":
-            # 把另一份库（手机库、旧备份）的数据并进当前库：跨库配对 + 两阶段落地，
-            # 失败时当前库原样不动。外来容器只在内存里开，不落盘。
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                blob = base64.b64decode(str(body.get("data") or ""), validate=True)
-            except Exception:
-                return self._json({"error": "文件内容读不出来"}, 400)
-            if not blob.startswith(b"PWGRAPH_VAULT_V1"):
-                return self._json({"error": "这不是 pwgraph 的加密库文件"}, 400)
-            try:
-                header_meta, nonce, ct = VaultRepository._parse_pwv1_bytes(blob)
-            except Exception as exc:
-                return self._json({"error": f"库文件结构损坏：{exc}"}, 400)
-
-            import security as _security
-            from sync_apply import (ApplyFailed, DigestMismatch, PlanNotReady,
-                                    commit_staged, stage_apply)
-            from sync_crossvault import merge_cross_vault
-            from sync_merge import derive_key as derive_foreign_key
-            from sync_merge import read_view_con
-            from sync_protocol import build_override_plan
-
-            # ① 先用当前会话钥匙试；② 解不开再按文件头 salt/kdf_n 用用户给的主密码派生。
-            sqlite_bytes = None
-            foreign_key = None
-            try:
-                sqlite_bytes = _security.AESGCM(key).decrypt(nonce, ct, b"PWGRAPH_VAULT_V1")
-                foreign_key = key
-            except Exception:
-                sqlite_bytes = None
-            if sqlite_bytes is None:
-                password = str(body.get("password") or "")
-                if password:
-                    try:
-                        cand = derive_foreign_key(header_meta, password)
-                    except Exception:
-                        cand = None
-                    if cand is not None:
-                        try:
-                            sqlite_bytes = _security.AESGCM(cand).decrypt(
-                                nonce, ct, b"PWGRAPH_VAULT_V1")
-                            foreign_key = cand
-                        except Exception:
-                            sqlite_bytes = None
-            if sqlite_bytes is None or foreign_key is None:
-                return self._json(
-                    {"error": "这个库文件的钥匙和当前主密码不同，请输入那个库的主密码"}, 401)
-
-            con = sqlite3.connect(":memory:")
-            try:
-                con.deserialize(VaultRepository._normalize_sqlite_bytes(sqlite_bytes))
-                con.row_factory = sqlite3.Row
-                foreign_view = read_view_con(con, foreign_key, "外来库")
-            except Exception as exc:
-                return self._json({"error": f"这个库文件读不出来：{exc}"}, 400)
-            finally:
-                con.close()
-
-            # 外来库用的是另一把钥匙时，密文要换成当前钥匙的，否则并进来也解不开。
-            if foreign_key != key:
+        meta_updates: dict[str, str] = {}
+        if new:
+            meta_updates.update({"salt": new_salt, "kdf_n": str(SCRYPT_N_STRONG), "check": encrypt(new_key, "vault-ok")})
+        if "hint_text" in body:
+            meta_updates["hint_text"] = str(body.get("hint_text") or "").strip()[:200]
+        if "pw_mode" in body:
+            mode = "words" if str(body.get("pw_mode")) == "words" else "single"
+            meta_updates["pw_mode"] = mode
+            if mode == "words":
                 try:
-                    for acc in foreign_view.accounts.values():
-                        for attr in ("password_enc", "totp_enc", "custom_fields_enc"):
-                            enc = getattr(acc, attr) or ""
-                            if enc:
-                                setattr(acc, attr, encrypt(key, decrypt(foreign_key, enc)))
-                    for hist in foreign_view.history.values():
-                        if hist.password_enc:
-                            hist.password_enc = encrypt(key, decrypt(foreign_key, hist.password_enc))
-                except Exception:
-                    return self._json(
-                        {"error": "外来库里的密文解不开，已中止合并（当前库未改动）"}, 400)
+                    groups = max(2, min(8, int(body.get("pw_groups") or 4)))
+                except (TypeError, ValueError):
+                    groups = 4
+                meta_updates["pw_groups"] = str(groups)
+        delete_meta_keys = ["hint", "hint_positions"]
+        quick_bound = True
+        if quick:
+            if len(quick) < 4:
+                return self._json({"error": "简易密码至少 4 位"}, 400)
+            quick_bound = _apply_quick_wrap_meta(meta_updates, delete_meta_keys, quick, new_key, _env_hash(), _env_secret())
+        elif new:
+            return self._json({"error": "修改主密码时请同时输入当前或新的简易密码"}, 400)
 
-            with REPO._io_lock:
-                if REPO._mem_con is None:
-                    return self._json({"error": "locked"}, 401)
-                local_view = read_view_con(REPO._mem_con, key, "current")
+        open_err = _open_vault_for_unlock(old_key)
+        if open_err:
+            return self._json({"error": open_err}, 500)
+        if new:
+            ok, changed, sync_ok = self._exec_rekey(
+                old_key, new_key, meta_updates,
+                delete_meta_keys=tuple(delete_meta_keys),
+                purge_corrupted=_parse_purge_body(body.get("purge_corrupted")),
+            )
+            if not ok:
+                return
+        else:
+            REPO.update_meta_batch(meta_updates, delete_keys=tuple(delete_meta_keys))
+            changed, sync_ok = 0, True
+        return self._finish_auth(new_key, {
+            "ok": True, "hint": "", "quick_disabled": not quick_bound,
+            "reencrypted": changed, "sync_repair_needed": not sync_ok, "keyfile_reset": False,
+        })
 
+    def _post_import_vault_merge(self, body: dict, key: bytes):
+        try:
+            blob = base64.b64decode(str(body.get("data") or ""), validate=True)
+        except Exception:
+            return self._json({"error": "文件内容读不出来"}, 400)
+        if not blob.startswith(b"PWGRAPH_VAULT_V1"):
+            return self._json({"error": "这不是 pwgraph 的加密库文件"}, 400)
+        try:
+            header_meta, nonce, ct = VaultRepository._parse_pwv1_bytes(blob)
+        except Exception as exc:
+            return self._json({"error": f"库文件结构损坏：{exc}"}, 400)
+
+        import security as _security
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from sync_apply import ApplyFailed, DigestMismatch, PlanNotReady, commit_staged, stage_apply
+        from sync_crossvault import merge_cross_vault
+        from sync_merge import derive_key as derive_foreign_key, read_view_con
+        from sync_protocol import build_override_plan
+
+        sqlite_bytes, foreign_key = None, None
+        for cand_k in ([key] + ([derive_foreign_key(header_meta, str(body.get("password") or ""))] if body.get("password") else [])):
+            if cand_k is None:
+                continue
+            try:
+                sqlite_bytes = _security.AESGCM(cand_k).decrypt(nonce, ct, b"PWGRAPH_VAULT_V1")
+                foreign_key = cand_k
+                break
+            except Exception:
+                continue
+        if sqlite_bytes is None or foreign_key is None:
+            return self._json({"error": "这个库文件的钥匙和当前主密码不同，请输入那个库的主密码"}, 401)
+
+        con = sqlite3.connect(":memory:")
+        try:
+            con.deserialize(VaultRepository._normalize_sqlite_bytes(sqlite_bytes))
+            con.row_factory = sqlite3.Row
+            foreign_view = read_view_con(con, foreign_key, "外来库")
+        except Exception as exc:
+            return self._json({"error": f"这个库文件读不出来：{exc}"}, 400)
+        finally:
+            con.close()
+
+        if foreign_key != key:
+            try:
+                old_c, new_c = AESGCM(foreign_key), AESGCM(key)
+                for acc in foreign_view.accounts.values():
+                    for attr in ("password_enc", "totp_enc", "custom_fields_enc"):
+                        enc = getattr(acc, attr) or ""
+                        if enc:
+                            setattr(acc, attr, encrypt(key, decrypt(foreign_key, enc, cipher=old_c), cipher=new_c))
+                for hist in foreign_view.history.values():
+                    if hist.password_enc:
+                        hist.password_enc = encrypt(key, decrypt(foreign_key, hist.password_enc, cipher=old_c), cipher=new_c)
+            except Exception:
+                return self._json({"error": "外来库里的密文解不开，已中止合并（当前库未改动）"}, 400)
+
+        with REPO._io_lock:
+            if REPO._mem_con is None:
+                return self._json({"error": "locked"}, 401)
+            local_view = read_view_con(REPO._mem_con, key, "current")
             merged = merge_cross_vault(local_view, foreign_view)
-            plan = build_override_plan(local_view, merged["view"],
-                                       base_sync_id=None, target_sync_id=None)
+            plan = build_override_plan(local_view, merged["view"], base_sync_id=None, target_sync_id=None)
             plan["meta_ops"] = {"vault_id": local_view.vault_id}
             try:
                 staged = stage_apply(plan, REPO.db_path, key)
@@ -2236,295 +1912,207 @@ class Handler(SimpleHTTPRequestHandler):
             if not staged.get("skipped"):
                 try:
                     commit_staged(staged["staged_path"], REPO.db_path)
+                    REPO.close_vault()
+                    REPO.open_vault(key)
                 except Exception as exc:
                     return self._json({"error": f"提交失败，当前库原样未动：{exc}"}, 500)
-                # 正式库已换文件：内存实例要按新文件重挂，否则页面看到的还是旧数据
-                REPO.close_vault()
-                REPO.open_vault(key)
-            stats = merged["stats"]
+                BREACH.cancel_and_clear()
+        stats = merged["stats"]
+        return self._json({"ok": True, "stats": stats, "accounts": int(stats.get("accounts_total") or 0)})
+
+    # ---------- POST 路由 ----------
+    def do_POST(self):
+        global PENDING, _PENDING_SEQ
+        parsed = urlparse(self.path)
+        path, qs = parsed.path, parse_qs(parsed.query)
+        if not self._guard_request(path, "POST", qs):
+            return
+        body, err_code, err_msg = self._read_json()
+        if err_code != 200:
+            return self._json({"error": err_msg}, err_code)
+        if path != "/api/quick_add_batch" and not isinstance(body, dict):
+            return self._json({"error": "请求体必须为 JSON 对象"}, 400)
+
+        if path == "/api/client_heartbeat":
+            touch_activity(refresh_idle=False)
+            cid = str(body.get("cid") or "").strip()
+            with _LOCK:
+                if cid:
+                    CLIENTS[cid] = time.time()
+                unlocked = STATE["key"] is not None
+            return self._json({"ok": True, "unlocked": unlocked})
+
+        if path == "/api/client_leave":
+            cid = str((qs.get("cid", [""])[0]) or body.get("cid") or "").strip()
+            with _LOCK:
+                if cid:
+                    CLIENTS.pop(cid, None)
+                if len(CLIENTS) == 0 and len(PENDING) == 0:
+                    SHUTDOWN_AT["t"] = time.time() + 3.5
+            return self._json({"ok": True})
+
+        if path == "/api/init":
+            return self._post_init(body)
+        if path == "/api/unlock":
+            return self._post_unlock(body)
+        if path == "/api/quick":
+            return self._post_quick(body)
+        if path == "/api/change_master":
+            return self._post_change_master(body)
+        if path == "/api/update_check":
+            return self._json(fetch_latest_release())
+        if path == "/api/inspect_vault_file":
+            if self._require_key() is None:
+                return
+            try:
+                blob = base64.b64decode(str(body.get("data") or ""), validate=True)
+            except Exception:
+                return self._json({"error": "文件内容读不出来"}, 400)
+            if not blob.startswith(b"PWGRAPH_VAULT_V1"):
+                return self._json({"error": "这不是 pwgraph 的加密库文件"}, 400)
+            try:
+                meta, _, _ = VaultRepository._parse_pwv1_bytes(blob)
+            except Exception as exc:
+                return self._json({"error": f"库文件结构损坏：{exc}"}, 400)
             return self._json({
-                "ok": True,
-                "stats": stats,
-                "accounts": int(stats.get("accounts_total") or 0),
+                "ok": True, "name": str(meta.get("name") or ""),
+                "key_created_at": str(meta.get("key_created_at") or ""),
+                "has_keyfile": bool(meta.get("fwrap")),
+                "keyfile_created_at": str(meta.get("fwrap_created_at") or ""),
+                "size": len(blob),
             })
+        if path == "/api/import_vault_merge":
+            key = self._require_key()
+            if key is None:
+                return
+            touch_activity()
+            return self._post_import_vault_merge(body, key)
 
 
         if path == "/api/keyfile_create":
-            # 1.4.0 起不再签发旧版（v1，对称密钥）密钥文件。
-            # 这类文件改密后必然失效，而我们无法替它重包（手上只有文件里的对称密钥的哈希形态）；
-            # 继续签发只会源源不断地造出「下次改密就成废纸」的东西。
-            # 旧文件仍然能用（/api/unlock_file 认 v1），只是不能再造新的。
             return self._json({
                 "error": "旧版密钥文件已停止签发，请用「救援密钥」生成新版（改主密码后仍然有效）",
                 "code": "v1_keyfile_retired",
             }, 410)
-
-        if path == "/api/kf_list":
-            if self._require_key() is None:
-                return
-            entries = REPO.list_kf_entries()
-            with REPO.connect() as con:
-                has_v1 = REPO.get_meta(con, "fwrap") is not None
-                v1_at = REPO.get_meta(con, "fwrap_created_at") or ""
-                v1_epoch = (REPO.get_meta(con, "fwrap_key_epoch") or "").strip()
-                epoch = (REPO.get_meta(con, "key_epoch") or "1").strip()
-            return self._json({
-                "ok": True,
-                "max": kf.KF_MAX,
-                "entries": [
-                    {"pub": e["pub"], "label": e["label"], "created_at": e["created_at"]}
-                    for e in entries
-                ],
-                "v1": {
-                    "present": has_v1,
-                    "created_at": v1_at,
-                    "stale": bool(has_v1 and v1_epoch and v1_epoch != epoch),
-                },
-            })
-
-        if path == "/api/kf_create":
-            key = self._require_key()
-            if key is None:
-                return
-            # 只认主密码，不认 PIN：生成救援密钥等于给库开一道永久后门，
-            # 被人瞄到的 4 位 PIN 不能换来这把后门。
-            ok, err_code, err_body = _verify_master_password(str(body.get("password") or ""))
-            if not ok:
-                return self._json(err_body, err_code)
-            label = str(body.get("label") or "").strip()[:40]
-            touch_activity()
-            with REPO.connect() as con:
-                salt = REPO.get_meta(con, "salt") or ""
-                check = REPO.get_meta(con, "check") or ""
-                existing = kf.parse_kf_entries(REPO.get_meta(con, "kf_entries"))
-            if len(existing) >= kf.KF_MAX:
-                return self._json(
-                    {"error": f"最多登记 {kf.KF_MAX} 把救援密钥，请先移除不再使用的"}, 400
-                )
-            priv, pub = kf.generate_keypair()
-            try:
-                box = kf.seal_master_key(key, pub, salt, check)
-            except kf.KeyfileError as exc:
-                return self._json({"error": f"封装失败：{exc}"}, 500)
-            pub_b64 = base64.b64encode(pub).decode("ascii")
-            try:
-                entries = REPO.add_kf_entry(
-                    pub_b64, base64.b64encode(box).decode("ascii"), label
-                )
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({
-                "ok": True,
-                "content": kf.format_keyfile_v2(priv),
-                "pub": pub_b64,
-                "label": label,
-                "count": len(entries),
-                "max": kf.KF_MAX,
-            })
-
-        if path == "/api/kf_delete":
-            key = self._require_key()
-            if key is None:
-                return
-            # 删除只认主密码，不接受简易 PIN：PIN 被瞄一眼就没了，不能拿它毁掉最后找回手段。
-            pw = str(body.get("password") or "")
-            ok, err_code, err_body = _verify_master_password(pw)
-            if not ok:
-                return self._json(err_body, err_code)
-            pub_b64 = str(body.get("pub") or "").strip()
-            if not pub_b64:
-                return self._json({"error": "缺少要移除的密钥"}, 400)
-            entries = REPO.list_kf_entries()
-            if not any(e["pub"] == pub_b64 for e in entries):
-                return self._json({"error": "这把密钥不在清单里"}, 404)
-            touch_activity()
-            # 关键一步：只删公钥不够。小偷拿着丢掉的 U 盘 + 一份删除前的旧备份，
-            # 能解出旧主钥匙；若库不换钥匙，他照样能开「已经删掉他那把钥匙的新库」。
-            # 这里本来就要输主密码，顺手换盐值重派生、全库重加密，把这条路堵死。
-            new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-            new_key = derive(pw, new_salt, n=SCRYPT_N_STRONG)
-            left = [e for e in entries if e["pub"] != pub_b64]
-            meta_updates = {
-                "salt": new_salt,
-                "kdf_n": str(SCRYPT_N_STRONG),
-                "check": encrypt(new_key, "vault-ok"),
-                # 新清单和盐值一起交给 reencrypt_all：删名单与换钥匙在同一个事务里落地，
-                # 不会出现「密钥已删但库没换钥匙」的半截状态。
-                # kf_sealed_salt / kf_sealed_check 由 reencrypt_all 独占维护，调用方不碰。
-                "kf_entries": kf.serialize_kf_entries(left),
-            }
-            # 换钥匙后旧快捷密码的包裹体（wrap 包的是旧主钥匙）就失效了。
-            # 此时手里只有主密码、没有 PIN，无法重包，只能一并清掉，
-            # 让界面提示用户重新设置快捷密码（比留一个「输对 PIN 却报错」的残骸好）。
-            try:
-                changed, sync_ok = _rekey_everything(
-                    key, new_key, meta_updates,
-                    delete_meta_keys=("qsalt", "wrap", "qver", "qenv"),
-                )
-            except Exception as exc:
-                return self._json({"error": f"移除失败，原库未受影响：{exc}"}, 500)
-            with REPO.connect() as con:
-                has_v1 = REPO.get_meta(con, "fwrap") is not None
-            session = _set_unlocked_state(new_key)
-            return self._json({
-                "ok": True,
-                "reencrypted": changed,
-                "remaining": len(REPO.list_kf_entries()),
-                # 换钥匙后旧快捷密码无法重包，已被清掉，界面要提示重设
-                "quick_disabled": True,
-                "sync_repair_needed": not sync_ok,
-                # 旧版密钥文件（v1）没拿到文件本体，无法重封：轮换盐值后它只对旧备份有效
-                "v1_stale": has_v1,
-            }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
-
-        if path == "/api/export":
-            key = self._require_key()
-            if key is None:
-                return
-            ok, err_code, err_body = _verify_stepup_password(str(body.get("password") or ""), key)
-            if not ok:
-                return self._json(err_body, err_code)
-            touch_activity()
-            return self._json(REPO.export_plain(key))
-
-        if path == "/api/clipboard_copy":
-            if self._require_key() is None:
-                return
-            text = body.get("text")
-            if not isinstance(text, str):
-                return self._json({"error": "文本格式无效"}, 400)
-            if len(text) > 65536:
-                return self._json({"error": "复制内容过长"}, 400)
-            sensitive = bool(body.get("sensitive", True))
-            raw_ttl = body.get("ttl")
-            if raw_ttl is None:
-                ttl = 30
-            else:
-                try:
-                    parsed_ttl = int(raw_ttl)
-                except (TypeError, ValueError):
-                    parsed_ttl = 30
-                # ttl <= 0 表示「保留防历史标记但关闭定时自动清空」（如密码生成器，避免输入时丢失）；锁库仍清除
-                ttl = 0 if parsed_ttl <= 0 else max(5, min(300, parsed_ttl))
-            if not _win32_set_clipboard(text, exclude_history=sensitive):
-                return self._json({"ok": False, "native": False})
-            if sensitive and text:
-                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                with _CLIP_LOCK:
-                    _CLIPBOARD["sha256"] = digest
-                    _CLIPBOARD["clear_at"] = (time.time() + ttl) if ttl > 0 else 0.0
-            else:
-                with _CLIP_LOCK:
-                    _CLIPBOARD["sha256"] = ""
-                    _CLIPBOARD["clear_at"] = 0.0
-            return self._json({"ok": True, "native": True})
-
+        if path == "/api/unlock_file":
+            return self._post_unlock_file(body)
+        if path == "/api/reset_by_keyfile":
+            return self._post_reset_by_keyfile(body)
         if path == "/api/clipboard_clear":
             _clear_sensitive_clipboard()
             return self._json({"ok": True})
+        if path == "/api/shutdown":
+            with _LOCK:
+                pending_cnt = len(PENDING)
+            if pending_cnt > 0:
+                return self._json({"error": f"还有 {pending_cnt} 条暂存账号没写入库，先输密码解锁保存"}, 400)
+            _clear_sensitive_clipboard()
+            with _LOCK:
+                CLIENTS.clear()
+                SHUTDOWN_AT["t"] = time.time() + 1.5
+            return self._json({"ok": True})
+        if path == "/api/lock":
+            with _LOCK:
+                _clear_key_state()
+            return self._json({"ok": True}, extra_headers={"Set-Cookie": _session_cookie_header(None)})
+        if path == "/api/quick_add":
+            platform = _as_str(body.get("platform"))
+            if not platform:
+                return self._json({"error": "平台名不能为空"}, 400)
+            if len(platform) > 200:
+                return self._json({"error": "平台名过长（上限 200 字）"}, 400)
+            with _LOCK:
+                if len(PENDING) >= PENDING_LIMIT:
+                    return self._json({"error": f"暂存区已满（{PENDING_LIMIT} 条），请先解锁入库"}, 429)
+                _PENDING_SEQ += 1
+                PENDING.append({
+                    "_pid": _PENDING_SEQ, "platform": platform,
+                    **_clean_pending_fields(body), "created_at": datetime.date.today().isoformat(),
+                })
+                n = len(PENDING)
+            return self._json({"ok": True, "pending": n})
+        if path == "/api/quick_add_batch":
+            items = body.get("items") if isinstance(body, dict) else body
+            if not isinstance(items, list):
+                return self._json({"error": "需要一个数组，或用 {\"items\": [...]} 包裹"}, 400)
+            if len(items) > PENDING_BATCH_MAX:
+                return self._json({"error": f"单次最多 {PENDING_BATCH_MAX} 条，本次 {len(items)} 条"}, 400)
+            added = skipped = 0
+            today = datetime.date.today().isoformat()
+            with _LOCK:
+                for raw in items:
+                    platform = _pending_platform(raw)
+                    if not platform or len(PENDING) >= PENDING_LIMIT:
+                        skipped += 1
+                        continue
+                    _PENDING_SEQ += 1
+                    PENDING.append({
+                        "_pid": _PENDING_SEQ, "platform": platform,
+                        **_clean_pending_fields(raw), "created_at": today,
+                    })
+                    added += 1
+                n = len(PENDING)
+            return self._json({"ok": True, "added": added, "skipped": skipped, "pending": n})
 
-        if path == "/api/keyfile_disable":
-            key = self._require_key()
-            if key is None:
-                return
-            with REPO.connect() as con:
-                fwrap = REPO.get_meta(con, "fwrap")
-                fwrap_epoch = (REPO.get_meta(con, "fwrap_key_epoch") or "").strip()
-                epoch = (REPO.get_meta(con, "key_epoch") or "1").strip()
-            if fwrap is None:
-                return self._json({"ok": True})  # 本来就没有，幂等返回
-            # 停用一把「还能开当前库」的密钥，等于作废一把钥匙：只删记录不换钥匙的话，
-            # 丢失的 U 盘 + 停用前的旧备份仍能解出旧主钥匙，直接开停用后的库。
-            # 世代号缺失的老记录按当代处理（保守）。
-            needs_rotate = fwrap_epoch in ("", epoch)
-            pw = str(body.get("password") or "")
-            # 停用是「拆掉最后找回手段」：一律验主密码。
-            # 旧的「给密钥文件当凭证」那条已废——已过期的旧文件本来就不该再有任何权限。
-            ok, err_code, err_body = _verify_master_password(pw)
-            if not ok:
-                return self._json(err_body, err_code)
-            touch_activity()
-            if needs_rotate:
-                new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-                new_key = derive(pw, new_salt, n=SCRYPT_N_STRONG)
-                meta_updates = {
-                    "salt": new_salt,
-                    "kdf_n": str(SCRYPT_N_STRONG),
-                    "check": encrypt(new_key, "vault-ok"),
-                }
-                try:
-                    _changed, sync_ok = _rekey_everything(
-                        key, new_key, meta_updates,
-                        delete_fwrap=True,
-                        delete_meta_keys=("qsalt", "wrap", "qver", "qenv"),
-                    )
-                except Exception as exc:
-                    return self._json({"error": f"停用失败，原库未受影响：{exc}"}, 500)
-                session = _set_unlocked_state(new_key)
-                return self._json({"ok": True, "rotated": True, "quick_disabled": True,
-                                   "sync_repair_needed": not sync_ok},
-                                  extra_headers={"Set-Cookie": _session_cookie_header(session)})
-            with REPO.connect() as con:
-                REPO.delete_meta(con, "fwrap")
-                REPO.delete_meta(con, "fwrap_created_at")
-                REPO.delete_meta(con, "fwrap_key_epoch")
-            return self._json({"ok": True, "rotated": False})
+        key = self._require_key()
+        if key is None:
+            return
+        try:
+            return self._dispatch_unlocked_post(path, body, key)
+        except LookupError as exc:
+            return self._json({"error": str(exc)}, 404)
+        except ValueError as exc:
+            return self._json({"error": str(exc)}, 400)
 
-        if path == "/api/unlock_file":
+    def _post_unlock_file(self, body: dict):
+        data = (body.get("data") or "").strip()
+        try:
+            version, raw32 = kf.parse_keyfile(data)
+        except kf.KeyfileError:
+            return self._json({"error": "密钥文件格式不对"}, 400)
+        with RATE_LIMITER.guard():
             wait = RATE_LIMITER.check()
             if wait > 0:
                 return self._json({"error": f"尝试次数过多，请 {wait} 秒后再试"}, 429)
-            data = (body.get("data") or "").strip()
-            try:
-                version, raw32 = kf.parse_keyfile(data)
-            except kf.KeyfileError:
-                return self._json({"error": "密钥文件格式不对"}, 400)
             if version == "v2":
                 mk, why = _kf_v2_master_key(raw32)
             else:
                 with REPO.connect() as con:
                     if REPO.get_meta(con, "fwrap") is None:
-                        return self._json(
-                            {"error": "这是旧版（v1）密钥文件，当前库没有登记过它"}, 400
-                        )
+                        return self._json({"error": "这是旧版（v1）密钥文件，当前库没有登记过它"}, 400)
                 pair = _keyfile_master_key(base64.b64encode(raw32).decode("ascii"))
                 mk = pair[1] if pair else None
                 why = "seal_mismatch"
             if mk is None:
                 RATE_LIMITER.record_failure()
                 return self._json({"error": _kf_error_text(why, version)}, 401)
-            open_err = _open_vault_for_unlock(mk)
-            if open_err:
-                return self._json({"error": open_err}, 500)
             RATE_LIMITER.record_success()
-            session = _set_unlocked_state(mk, "keyfile")
-            _stamp_boot()
-            committed = 0  # 暂存不再自动入库
-            return self._json({"ok": True, "mode": "keyfile", "pending_committed": committed},
-                              extra_headers={"Set-Cookie": _session_cookie_header(session)})
+        open_err = _open_vault_for_unlock(mk)
+        if open_err:
+            return self._json({"error": open_err}, 500)
+        return self._finish_auth(mk, {"ok": True, "mode": "keyfile", "pending_committed": 0}, mode="keyfile")
 
-        if path == "/api/reset_by_keyfile":
+    def _post_reset_by_keyfile(self, body: dict):
+        data = (body.get("data") or "").strip()
+        new_master = normalize_password((body.get("new_master") or "").strip())
+        new_quick = normalize_password((body.get("new_quick") or "").strip())
+        if len(new_master) < 8:
+            return self._json({"error": "新主密码至少 8 位"}, 400)
+        if len(new_quick) < 4:
+            return self._json({"error": "新简易密码至少 4 位"}, 400)
+        if new_master == new_quick:
+            return self._json({"error": "简易密码不能和主密码一样"}, 400)
+        try:
+            version, raw32 = kf.parse_keyfile(data)
+        except kf.KeyfileError:
+            return self._json({"error": "密钥文件格式不对"}, 400)
+
+        with RATE_LIMITER.guard():
             wait = RATE_LIMITER.check()
             if wait > 0:
                 return self._json({"error": f"尝试次数过多，请 {wait} 秒后再试"}, 429)
-            data = (body.get("data") or "").strip()
-            new_master = normalize_password((body.get("new_master") or "").strip())
-            new_quick = normalize_password((body.get("new_quick") or "").strip())
-            if len(new_master) < 8:
-                return self._json({"error": "新主密码至少 8 位"}, 400)
-            if len(new_quick) < 4:
-                return self._json({"error": "新简易密码至少 4 位"}, 400)
-            if new_master == new_quick:
-                return self._json({"error": "简易密码不能和主密码一样"}, 400)
-            try:
-                version, raw32 = kf.parse_keyfile(data)
-            except kf.KeyfileError:
-                return self._json({"error": "密钥文件格式不对"}, 400)
-
             with REPO.connect() as con:
-                fwrap = REPO.get_meta(con, "fwrap")
-                check = REPO.get_meta(con, "check")
-                old_pos = parse_positions(REPO.get_meta(con, "hint_positions"))
+                fwrap, check = REPO.get_meta(con, "fwrap"), REPO.get_meta(con, "check")
             if version == "v2":
                 old_key, why = _kf_v2_master_key(raw32)
                 if old_key is None:
@@ -2544,346 +2132,276 @@ class Handler(SimpleHTTPRequestHandler):
                 k = raw32
             RATE_LIMITER.record_success()
 
-            open_err = _open_vault_for_unlock(old_key)
-            if open_err:
-                return self._json({"error": open_err}, 500)
+        open_err = _open_vault_for_unlock(old_key)
+        if open_err:
+            return self._json({"error": open_err}, 500)
+        new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        new_key = derive(new_master, new_salt, n=SCRYPT_N_STRONG)
+        meta_updates = {"salt": new_salt, "kdf_n": str(SCRYPT_N_STRONG), "check": encrypt(new_key, "vault-ok")}
+        if k is not None:
+            meta_updates["fwrap"] = encrypt(k, base64.b64encode(new_key).decode("ascii"))
+        delete_meta_keys = ["hint", "hint_positions"]
+        quick_bound = _apply_quick_wrap_meta(meta_updates, delete_meta_keys, new_quick, new_key, _env_hash(), _env_secret())
+        ok, changed, sync_ok = self._exec_rekey(
+            old_key, new_key, meta_updates,
+            delete_meta_keys=tuple(delete_meta_keys),
+            purge_corrupted=_parse_purge_body(body.get("purge_corrupted")),
+            err_prefix="重置失败，原库未受影响",
+        )
+        if not ok:
+            return
+        return self._finish_auth(new_key, {
+            "ok": True, "hint": "", "quick_disabled": not quick_bound,
+            "reencrypted": changed, "sync_repair_needed": not sync_ok, "pending_committed": 0,
+        })
 
-            new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-            new_key = derive(new_master, new_salt, n=SCRYPT_N_STRONG)
-            env_now = _env_hash()
-            env_secret = _env_secret()
-            meta_updates = {
-                "salt": new_salt,
-                "kdf_n": str(SCRYPT_N_STRONG),
-                "check": encrypt(new_key, "vault-ok"),
-            }
-            if k is not None:
-                # 旧版对称密钥文件：重置后用它把新主钥匙重新包一遍，让它继续可用。
-                # 新版（v2）不需要这一步：reencrypt_all 会用公钥自动重封 kf_entries。
-                meta_updates["fwrap"] = encrypt(k, base64.b64encode(new_key).decode("ascii"))
-            delete_meta_keys: list[str] = ["hint", "hint_positions"]
-            quick_bound = _apply_quick_wrap_meta(meta_updates, delete_meta_keys, new_quick, new_key, env_now, env_secret)
-            try:
-                changed, sync_ok = _rekey_everything(
-                    old_key,
-                    new_key,
-                    meta_updates,
-                    delete_fwrap=False,
-                    delete_meta_keys=tuple(delete_meta_keys),
-                )
-            except Exception as exc:
-                return self._json({"error": f"重置失败，原库未受影响：{exc}"}, 500)
+    def _dispatch_unlocked_post(self, path: str, body: dict, key: bytes):
+        global PENDING
+        if path not in _ACTIVITY_EXEMPT_POST and (self.headers.get("X-PWGraph-Auto") or "").strip() != "1":
+            if path in {
+                "/api/kf_list", "/api/preferences", "/api/account", "/api/account_update_credential",
+                "/api/recovery_codes", "/api/account_pin", "/api/category_create", "/api/category_rename",
+                "/api/category_delete", "/api/category_reorder", "/api/accounts_batch_category",
+                "/api/pending_commit", "/api/pending_discard", "/api/account_delete", "/api/identity",
+                "/api/identity_delete", "/api/link", "/api/unlink", "/api/attachment/upload",
+                "/api/attachment/delete", "/api/history_rollback", "/api/history_delete",
+                "/api/breach_check/start", "/api/breach_check/cancel", "/api/generate_password",
+                "/api/evaluate_password", "/api/totp_preview", "/api/import", "/api/trash/restore",
+                "/api/trash/purge", "/api/import_file/preview", "/api/import_file/apply",
+                "/api/clipboard_copy", "/api/sync/start", "/api/sync/stop", "/api/sync/unpair",
+                "/api/sync/pair_approve", "/api/sync/pair_reject", "/api/sync/decide",
+                "/api/sync/resolve", "/api/sync/cancel", "/api/sync/pick_dir", "/api/sync/config",
+                "/api/sync/push", "/api/sync/pull",
+            }:
+                touch_activity()
 
-            session = _set_unlocked_state(new_key)
-            _stamp_boot()
-            committed = 0  # 暂存不再自动入库
+        if path == "/api/kf_list":
+            entries = REPO.list_kf_entries()
+            with REPO.connect() as con:
+                has_v1 = REPO.get_meta(con, "fwrap") is not None
+                v1_at = REPO.get_meta(con, "fwrap_created_at") or ""
+                v1_epoch = (REPO.get_meta(con, "fwrap_key_epoch") or "").strip()
+                epoch = (REPO.get_meta(con, "key_epoch") or "1").strip()
             return self._json({
-                "ok": True,
-                "hint": "",
-                "quick_disabled": not quick_bound,
-                "reencrypted": changed,
-                "sync_repair_needed": not sync_ok,
-                "pending_committed": committed,
+                "ok": True, "max": kf.KF_MAX,
+                "entries": [{"pub": e["pub"], "label": e["label"], "created_at": e["created_at"]} for e in entries],
+                "v1": {"present": has_v1, "created_at": v1_at, "stale": bool(has_v1 and v1_epoch and v1_epoch != epoch)},
+            })
+
+        if path == "/api/kf_create":
+            ok, err_code, err_body = _verify_master_password(str(body.get("password") or ""))
+            if not ok:
+                return self._json(err_body, err_code)
+            label = str(body.get("label") or "").strip()[:40]
+            touch_activity()
+            try:
+                priv, pub_b64, entries = REPO.create_kf_entry(key, label)
+            except kf.KeyfileError as exc:
+                return self._json({"error": f"封装失败：{exc}"}, 500)
+            return self._json({
+                "ok": True, "content": kf.format_keyfile_v2(priv), "pub": pub_b64,
+                "label": label, "count": len(entries), "max": kf.KF_MAX,
+            })
+
+        if path == "/api/kf_delete":
+            ok, err_code, err_body = _verify_master_password(str(body.get("password") or ""))
+            if not ok:
+                return self._json(err_body, err_code)
+            pub_b64 = str(body.get("pub") or "").strip()
+            if not pub_b64:
+                return self._json({"error": "缺少要移除的密钥"}, 400)
+            entries = REPO.list_kf_entries()
+            if not any(e["pub"] == pub_b64 for e in entries):
+                return self._json({"error": "这把密钥不在清单里"}, 404)
+            touch_activity()
+            new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            new_key = derive(err_body["matched_password"], new_salt, n=SCRYPT_N_STRONG)
+            left = [e for e in entries if e["pub"] != pub_b64]
+            meta_updates = {
+                "salt": new_salt, "kdf_n": str(SCRYPT_N_STRONG),
+                "check": encrypt(new_key, "vault-ok"), "kf_entries": kf.serialize_kf_entries(left),
+            }
+            ok_rekey, changed, sync_ok = self._exec_rekey(
+                key, new_key, meta_updates,
+                delete_meta_keys=("qsalt", "wrap", "qver", "qenv"),
+                purge_corrupted=_parse_purge_body(body.get("purge_corrupted")),
+                err_prefix="移除失败，原库未受影响",
+            )
+            if not ok_rekey:
+                return
+            with REPO.connect() as con:
+                has_v1 = REPO.get_meta(con, "fwrap") is not None
+            session = _set_unlocked_state(new_key)
+            return self._json({
+                "ok": True, "reencrypted": changed, "remaining": len(REPO.list_kf_entries()),
+                "quick_disabled": True, "sync_repair_needed": not sync_ok, "v1_stale": has_v1,
             }, extra_headers={"Set-Cookie": _session_cookie_header(session)})
 
+        if path == "/api/keyfile_disable":
+            with REPO.connect() as con:
+                fwrap = REPO.get_meta(con, "fwrap")
+                fwrap_epoch = (REPO.get_meta(con, "fwrap_key_epoch") or "").strip()
+                epoch = (REPO.get_meta(con, "key_epoch") or "1").strip()
+            if fwrap is None:
+                return self._json({"ok": True})
+            needs_rotate = fwrap_epoch in ("", epoch)
+            ok, err_code, err_body = _verify_master_password(str(body.get("password") or ""))
+            if not ok:
+                return self._json(err_body, err_code)
+            touch_activity()
+            if needs_rotate:
+                new_salt = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+                new_key = derive(err_body["matched_password"], new_salt, n=SCRYPT_N_STRONG)
+                meta_updates = {"salt": new_salt, "kdf_n": str(SCRYPT_N_STRONG), "check": encrypt(new_key, "vault-ok")}
+                ok_rekey, _changed, sync_ok = self._exec_rekey(
+                    key, new_key, meta_updates, delete_fwrap=True,
+                    delete_meta_keys=("qsalt", "wrap", "qver", "qenv"),
+                    purge_corrupted=_parse_purge_body(body.get("purge_corrupted")),
+                    err_prefix="停用失败，原库未受影响",
+                )
+                if not ok_rekey:
+                    return
+                session = _set_unlocked_state(new_key)
+                return self._json({"ok": True, "rotated": True, "quick_disabled": True, "sync_repair_needed": not sync_ok},
+                                  extra_headers={"Set-Cookie": _session_cookie_header(session)})
+            REPO.update_meta_batch({}, delete_keys=("fwrap", "fwrap_created_at", "fwrap_key_epoch"))
+            return self._json({"ok": True, "rotated": False})
+
+        if path == "/api/export":
+            ok, err_code, err_body = _verify_stepup_password(str(body.get("password") or ""), key)
+            if not ok:
+                return self._json(err_body, err_code)
+            touch_activity()
+            return self._json(REPO.export_plain(key))
+
+        if path == "/api/clipboard_copy":
+            text = body.get("text")
+            if not isinstance(text, str):
+                return self._json({"error": "文本格式无效"}, 400)
+            if len(text) > 65536:
+                return self._json({"error": "复制内容过长"}, 400)
+            sensitive = bool(body.get("sensitive", True))
+            raw_ttl = body.get("ttl")
+            if raw_ttl is None:
+                ttl = 30
+            else:
+                try:
+                    parsed_ttl = int(raw_ttl)
+                except (TypeError, ValueError):
+                    parsed_ttl = 30
+                ttl = 0 if parsed_ttl <= 0 else max(5, min(300, parsed_ttl))
+            with _CLIP_LOCK:
+                if not _win32_set_clipboard(text, exclude_history=sensitive):
+                    return self._json({"ok": False, "native": False})
+                if sensitive and text:
+                    _CLIPBOARD["sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    _CLIPBOARD["clear_at"] = (time.time() + ttl) if ttl > 0 else 0.0
+                else:
+                    _CLIPBOARD["sha256"] = ""
+                    _CLIPBOARD["clear_at"] = 0.0
+            return self._json({"ok": True, "native": True})
+
         if path == "/api/sync/start":
-            key = self._require_key()
-            if key is None:
-                return
             srv = _sync_server()
             if not srv.is_running():
-                # 没配对过就走配对；配对过就直接开同步模式（mTLS）
                 mode = "sync" if srv._store.peer() else "pairing"
                 try:
                     srv.start(mode, port=0)
                 except Exception as exc:
                     return self._json({"error": str(exc)}, 500)
             return self._json(_sync_console())
-
         if path == "/api/sync/stop":
-            if self._require_key() is None:
-                return
             _sync_server().stop()
             return self._json(_sync_console())
-
         if path == "/api/sync/unpair":
-            # 解除配对必须真清掉本机记着的对端。只停监听不够：下次「开始同步」
-            # 还会按旧记录走同步模式（mTLS 只信那台旧手机的证书），
-            # 手机重装/升级后换了证书就永远握手失败，表现为「扫码连不上」。
-            if self._require_key() is None:
-                return
             srv = _sync_server()
             srv.stop()
             srv._store.clear_peer()
             srv._store.clear_pair_key()
+            srv._store.clear_staged()
             return self._json(_sync_console())
-
         if path == "/api/sync/pair_approve":
-            if self._require_key() is None:
-                return
-            ok = _sync_server().approve_pairing()
-            return self._json({"ok": ok, **_sync_console()})
-
+            return self._json({"ok": _sync_server().approve_pairing(), **_sync_console()})
         if path == "/api/sync/pair_reject":
-            if self._require_key() is None:
-                return
             _sync_server().reject_pairing()
             return self._json(_sync_console())
-
         if path == "/api/sync/decide":
-            if self._require_key() is None:
-                return
             from sync_protocol import ProtocolError
             try:
                 _sync_server().submit_decision(
-                    str(body.get("kind") or ""),
-                    str(body.get("choice") or ""),
-                    str(body.get("password") or ""),
+                    str(body.get("kind") or ""), str(body.get("choice") or ""), str(body.get("password") or ""),
                 )
             except ProtocolError as exc:
                 return self._json({"error": str(exc), "code": exc.code}, 400)
             except Exception as exc:
                 return self._json({"error": str(exc)}, 500)
             return self._json(_sync_console())
-
         if path == "/api/sync/resolve":
-            if self._require_key() is None:
-                return
-            ok = _sync_server().submit_resolutions(body.get("choices") or {})
-            return self._json({"ok": ok, **_sync_console()})
-
+            return self._json({"ok": _sync_server().submit_resolutions(body.get("choices") or {}), **_sync_console()})
         if path == "/api/sync/cancel":
-            if self._require_key() is None:
-                return
             srv = _sync_server()
             try:
-                srv._sync_discard({}, None)   # 作废暂存，双端零改动
+                srv._sync_discard({}, None)
             except Exception:
                 pass
             srv.stop()
             return self._json(_sync_console())
 
-        if path == "/api/shutdown":
-            with _LOCK:
-                pending_cnt = len(PENDING)
-            if pending_cnt > 0:
-                return self._json({"error": f"还有 {pending_cnt} 条暂存账号没写入库，先输密码解锁保存"}, 400)
-            _clear_sensitive_clipboard()
-            with _LOCK:
-                CLIENTS.clear()
-            SHUTDOWN_AT["t"] = time.time() + 1.5
-            return self._json({"ok": True})
-
-        if path == "/api/lock":
-            with _LOCK:
-                _clear_key_state()
-            return self._json({"ok": True}, extra_headers={"Set-Cookie": _session_cookie_header(None)})
-
         if path == "/api/preferences":
-            key = self._require_key()
-            if key is None:
-                return
-            if "privacy_mask_config" in body:
-                try:
+            with REPO.batch():
+                if "privacy_mask_config" in body:
                     REPO.save_privacy_mask_config(key, body.get("privacy_mask_config"))
-                except ValueError as exc:
-                    return self._json({"error": str(exc)}, 400)
-            with REPO.connect() as con:
-                if "name" in body:
-                    REPO.set_meta(con, "name", str(body.get("name") or "").strip())
-                if "auto_lock_minutes" in body:
-                    try:
-                        mins = max(0, min(240, int(body["auto_lock_minutes"])))
-                    except (TypeError, ValueError):
-                        return self._json({"error": "自动锁定时间格式无效"}, 400)
-                    REPO.set_meta(con, "auto_lock_minutes", str(mins))
-                if "boot_lock" in body:
-                    REPO.set_meta(con, "boot_lock", "1" if body.get("boot_lock") else "0")
-                boot_lock_saved = (REPO.get_meta(con, "boot_lock") or "") == "1"
-                pm_saved = REPO._read_privacy_mask_config_con(con)
+                with REPO.connect() as con:
+                    if "name" in body:
+                        REPO.set_meta(con, "name", str(body.get("name") or "").strip())
+                    if "auto_lock_minutes" in body:
+                        try:
+                            mins = max(0, min(240, int(body["auto_lock_minutes"])))
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError("自动锁定时间格式无效") from exc
+                        REPO.set_meta(con, "auto_lock_minutes", str(mins))
+                        REPO.invalidate_auto_lock_cache(mins)
+                    if "boot_lock" in body:
+                        REPO.set_meta(con, "boot_lock", "1" if body.get("boot_lock") else "0")
+                    boot_lock_saved = (REPO.get_meta(con, "boot_lock") or "") == "1"
+                    pm_saved = REPO._read_privacy_mask_config_con(con)
             return self._json({
-                "ok": True,
-                "auto_lock_minutes": _get_auto_lock_minutes(),
-                "boot_lock": boot_lock_saved,
-                "privacy_mask_config": pm_saved,
+                "ok": True, "auto_lock_minutes": _get_auto_lock_minutes(),
+                "boot_lock": boot_lock_saved, "privacy_mask_config": pm_saved,
             })
 
         if path == "/api/account":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                aid = REPO.save_account(key, body)
-            except LookupError as exc:
-                return self._json({"error": str(exc)}, 404)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, "id": aid})
-
+            return self._json({"ok": True, "id": REPO.save_account(key, body)})
         if path == "/api/account_update_credential":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                res = REPO.update_account_credential(key, body)
-            except LookupError as exc:
-                return self._json({"error": str(exc)}, 404)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json(res)
-
+            return self._json(REPO.update_account_credential(key, body))
         if path == "/api/recovery_codes":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                aid = int(body.get("account_id"))
-            except (TypeError, ValueError):
-                return self._json({"error": "缺少有效账号 id"}, 400)
+            aid = self._int_param(body, "account_id", "缺少有效账号 id")
             raw_codes = body.get("codes")
             if not isinstance(raw_codes, list):
-                return self._json({"error": "备用验证码列表格式无效"}, 400)
-            try:
-                saved = REPO.save_recovery_codes(key, aid, raw_codes)
-            except LookupError as exc:
-                return self._json({"error": str(exc)}, 404)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, "codes": saved})
-
+                raise ValueError("备用验证码列表格式无效")
+            return self._json({"ok": True, "codes": REPO.save_recovery_codes(key, aid, raw_codes)})
         if path == "/api/account_pin":
-            if self._require_key() is None:
-                return
-            try:
-                aid = int(body.get("id"))
-            except (TypeError, ValueError):
-                return self._json({"error": "缺少有效账号 id"}, 400)
+            aid = self._int_param(body, "id", "缺少有效账号 id")
             if not REPO.pin_account(aid, bool(body.get("pinned"))):
-                return self._json({"error": "账号不存在"}, 404)
+                raise LookupError("账号不存在")
             return self._json({"ok": True})
-
         if path == "/api/category_create":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                name = REPO.create_category(key, body.get("name"))
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, "name": name})
-
+            return self._json({"ok": True, "name": REPO.create_category(key, body.get("name"))})
         if path == "/api/category_rename":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                res = REPO.rename_category(key, body.get("old_name"), body.get("new_name"))
-            except LookupError as exc:
-                return self._json({"error": str(exc)}, 404)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, **res})
-
+            return self._json({"ok": True, **REPO.rename_category(key, body.get("old_name"), body.get("new_name"))})
         if path == "/api/category_delete":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                res = REPO.delete_category(key, body.get("name"))
-            except LookupError as exc:
-                return self._json({"error": str(exc)}, 404)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, **res})
-
+            return self._json({"ok": True, **REPO.delete_category(key, body.get("name"))})
         if path == "/api/category_reorder":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                order = REPO.reorder_categories(
-                    key,
-                    body.get("order"),
-                    body.get("uncategorized_index"),
-                )
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, "order": order})
-
+            return self._json({"ok": True, "order": REPO.reorder_categories(key, body.get("order"), body.get("uncategorized_index"))})
         if path == "/api/accounts_batch_category":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                res = REPO.batch_set_category(
-                    key,
-                    body.get("account_ids"),
-                    body.get("category"),
-                )
-            except LookupError as exc:
-                return self._json({"error": str(exc)}, 404)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, **res})
-
-        if path == "/api/quick_add":
-            platform = _as_str(body.get("platform"))
-            if not platform:
-                return self._json({"error": "平台名不能为空"}, 400)
-            if len(platform) > 200:
-                return self._json({"error": "平台名过长（上限 200 字）"}, 400)
-            with _LOCK:
-                if len(PENDING) >= PENDING_LIMIT:
-                    return self._json({"error": f"暂存区已满（{PENDING_LIMIT} 条），请先解锁入库"}, 429)
-                _PENDING_SEQ += 1
-                PENDING.append({
-                    "_pid": _PENDING_SEQ,
-                    "platform": platform,
-                    **_clean_pending_fields(body),
-                    "created_at": datetime.date.today().isoformat(),
-                })
-                n = len(PENDING)
-            return self._json({"ok": True, "pending": n})
-
-        if path == "/api/quick_add_batch":
-            # 批量写入仍是“未认证 → 待确认区”，与单条完全同一条路；风险只在入库那一步，而那里有人工闸门。
-            items = body.get("items") if isinstance(body, dict) else body
-            if not isinstance(items, list):
-                return self._json({"error": "需要一个数组，或用 {\"items\": [...]} 包裹"}, 400)
-            if len(items) > PENDING_BATCH_MAX:
-                return self._json({"error": f"单次最多 {PENDING_BATCH_MAX} 条，本次 {len(items)} 条"}, 400)
-            added = 0
-            skipped = 0
-            today = datetime.date.today().isoformat()
-            with _LOCK:
-                for raw in items:
-                    platform = _pending_platform(raw)
-                    if not platform or len(PENDING) >= PENDING_LIMIT:
-                        skipped += 1
-                        continue
-                    _PENDING_SEQ += 1
-                    PENDING.append({
-                        "_pid": _PENDING_SEQ,
-                        "platform": platform,
-                        **_clean_pending_fields(raw),
-                        "created_at": today,
-                    })
-                    added += 1
-                n = len(PENDING)
-            return self._json({"ok": True, "added": added, "skipped": skipped, "pending": n})
+            return self._json({"ok": True, **REPO.batch_set_category(key, body.get("account_ids"), body.get("category"))})
 
         if path == "/api/pending_commit":
-            key = self._require_key()
-            if key is None:
-                return
             committed = commit_pending_items(key, body.get("indexes"))
             with _LOCK:
                 left = len(PENDING)
             return self._json({"ok": True, "committed": committed, "left": left})
-
         if path == "/api/pending_discard":
-            if self._require_key() is None:
-                return
             indexes = body.get("indexes")
             with _LOCK:
                 if indexes is None:
@@ -2898,270 +2416,122 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"ok": True, "left": left})
 
         if path == "/api/account_delete":
-            if self._require_key() is None:
-                return
             REPO.delete_account(body.get("id"))
             return self._json({"ok": True})
-
         if path == "/api/identity":
-            if self._require_key() is None:
-                return
-            try:
-                iid = REPO.save_identity(body)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, "id": iid})
-
+            return self._json({"ok": True, "id": REPO.save_identity(body)})
         if path == "/api/identity_delete":
-            if self._require_key() is None:
-                return
             REPO.delete_identity(body.get("id"))
             return self._json({"ok": True})
-
         if path == "/api/link":
-            if self._require_key() is None:
-                return
             aid, iid = body.get("account_id"), body.get("identity_id")
             if not aid or not iid:
-                return self._json({"error": "缺少参数"}, 400)
+                raise ValueError("缺少参数")
             REPO.link(aid, iid, body.get("relation") or "bound")
             return self._json({"ok": True})
-
         if path == "/api/unlink":
-            if self._require_key() is None:
-                return
-            aid, iid = body.get("account_id"), body.get("identity_id")
-            REPO.unlink(aid, iid)
+            REPO.unlink(body.get("account_id"), body.get("identity_id"))
             return self._json({"ok": True})
 
         if path == "/api/attachment/upload":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                account_id = int(body.get("account_id"))
-            except (TypeError, ValueError):
-                return self._json({"error": "缺少账号 id"}, 400)
+            account_id = self._int_param(body, "account_id", "缺少账号 id")
             try:
                 raw = base64.b64decode(str(body.get("data") or ""), validate=True)
-            except Exception:
-                return self._json({"error": "附件内容不是合法的 base64"}, 400)
-            try:
-                res = REPO.add_attachment(
-                    key, account_id,
-                    str(body.get("name") or ""),
-                    str(body.get("mime") or ""),
-                    raw,
-                )
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
+            except Exception as exc:
+                raise ValueError("附件内容不是合法的 base64") from exc
+            res = REPO.add_attachment(key, account_id, str(body.get("name") or ""), str(body.get("mime") or ""), raw)
             return self._json({"ok": True, **res})
-
         if path == "/api/attachment/delete":
-            if self._require_key() is None:
-                return
-            try:
-                attachment_id = int(body.get("id"))
-            except (TypeError, ValueError):
-                return self._json({"error": "缺少附件 id"}, 400)
-            return self._json({"ok": REPO.delete_attachment(attachment_id)})
-
+            return self._json({"ok": REPO.delete_attachment(self._int_param(body, "id", "缺少附件 id"))})
         if path == "/api/history_rollback":
-            if self._require_key() is None:
-                return
-            try:
-                aid = int(body.get("account_id"))
-                hid = int(body.get("history_id"))
-            except (TypeError, ValueError):
-                return self._json({"error": "参数不完整"}, 400)
-            try:
-                REPO.rollback_password_history(aid, hid)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
+            aid = self._int_param(body, "account_id", "参数不完整")
+            hid = self._int_param(body, "history_id", "参数不完整")
+            REPO.rollback_password_history(aid, hid)
             return self._json({"ok": True})
-
         if path == "/api/history_delete":
-            if self._require_key() is None:
-                return
-            REPO.delete_history(
-                history_id=body.get("id"),
-                account_id=body.get("account_id"),
-            )
+            REPO.delete_history(history_id=body.get("id"), account_id=body.get("account_id"))
             return self._json({"ok": True})
 
         if path == "/api/breach_check/start":
-            if self._require_key() is None:
-                return
             groups = _collect_breach_targets()
-            result = BREACH.start(groups)
+            with _LOCK:
+                if STATE["key"] is None:
+                    return self._json({"error": "locked"}, 401)
+                result = BREACH.start(groups)
             if result.get("error") == "running":
                 return self._json({"error": "已有泄露检测在进行中"}, 409)
             if result.get("error") == "empty":
                 return self._json({"error": "库里没有可检测的密码"}, 400)
             return self._json(result)
-
         if path == "/api/breach_check/cancel":
-            if self._require_key() is None:
-                return
             return self._json(BREACH.cancel())
 
         if path == "/api/generate_password":
-            if self._require_key() is None:
-                return
             pw = generate_password(
-                length=body.get("length", 16),
-                upper=body.get("upper", True),
-                lower=body.get("lower", True),
-                digits=body.get("digits", True),
-                symbols=body.get("symbols", True),
-                exclude_ambiguous=body.get("exclude_ambiguous", True),
-                mode=body.get("mode", "random"),
-                segments=body.get("segments", 4),
+                length=body.get("length", 16), upper=body.get("upper", True),
+                lower=body.get("lower", True), digits=body.get("digits", True),
+                symbols=body.get("symbols", True), exclude_ambiguous=body.get("exclude_ambiguous", True),
+                mode=body.get("mode", "random"), segments=body.get("segments", 4),
             )
             return self._json({"password": pw, "eval": evaluate_password(pw)})
-
         if path == "/api/evaluate_password":
-            if self._require_key() is None:
-                return
-            pw = body.get("password") or ""
-            return self._json(evaluate_password(pw))
-
+            return self._json(evaluate_password(body.get("password") or ""))
         if path == "/api/totp_preview":
-            # 临时验码：不落盘、不写日志，只做一次 RFC 6238 计算
-            if self._require_key() is None:
-                return
             raw = str(body.get("secret") or "")
             if len(raw) > 4096:
-                return self._json({"error": "密钥输入过长"}, 400)
-            try:
-                meta = parse_totp_secret(raw)
-                res = generate_totp(raw)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            res.update({
-                "ok": True,
-                "issuer": meta["issuer"],
-                "label": meta["label"],
-                "secret": meta["secret"],
-            })
+                raise ValueError("密钥输入过长")
+            meta = parse_totp_secret(raw)
+            res = generate_totp_from_meta(meta)
+            res.update({"ok": True, "issuer": meta["issuer"], "label": meta["label"], "secret": meta["secret"]})
             return self._json(res)
 
         if path == "/api/import":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                stats = REPO.import_plain(
-                    key,
-                    body.get("data"),
-                    mode=(body.get("mode") or "merge").strip(),
-                )
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, **stats})
-
+            return self._json({"ok": True, **REPO.import_plain(key, body.get("data"), mode=(body.get("mode") or "merge").strip())})
         if path == "/api/trash/restore":
-            if self._require_key() is None:
-                return
-            try:
-                trash_id = int(body.get("id"))
-            except (TypeError, ValueError):
-                return self._json({"error": "缺少回收站条目 id"}, 400)
-            try:
-                result = REPO.restore_trash(trash_id)
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            return self._json({"ok": True, **result})
-
+            return self._json({"ok": True, **REPO.restore_trash(self._int_param(body, "id", "缺少回收站条目 id"))})
         if path == "/api/trash/purge":
-            if self._require_key() is None:
-                return
             raw_id = body.get("id")
-            if raw_id is None:
-                count = REPO.purge_trash()
-            else:
-                try:
-                    count = REPO.purge_trash(int(raw_id))
-                except (TypeError, ValueError):
-                    return self._json({"error": "id 无效"}, 400)
+            count = REPO.purge_trash() if raw_id is None else REPO.purge_trash(self._int_param(body, "id", "id 无效"))
             return self._json({"ok": True, "purged": count})
 
         if path == "/api/import_file/preview":
-            if self._require_key() is None:
-                return
-            try:
-                result = importer.parse_export(
-                    str(body.get("filename") or ""), body.get("content") or ""
-                )
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
-            preview = [
-                {
-                    "platform": item.platform,
-                    "username": item.username,
-                    "url": item.url,
-                    "category": item.category,
-                    "has_password": bool(item.password),
-                    "has_totp": bool(item.totp),
-                }
-                for item in result.items[:20]
-            ]
+            result = importer.parse_export(str(body.get("filename") or ""), body.get("content") or "")
+            preview = [{
+                "platform": item.platform, "username": item.username, "url": item.url,
+                "category": item.category, "has_password": bool(item.password), "has_totp": bool(item.totp),
+            } for item in result.items[:20]]
             return self._json({"ok": True, **result.summary(), "preview": preview})
-
         if path == "/api/import_file/apply":
-            key = self._require_key()
-            if key is None:
-                return
-            try:
-                result = importer.parse_export(
-                    str(body.get("filename") or ""), body.get("content") or ""
-                )
-            except ValueError as exc:
-                return self._json({"error": str(exc)}, 400)
+            result = importer.parse_export(str(body.get("filename") or ""), body.get("content") or "")
             if len(result.items) > 500:
-                # 每条都要全库序列化一次，整库越大越慢；过千条在 Windows 上容易被云盘/杀软拖成分钟级
-                return self._json(
-                    {"error": f"单次最多导入 500 条，本次 {len(result.items)} 条，请拆分后再导"}, 400
-                )
-            stats = _apply_import_items(key, result.items)
-            return self._json({"ok": True, **stats, "format": result.fmt})
+                raise ValueError(f"单次最多导入 500 条，本次 {len(result.items)} 条，请拆分后再导")
+            return self._json({"ok": True, **_apply_import_items(key, result.items), "format": result.fmt})
 
         if path == "/api/sync/pick_dir":
-            if self._require_key() is None:
-                return
             picked = _pick_folder_dialog(_load_sync_dir())
             return self._json({"ok": True, "path": picked or "", "canceled": not bool(picked)})
-
         if path == "/api/sync/config":
-            key = self._require_key()
-            if key is None:
-                return
             raw_dir = str(body.get("sync_dir") or "").strip()
             if not raw_dir:
                 _save_sync_dir("")
                 return self._json({"ok": True, "status": _build_sync_status(key)})
             abs_dir = os.path.abspath(raw_dir)
-            db_dir = os.path.dirname(os.path.abspath(DB_PATH))
-            if os.path.normcase(abs_dir) == os.path.normcase(db_dir):
-                return self._json({"error": "同步目录不能与本地库所在目录相同"}, 400)
+            if os.path.normcase(abs_dir) == os.path.normcase(os.path.dirname(os.path.abspath(DB_PATH))):
+                raise ValueError("同步目录不能与本地库所在目录相同")
             try:
                 os.makedirs(abs_dir, exist_ok=True)
             except OSError as exc:
-                return self._json({"error": f"同步目录无法访问或创建失败：{exc}"}, 400)
+                raise ValueError(f"同步目录无法访问或创建失败：{exc}") from exc
             _save_sync_dir(abs_dir)
             return self._json({"ok": True, "status": _build_sync_status(key)})
-
         if path == "/api/sync/push":
-            key = self._require_key()
-            if key is None:
-                return
             sync_dir = _load_sync_dir()
             if not sync_dir:
-                return self._json({"error": "尚未配置云盘同步目录"}, 400)
+                raise ValueError("尚未配置云盘同步目录")
             try:
                 os.makedirs(sync_dir, exist_ok=True)
             except OSError as exc:
-                return self._json({"error": f"同步目录不可用：{exc}"}, 400)
+                raise ValueError(f"同步目录不可用：{exc}") from exc
             REPO.ensure_revision(key)
             st = _build_sync_status(key)
             rel = st["relation"]
@@ -3175,94 +2545,56 @@ class Handler(SimpleHTTPRequestHandler):
                     "cloud_different_key": "云端现有备份使用了不同的主密码，请确认是否覆盖",
                     "cloud_corrupted": "云端现有备份无法识别或已损坏，请确认是否覆盖",
                 }
-                return self._json({
-                    "error": msg_map[rel],
-                    "code": "freshness_conflict",
-                    "relation": rel,
-                    "status": st,
-                }, 409)
+                return self._json({"error": msg_map[rel], "code": "freshness_conflict", "relation": rel, "status": st}, 409)
             sync_file = os.path.join(sync_dir, _SYNC_FILENAME)
             if os.path.isfile(sync_file):
                 try:
                     with open(sync_file, "rb") as f:
                         _archive_sync_history(f.read(), prefix="pwgraph")
                 except OSError as exc:
-                    return self._json({
-                        "error": f"无法创建本机回滚快照，已取消本次上传：{exc}",
-                        "code": "archive_failed",
-                    }, 507)
-            blob = REPO.backup_sqlite_bytes()
-            _atomic_write_sync_file(sync_file, blob)
+                    return self._json({"error": f"无法创建本机回滚快照，已取消本次上传：{exc}", "code": "archive_failed"}, 507)
+            atomic_write_bytes(sync_file, REPO.backup_sqlite_bytes())
             return self._json({"ok": True, "skipped": False, "status": _build_sync_status(key)})
-
         if path == "/api/sync/pull":
-            key = self._require_key()
-            if key is None:
-                return
             sync_dir = _load_sync_dir()
             if not sync_dir:
-                return self._json({"error": "尚未配置云盘同步目录"}, 400)
+                raise ValueError("尚未配置云盘同步目录")
             sync_file = os.path.join(sync_dir, _SYNC_FILENAME)
             if not os.path.isfile(sync_file):
-                return self._json({"error": "云端同步目录中还没有备份文件"}, 404)
+                raise LookupError("云端同步目录中还没有备份文件")
             with open(sync_file, "rb") as f:
                 raw = f.read()
             cloud_pw = str(body.get("cloud_password") or "")
             try:
-                cloud_sum, restored_key = VaultRepository.inspect_pwv1_bytes(
-                    raw, key=key, password=cloud_pw or None
-                )
+                cloud_sum, restored_key = VaultRepository.inspect_pwv1_bytes(raw, key=key, password=cloud_pw or None)
             except PermissionError:
-                return self._json({
-                    "error": "云端备份使用了不同的主密码，请输入该备份的主密码进行验证",
-                    "code": "cloud_different_key",
-                }, 422)
+                return self._json({"error": "云端备份使用了不同的主密码，请输入该备份的主密码进行验证", "code": "cloud_different_key"}, 422)
             except ValueError as exc:
-                return self._json({
-                    "error": f"云端备份文件损坏或尚未同步完整，已拒绝恢复：{exc}",
-                    "code": "cloud_corrupted",
-                }, 400)
-
+                return self._json({"error": f"云端备份文件损坏或尚未同步完整，已拒绝恢复：{exc}", "code": "cloud_corrupted"}, 400)
             local = REPO.inspect_local_summary(key)
             rel = VaultRepository.compare_freshness(local, cloud_sum)
-            force = bool(body.get("force"))
-            if rel == "in_sync" and not force:
+            if rel == "in_sync" and not bool(body.get("force")):
+                return self._json({"ok": True, "skipped": True, "message": "本机已是最新版本，无需恢复", "status": _build_sync_status(key)})
+            if rel in ("local_newer", "diverged") and not bool(body.get("force")):
+                msg = ("本机版本比云端更新，直接恢复会丢失本机未备份的新改动"
+                       if rel == "local_newer" else "本机与云端各自有独立修改，直接恢复会覆盖本机记录")
                 return self._json({
-                    "ok": True,
-                    "skipped": True,
-                    "message": "本机已是最新版本，无需恢复",
-                    "status": _build_sync_status(key),
-                })
-            if rel in ("local_newer", "diverged") and not force:
-                msg = (
-                    "本机版本比云端更新，直接恢复会丢失本机未备份的新改动"
-                    if rel == "local_newer"
-                    else "本机与云端各自有独立修改，直接恢复会覆盖本机记录"
-                )
-                return self._json({
-                    "error": msg,
-                    "code": "freshness_conflict",
-                    "relation": rel,
+                    "error": msg, "code": "freshness_conflict", "relation": rel,
                     "status": {
-                        "sync_dir": sync_dir,
-                        "relation": rel,
-                        "needs_backup": True,
+                        "sync_dir": sync_dir, "relation": rel, "needs_backup": True,
                         "local": _public_summary(local),
                         "cloud": {**_public_summary(cloud_sum), "file_size": len(raw)},
                         "history_count": _count_sync_history(),
                     },
                 }, 409)
-
             try:
                 _archive_sync_history(REPO.backup_sqlite_bytes(), prefix="before-restore")
             except OSError as exc:
-                return self._json({
-                    "error": f"无法创建本机回滚快照，已取消本次恢复：{exc}",
-                    "code": "archive_failed",
-                }, 507)
+                return self._json({"error": f"无法创建本机回滚快照，已取消本次恢复：{exc}", "code": "archive_failed"}, 507)
             REPO.replace_with_pwv1_bytes(raw, restored_key)
             with _LOCK:
                 STATE["key"] = restored_key
+            BREACH.cancel_and_clear()
             return self._json({"ok": True, "skipped": False, "status": _build_sync_status(restored_key)})
 
         return self._json({"error": "not found"}, 404)

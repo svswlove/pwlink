@@ -43,7 +43,7 @@ object TotpEngine {
             val queryParams = parseQuery(uri.rawQuery ?: "")
             secretB32 = (queryParams["secret"] ?: "").trim()
             val rawPath = (uri.rawPath ?: "").trimStart('/')
-            label = URLDecoder.decode(rawPath, Charsets.UTF_8.name())
+            label = percentDecode(rawPath)
             issuer = (queryParams["issuer"] ?: "").trim()
             if (queryParams.containsKey("digits")) {
                 digits = queryParams["digits"]?.toIntOrNull()
@@ -92,8 +92,12 @@ object TotpEngine {
     fun generateTotp(
         rawSecret: String,
         nowSeconds: Double = System.currentTimeMillis() / 1000.0,
+    ): TotpCodeResult = generateTotpFromMeta(parseTotpSecret(rawSecret), nowSeconds)
+
+    fun generateTotpFromMeta(
+        meta: TotpMeta,
+        nowSeconds: Double = System.currentTimeMillis() / 1000.0,
     ): TotpCodeResult {
-        val meta = parseTotpSecret(rawSecret)
         val period = meta.period
         val counter = floor(nowSeconds / period.toDouble()).toLong()
         val remRaw = period - (nowSeconds.toLong() % period)
@@ -124,6 +128,28 @@ object TotpEngine {
         )
     }
 
+    private fun percentDecode(raw: String): String {
+        if ('%' !in raw) return raw
+        val out = ByteArrayOutputStream(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '%' && i + 2 < raw.length) {
+                val hi = raw[i + 1].digitToIntOrNull(16)
+                val lo = raw[i + 2].digitToIntOrNull(16)
+                if (hi != null && lo != null) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val utf8 = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(utf8)
+            i++
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
     private fun parseQuery(rawQuery: String): Map<String, String> {
         if (rawQuery.isEmpty()) return emptyMap()
         val map = linkedMapOf<String, String>()
@@ -144,6 +170,9 @@ object TotpEngine {
     private fun decodeBase32(input: String): ByteArray {
         val noPad = input.trimEnd('=')
         if (noPad.isEmpty()) return ByteArray(0)
+        if ((noPad.length % 8) in setOf(1, 3, 6)) {
+            throw IllegalArgumentException("TOTP 密钥不是合法的 Base32 编码")
+        }
         val out = ByteArrayOutputStream()
         var buffer = 0
         var bitsLeft = 0

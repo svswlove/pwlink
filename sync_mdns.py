@@ -46,7 +46,8 @@ def _decode_name(data: bytes, offset: int) -> tuple[str, int]:
     labels = []
     jumped = False
     end = offset
-    while True:
+    visited: set[int] = set()
+    while len(visited) < 64:
         if offset >= len(data):
             break
         length = data[offset]
@@ -56,12 +57,19 @@ def _decode_name(data: bytes, offset: int) -> tuple[str, int]:
                 end = offset
             break
         if length & 0xC0 == 0xC0:          # 压缩指针
+            if offset + 2 > len(data):
+                break
             pointer = struct.unpack("!H", data[offset:offset + 2])[0] & 0x3FFF
+            if pointer in visited or pointer >= len(data):
+                break
+            visited.add(pointer)
             if not jumped:
                 end = offset + 2
             jumped = True
             offset = pointer
             continue
+        if length & 0xC0 != 0:              # 保留标签位（EDNS/非法长度）
+            break
         labels.append(data[offset + 1:offset + 1 + length].decode("utf-8", "ignore"))
         offset += 1 + length
         if not jumped:
@@ -157,6 +165,7 @@ class MdnsAdvertiser:
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        self._announce_thread: threading.Thread | None = None
 
     # ---------- 报文 ----------
     def _answers(self) -> list[bytes]:
@@ -222,7 +231,8 @@ class MdnsAdvertiser:
             return False
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
-        threading.Thread(target=self._announce, daemon=True).start()
+        self._announce_thread = threading.Thread(target=self._announce, daemon=True)
+        self._announce_thread.start()
         return True
 
     def stop(self):
@@ -233,9 +243,11 @@ class MdnsAdvertiser:
             except Exception:
                 pass
             self._sock = None
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-            self._thread = None
+        for t in (self._thread, self._announce_thread):
+            if t is not None:
+                t.join(timeout=2)
+        self._thread = None
+        self._announce_thread = None
 
     # ---------- 内部 ----------
     def _send_all(self, sock, payload: bytes):
@@ -273,7 +285,8 @@ class MdnsAdvertiser:
                     self._send_all(self._sock, self._response(self._answers()))
             except Exception:
                 pass
-            time.sleep(1.0)
+            if self._stop.wait(1.0):
+                return
 
     def _loop(self):
         while not self._stop.is_set():
@@ -294,8 +307,8 @@ class MdnsAdvertiser:
                 continue
 
     def _handle_query(self, data: bytes, addr, sock: socket.socket):
-        qdcount = struct.unpack("!H", data[4:6])[0]
-        if qdcount <= 0:
+        flags, qdcount = struct.unpack("!HH", data[2:6])
+        if (flags & 0x8000) or qdcount <= 0:
             return
         offset = 12
         hit = False

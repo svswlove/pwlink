@@ -1,11 +1,7 @@
 // 职责：pwgraph 安卓端的同步协议原语——与桌面 sync_protocol.py 逐字节一致的哈希、HKDF、
 //      封装、解锁证明、以及「逻辑视图规范化 JSON + 摘要」。
-// 设计初心：跨语言实现最容易出错的不是算法，是「字符串怎么转义、空值算空串、元组怎么排序」。
-//          这些差异不报错，只让两端摘要永远对不上。所以本文件把规范化 JSON 的拼装规则
-//          写成显式代码，并由黄金向量（golden_vectors.json）逐字节锁住。
 // 数据源与口径：算法口径以桌面 sync_protocol.py / sync_merge.py 为准，不另立标准；
 //              加密原语用系统 JCE（AES/GCM/NoPadding、HmacSHA256），不引入 BouncyCastle。
-// 上下游调用关系：被 SyncGoldenVectorTest 逐条校验；M5-B 的传输层与落盘层都从这里取算法。
 
 package com.pwgraph.android.core.sync
 
@@ -20,7 +16,6 @@ object SyncProtocol {
 
     const val PROTOCOL_VERSION = 1
 
-    // HKDF 用途标签：与桌面侧一字不差，换标签就是换协议
     private val INFO_PAIR = "pwgraph-pair-v1".toByteArray(Charsets.UTF_8)
     private val INFO_SAS = "pwgraph-sas-v1".toByteArray(Charsets.UTF_8)
     private val INFO_EPOCH = "pwgraph-sync-auth-v1".toByteArray(Charsets.UTF_8)
@@ -35,7 +30,10 @@ object SyncProtocol {
     private val LABEL_UNLOCK = "unlock-v1".toByteArray(Charsets.UTF_8)
     private val LABEL_EPOCH = "epoch-v1".toByteArray(Charsets.UTF_8)
 
-    /** 账号字段的固定顺序：摘要按它取元组，顺序变了摘要就全变。 */
+    private val HEX_CHARS = charArrayOf(
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    )
+
     val ACCOUNT_FIELDS = listOf(
         "platform", "username", "url", "category", "note", "pinned",
         "password_fp", "totp_fp", "custom_fields_fp",
@@ -46,10 +44,31 @@ object SyncProtocol {
     val HISTORY_FIELDS = listOf("account_uid", "password_fp")
 
     // ------------------------------------------------------------------
-    // 原语
+    // 原语与编码
     // ------------------------------------------------------------------
 
-    /** RFC 5869 HKDF-SHA256。桌面用 cryptography 的 HKDF，参数口径完全一致。 */
+    fun bytesToHex(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    fun hexToBytes(hex: String): ByteArray {
+        if (hex.isEmpty()) return ByteArray(0)
+        require(hex.length % 2 == 0) { "十六进制长度必须是偶数" }
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            val hi = hex[i * 2].digitToIntOrNull(16) ?: throw IllegalArgumentException("非法十六进制字符")
+            val lo = hex[i * 2 + 1].digitToIntOrNull(16) ?: throw IllegalArgumentException("非法十六进制字符")
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
+
     fun hkdf(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
         val effectiveSalt = if (salt.isEmpty()) ByteArray(32) else salt
@@ -81,7 +100,7 @@ object SyncProtocol {
     }
 
     fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        bytesToHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     fun aesGcmEncrypt(key: ByteArray, nonce: ByteArray, plain: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -115,7 +134,6 @@ object SyncProtocol {
     // 协议派生
     // ------------------------------------------------------------------
 
-    /** 6 位人工核对码：材料顺序固定为「电脑证书 → 手机证书 → 配对码」。 */
     fun computeSas(pcCertDer: ByteArray, phoneCertDer: ByteArray, pairToken: String): String {
         val ikm = pcCertDer + phoneCertDer + pairToken.toByteArray(Charsets.UTF_8)
         val okm = hkdf(ikm, SALT_SAS, INFO_SAS, 8)
@@ -145,44 +163,34 @@ object SyncProtocol {
     }
 
     fun unlockMac(pairKey: ByteArray, ctx: ByteArray, vaultId: String): String {
-        val msg = LABEL_UNLOCK + "|".toByteArray(Charsets.UTF_8) + ctx +
-            "|".toByteArray(Charsets.UTF_8) + vaultId.toByteArray(Charsets.UTF_8)
-        return hmacSha256(pairKey, msg).joinToString("") { "%02x".format(it) }
+        val sep = "|".toByteArray(Charsets.UTF_8)
+        val msg = LABEL_UNLOCK + sep + ctx + sep + vaultId.toByteArray(Charsets.UTF_8)
+        return bytesToHex(hmacSha256(pairKey, msg))
     }
 
     fun epochMac(masterKey: ByteArray, ctx: ByteArray, vaultId: String,
                  keyEpoch: String, keyId: String): String {
-        val msg = LABEL_EPOCH + "|".toByteArray(Charsets.UTF_8) + ctx +
-            "|".toByteArray(Charsets.UTF_8) + vaultId.toByteArray(Charsets.UTF_8) +
-            "|".toByteArray(Charsets.UTF_8) + keyEpoch.toByteArray(Charsets.UTF_8) +
-            "|".toByteArray(Charsets.UTF_8) + keyId.toByteArray(Charsets.UTF_8)
-        return hmacSha256(epochSubkey(masterKey), msg).joinToString("") { "%02x".format(it) }
+        val sep = "|".toByteArray(Charsets.UTF_8)
+        val msg = LABEL_EPOCH + sep + ctx + sep + vaultId.toByteArray(Charsets.UTF_8) +
+            sep + keyEpoch.toByteArray(Charsets.UTF_8) + sep + keyId.toByteArray(Charsets.UTF_8)
+        return bytesToHex(hmacSha256(epochSubkey(masterKey), msg))
     }
 
-    /** 敏感值指纹：sha256 前 16 位。与桌面 `_fp` 一致。 */
     fun fieldFp(plain: String?): String =
         if (plain.isNullOrEmpty()) "" else sha256Hex(plain.toByteArray(Charsets.UTF_8)).take(16)
 
-    /** 新的跨端稳定标识：16 位小写 hex，来自 SecureRandom。 */
     fun newUid(): String = VaultCrypto.randomHex(8)
 
-    /** 会话随机数：32 位 hex，每次连接都换。 */
     fun newNonce(): String = VaultCrypto.randomHex(16)
 
     // ------------------------------------------------------------------
-    // 规范化 JSON 与逻辑摘要
+    // 规范化 JSON 与逻辑摘要（单 StringBuilder 流式输出，逐字节对齐 Python json.dumps）
     // ------------------------------------------------------------------
 
-    /**
-     * 按 Python `json.dumps(ensure_ascii=False, separators=(",", ":"))` 的规则转义。
-     *
-     * 只转义这几个：双引号、反斜杠、换行/回车/制表/退格/换页，以及所有 0x20 以下的控制字符
-     * （用 \u00xx 小写十六进制）。中文、emoji、0x7F 都原样输出——与 Python 行为一致。
-     */
-    fun jsonEscape(s: String): String {
-        val sb = StringBuilder(s.length + 2)
+    private fun appendJsonString(sb: StringBuilder, s: String) {
         sb.append('"')
-        for (ch in s) {
+        for (i in s.indices) {
+            val ch = s[i]
             when (ch) {
                 '"' -> sb.append("\\\"")
                 '\\' -> sb.append("\\\\")
@@ -191,23 +199,24 @@ object SyncProtocol {
                 '\t' -> sb.append("\\t")
                 '\b' -> sb.append("\\b")
                 '\u000C' -> sb.append("\\f")
-                else ->
-                    if (ch.code < 0x20) {
-                        sb.append("\\u").append(String.format("%04x", ch.code))
-                    } else {
-                        sb.append(ch)
-                    }
+                else -> if (ch.code < 0x20) {
+                    val code = ch.code
+                    sb.append("\\u00").append(HEX_CHARS[code ushr 4]).append(HEX_CHARS[code and 0x0F])
+                } else {
+                    sb.append(ch)
+                }
             }
         }
         sb.append('"')
+    }
+
+    fun jsonEscape(s: String): String {
+        val sb = StringBuilder(s.length + 2)
+        appendJsonString(sb, s)
         return sb.toString()
     }
 
-    private fun rowJson(values: List<String>): String =
-        values.joinToString(",", prefix = "[", postfix = "]") { jsonEscape(it) }
-
-    /** 元组比较：逐元素按字符串比，前一个相同再比下一个——与 Python `sorted` 对 tuple 的行为一致。 */
-    private fun sortRows(rows: List<List<String>>): List<List<String>> =
+    private fun sortRows(rows: List<Array<String>>): List<Array<String>> =
         rows.sortedWith { a, b ->
             val n = minOf(a.size, b.size)
             for (i in 0 until n) {
@@ -217,33 +226,49 @@ object SyncProtocol {
             a.size - b.size
         }
 
+    private fun appendBlock(sb: StringBuilder, name: String, rows: List<Array<String>>) {
+        sb.append('"').append(name).append("\":[")
+        val sorted = sortRows(rows)
+        for (rIdx in sorted.indices) {
+            if (rIdx > 0) sb.append(',')
+            val row = sorted[rIdx]
+            sb.append('[')
+            for (cIdx in row.indices) {
+                if (cIdx > 0) sb.append(',')
+                appendJsonString(sb, row[cIdx])
+            }
+            sb.append(']')
+        }
+        sb.append(']')
+    }
+
     fun canonicalJson(view: LogicalView): String {
-        val accounts = sortRows(view.accounts.map { a ->
-            listOf(a.uid) + ACCOUNT_FIELDS.map { f -> a.field(f) }
+        val est = 128 + (view.accounts.size * 160) + (view.identities.size * 80) +
+            (view.links.size * 64) + (view.categories.size * 48) + (view.history.size * 64)
+        val sb = StringBuilder(est)
+        sb.append('{')
+        appendBlock(sb, "accounts", view.accounts.map { a ->
+            arrayOf(a.uid, a.platform, a.username, a.url, a.category, a.note, a.pinned,
+                a.password_fp, a.totp_fp, a.custom_fields_fp)
         })
-        val identities = sortRows(view.identities.map { i ->
-            listOf(i.uid) + IDENTITY_FIELDS.map { f -> i.field(f) }
+        sb.append(',')
+        appendBlock(sb, "identities", view.identities.map { i ->
+            arrayOf(i.uid, i.kind, i.value, i.label, i.ownership, i.owner_note, i.note)
         })
-        val links = sortRows(view.links.map { l ->
-            listOf(l.uid) + LINK_FIELDS.map { f -> l.field(f) }
+        sb.append(',')
+        appendBlock(sb, "links", view.links.map { l ->
+            arrayOf(l.uid, l.account_uid, l.identity_uid, l.relation)
         })
-        val categories = sortRows(view.categories.map { c ->
-            listOf(c.uid) + CATEGORY_FIELDS.map { f -> c.field(f) }
+        sb.append(',')
+        appendBlock(sb, "categories", view.categories.map { c ->
+            arrayOf(c.uid, c.name, c.sort_order)
         })
-        val history = sortRows(view.history.map { h ->
-            listOf(h.uid) + HISTORY_FIELDS.map { f -> h.field(f) }
+        sb.append(',')
+        appendBlock(sb, "history", view.history.map { h ->
+            arrayOf(h.uid, h.account_uid, h.password_fp)
         })
-
-        fun block(name: String, rows: List<List<String>>): String =
-            "\"$name\":[" + rows.joinToString(",") { rowJson(it) } + "]"
-
-        return "{" + listOf(
-            block("accounts", accounts),
-            block("identities", identities),
-            block("links", links),
-            block("categories", categories),
-            block("history", history),
-        ).joinToString(",") + "}"
+        sb.append('}')
+        return sb.toString()
     }
 
     fun logicalDigest(view: LogicalView): String =
@@ -251,7 +276,7 @@ object SyncProtocol {
 }
 
 // ---------------------------------------------------------------------------
-// 逻辑视图：与桌面 sync_merge.View 同形，只装摘要需要的东西（密文位只有指纹）
+// 逻辑视图
 // ---------------------------------------------------------------------------
 
 class LogicalAccount(
@@ -319,7 +344,6 @@ class LogicalCategory(
     var name: String = "",
     var sort_order: String = "",
 ) {
-    // 参数叫 fieldName 而不是 name：叫 name 会遮蔽属性，`"name" -> name` 会把参数自己返回回去
     fun field(fieldName: String): String = when (fieldName) {
         "name" -> this.name
         "sort_order" -> sort_order

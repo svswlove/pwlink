@@ -79,9 +79,8 @@ import com.pwgraph.android.core.storage.VaultRepository
 import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.IdentityFilterMode
 import com.pwgraph.android.ui.PwGraphViewModel
+import com.pwgraph.android.ui.common.AccountSheetHost
 import com.pwgraph.android.ui.theme.MaskedSensitiveText
-import com.pwgraph.android.ui.vault.AccountDetailBottomSheet
-import com.pwgraph.android.ui.vault.AccountEditorDialog
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -440,42 +439,19 @@ fun IdentitiesScreen(
     }
 
     // 身份页内的账号详情弹窗（不切 Tab，关掉回到身份页）
-    val detailAcc = detailAccountId?.let { id -> snap.accounts.find { it.id == id } }
-    if (detailAcc != null) {
-        AccountDetailBottomSheet(
-            account = detailAcc,
-            snap = snap,
-            vm = vm,
-            onDismiss = { detailAccountId = null },
-            onEdit = {
-                editingAcc = detailAcc
-                showEditor = true
-            },
-            onLocateInGraph = {
-                detailAccountId = null
-                vm.jumpToAccountInGraph(detailAcc.id)
-            },
-            onOpenOtherAccount = { target -> detailAccountId = target },
-            onDelete = {
-                detailAccountId = null
-                vm.deleteAccount(detailAcc.id)
-            },
-        )
-    }
-
-    if (showEditor2 && editingAcc != null) {
-        AccountEditorDialog(
-            editing = editingAcc,
-            defaultCategory = editingAcc?.category.orEmpty(),
-            snap = snap,
-            vm = vm,
-            onDismiss = { showEditor2 = false },
-            onSaved = { newId ->
-                showEditor2 = false
-                detailAccountId = newId
-            },
-        )
-    }
+    AccountSheetHost(
+        snap = snap,
+        vm = vm,
+        detailAccountId = detailAccountId,
+        onDetailAccountIdChange = { detailAccountId = it },
+        editingAccount = editingAcc,
+        showEditor = showEditor2,
+        onOpenEditor = { acc ->
+            editingAcc = acc
+            showEditor2 = true
+        },
+        onDismissEditor = { showEditor2 = false },
+    )
 }
 
 @Composable

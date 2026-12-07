@@ -63,8 +63,10 @@ import com.pwgraph.android.core.sync.SyncCallbacks
 import com.pwgraph.android.core.sync.SyncClient
 import com.pwgraph.android.core.sync.SyncRemoteException
 import com.pwgraph.android.core.sync.SyncEndpoint
+import com.pwgraph.android.core.sync.SyncResult
 import com.pwgraph.android.platform.SecureClipboardController
 import com.pwgraph.android.platform.SyncHistoryEntry
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -252,10 +254,13 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     // 2FA 验证器实时态
     var totpAccounts by mutableStateOf<List<StoredTotpAccount>>(emptyList())
         private set
+    private var cachedTotpSources: List<VaultRepository.CachedTotpSource> = emptyList()
+    var toolsSubTab by mutableIntStateOf(0)
     var totpShowCodes by mutableStateOf(false)
     var totpRevealedIds by mutableStateOf(emptySet<Long>())
         private set
     var totpPreviewSecret by mutableStateOf("")
+    private var totpPreviewMeta: com.pwgraph.android.core.model.TotpMeta? = null
     var totpPreviewResult by mutableStateOf<TotpCodeResult?>(null)
         private set
     var totpPreviewIssuer by mutableStateOf("")
@@ -287,17 +292,14 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     // 剪贴板倒计时与提示消息
     var clipboardRemainingSec by mutableIntStateOf(0)
         private set
-    var toastMessage by mutableStateOf<String?>(null)
-        private set
-    var toastIsError by mutableStateOf(false)
-        private set
     var gateError by mutableStateOf<String?>(null)
 
-    private var lastActiveAtMs by mutableLongStateOf(System.currentTimeMillis())
+    private var lastActiveAtMs by mutableLongStateOf(SystemClock.elapsedRealtime())
     private var backgroundedAtMs by mutableLongStateOf(0L)
+    private var unlockGeneration = 0L
 
     init {
-        refreshPublicStatus()
+        viewModelScope.launch { refreshPublicStatusAsync() }
         startTimers()
     }
 
@@ -305,16 +307,16 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             while (true) {
                 delay(1000L)
-                // 1. 剪贴板 30s 到期清理
+                // 1. 剪贴板到期清理
                 val rem = clipboard.remainingSeconds()
                 if (rem == 0 && clipboardRemainingSec > 0) {
                     clipboard.clearIfMatched()
                 }
                 clipboardRemainingSec = rem
 
-                // 2. 空闲自动锁屏
+                // 2. 空闲自动锁屏（单调时钟，防修改系统时间绕过）
                 if (isUnlocked && autoLockMinutes > 0) {
-                    val idleMs = System.currentTimeMillis() - lastActiveAtMs
+                    val idleMs = SystemClock.elapsedRealtime() - lastActiveAtMs
                     if (idleMs >= autoLockMinutes * 60_000L) {
                         lockVault("长时间未操作，已自动锁定")
                     }
@@ -322,14 +324,14 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
 
                 // 3. 切后台超过 60 秒自动锁屏保护
                 if (isUnlocked && isAppInBackground && backgroundedAtMs > 0L) {
-                    val bgMs = System.currentTimeMillis() - backgroundedAtMs
+                    val bgMs = SystemClock.elapsedRealtime() - backgroundedAtMs
                     if (bgMs >= BACKGROUND_LOCK_GRACE_MS) {
                         lockVault("应用已在后台挂起，已自动锁定")
                     }
                 }
 
-                // 4. 验证器仅在前台且处于 TOOLS 页时刷新倒计时
-                if (isUnlocked && !isAppInBackground && activeTab == AppTab.TOOLS) {
+                // 4. 验证器仅在前台且处于 TOOLS 页的 2FA 子页时刷新倒计时
+                if (isUnlocked && !isAppInBackground && activeTab == AppTab.TOOLS && toolsSubTab == 0) {
                     refreshTotpLive()
                 }
             }
@@ -337,36 +339,37 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun touchActivity() {
-        lastActiveAtMs = System.currentTimeMillis()
+        lastActiveAtMs = SystemClock.elapsedRealtime()
     }
 
     fun onAppForeground() {
         // 后台冻结会让计时协程停摆，回前台时必须先算一次「到底在后台待了多久」，
         // 否则清掉时间戳就等于把后台解锁状态永久放行。
-        val backgroundMs = if (backgroundedAtMs > 0L) System.currentTimeMillis() - backgroundedAtMs else 0L
+        val backgroundMs = if (backgroundedAtMs > 0L) SystemClock.elapsedRealtime() - backgroundedAtMs else 0L
         isAppInBackground = false
         backgroundedAtMs = 0L
         suppressShieldOnce = false
+        clipboard.retryPendingClearIfNeeded()
         if (isUnlocked && backgroundMs >= BACKGROUND_LOCK_GRACE_MS) {
             lockVault("应用在后台停留超过 ${BACKGROUND_LOCK_GRACE_MS / 1000} 秒，已自动锁定")
             return
         }
-        if (isUnlocked && activeTab == AppTab.TOOLS) {
+        if (isUnlocked && activeTab == AppTab.TOOLS && toolsSubTab == 0) {
             refreshTotpLive()
         }
     }
 
+    fun onWindowFocused() {
+        clipboard.retryPendingClearIfNeeded()
+    }
+
     fun onAppBackground() {
         isAppInBackground = true
-        backgroundedAtMs = System.currentTimeMillis()
+        backgroundedAtMs = SystemClock.elapsedRealtime()
     }
 
     fun suppressShieldForPicker() {
         suppressShieldOnce = true
-    }
-
-    fun clearToast() {
-        toastMessage = null
     }
 
     fun showToast(msg: String, isError: Boolean = false) {
@@ -376,6 +379,10 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     /** 系统级浮层提示：深色半透明小气泡，浮在应用之上，不占版面、不拦操作，1 秒后收起。 */
     private fun showBubble(message: String, isError: Boolean = false) {
         val ctx = getApplication<android.app.Application>()
+        if (isAppInBackground) {
+            runCatching { android.widget.Toast.makeText(ctx, message, android.widget.Toast.LENGTH_SHORT).show() }
+            return
+        }
         val dp = ctx.resources.displayMetrics.density
         val bg = if (isError) android.graphics.Color.argb(120, 140, 30, 30)
         else android.graphics.Color.argb(110, 18, 20, 26)
@@ -390,10 +397,14 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             })
         }
         val toast = android.widget.Toast(ctx)
+        @Suppress("DEPRECATION")
         toast.view = tv
         toast.duration = android.widget.Toast.LENGTH_SHORT
         toast.show()
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ toast.cancel() }, 1000L)
+        viewModelScope.launch {
+            delay(1000L)
+            runCatching { toast.cancel() }
+        }
     }
 
     fun toggleDarkTheme() {
@@ -465,8 +476,52 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private suspend fun refreshPublicStatusAsync() {
+        try {
+            val (st, caps) = withContext(Dispatchers.IO) {
+                val s = repo.readPublicStatus()
+                val fp = quickUnlock.vaultFingerprint(s.salt, s.check)
+                s to quickUnlock.getCapabilities(fp)
+            }
+            publicStatus = st
+            quickCaps = caps
+        } catch (e: Exception) {
+            gateError = e.message ?: "无法读取密码库状态"
+        }
+    }
+
     fun currentVaultFingerprint(): String =
         quickUnlock.vaultFingerprint(publicStatus.salt, publicStatus.check)
+
+    private fun runRateLimitedUnlock(
+        busyMsg: String,
+        securityErrorFallback: String,
+        block: suspend () -> Unit,
+    ) {
+        val wait = rateLimiter.check()
+        if (wait > 0) {
+            gateError = "尝试次数过多，请 $wait 秒后再试"
+            return
+        }
+        gateError = null
+        val gen = unlockGeneration
+        runBusy(busyMsg) {
+            try {
+                block()
+                if (gen != unlockGeneration) {
+                    // 锁库在后台异步解锁中途触发：立即再关一次，绝不放行
+                    withContext(Dispatchers.IO) { repo.closeVault() }
+                    return@runBusy
+                }
+            } catch (e: SecurityException) {
+                val cd = rateLimiter.recordFailure()
+                val msg = e.message ?: securityErrorFallback
+                gateError = if (cd > 0) "$msg，请 $cd 秒后再试" else msg
+            } catch (e: Exception) {
+                gateError = e.message ?: "解锁失败"
+            }
+        }
+    }
 
     fun initNewVault(
         masterPassword: String,
@@ -477,6 +532,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         pwGroups: Int,
     ) {
         gateError = null
+        val gen = unlockGeneration
         runBusy("正在初始化加密库...") {
             var key: ByteArray? = null
             try {
@@ -490,12 +546,16 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 key = derived
-                refreshPublicStatus()
+                if (gen != unlockGeneration) {
+                    withContext(Dispatchers.IO) { repo.closeVault() }
+                    return@runBusy
+                }
+                refreshPublicStatusAsync()
                 val fp = currentVaultFingerprint()
                 if (devicePin.trim().length >= 4 && fp.isNotEmpty()) {
-                    quickUnlock.enrollDevicePin(fp, devicePin, derived)
+                    withContext(Dispatchers.Default) { quickUnlock.enrollDevicePin(fp, devicePin, derived) }
                 }
-                onUnlockedSuccess(isFreshUnlock = true)
+                onUnlockedSuccess(isFreshUnlock = true, expectedGen = gen)
             } catch (e: Exception) {
                 // 建库失败留在登录页提示，不让异常冒到主线程把应用打掉
                 gateError = e.message?.takeIf { it.isNotBlank() } ?: "初始化加密库失败，请重试"
@@ -506,60 +566,40 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun unlockWithMaster(password: String) {
-        val wait = rateLimiter.check()
-        if (wait > 0) {
-            gateError = "尝试次数过多，请 $wait 秒后再试"
-            return
-        }
-        gateError = null
-        runBusy("正在派生主密钥解锁...") {
-            try {
-                val key = withContext(Dispatchers.Default) {
-                    repo.unlockWithMasterPassword(password)
-                }
-                key.fill(0)
-                rateLimiter.recordSuccess()
-                // 主密码验过一次：7 天计时重新起算，快捷解锁重新可用
-                quickUnlock.markVerified(currentVaultFingerprint())
-                refreshPublicStatus()
-                onUnlockedSuccess(isFreshUnlock = true)
-            } catch (e: SecurityException) {
-                val cd = rateLimiter.recordFailure()
-                gateError = if (cd > 0) "主密码不对，请 $cd 秒后再试" else "主密码不对"
-            } catch (e: Exception) {
-                gateError = e.message ?: "解锁失败"
+        val gen = unlockGeneration
+        runRateLimitedUnlock("正在派生主密钥解锁...", "主密码不对") {
+            val key = withContext(Dispatchers.Default) {
+                repo.unlockWithMasterPassword(password)
             }
+            key.fill(0)
+            if (gen != unlockGeneration) return@runRateLimitedUnlock
+            rateLimiter.recordSuccess()
+            // 主密码验过一次：7 天计时重新起算，快捷解锁重新可用
+            withContext(Dispatchers.IO) { quickUnlock.markVerified(currentVaultFingerprint()) }
+            refreshPublicStatusAsync()
+            onUnlockedSuccess(isFreshUnlock = true, expectedGen = gen)
         }
     }
 
     fun unlockWithDevicePin(pin: String) {
-        val wait = rateLimiter.check()
-        if (wait > 0) {
-            gateError = "尝试次数过多，请 $wait 秒后再试"
-            return
-        }
-        gateError = null
         val fp = currentVaultFingerprint()
-        runBusy("正在验证手机 PIN...") {
+        val gen = unlockGeneration
+        runRateLimitedUnlock("正在验证手机 PIN...", "PIN 不对") {
+            val mk = withContext(Dispatchers.Default) {
+                quickUnlock.unlockWithDevicePin(fp, pin)
+            }
             try {
-                val mk = withContext(Dispatchers.Default) {
-                    quickUnlock.unlockWithDevicePin(fp, pin)
+                if (VaultCrypto.decryptField(mk, publicStatus.check) != "vault-ok") {
+                    throw SecurityException("PIN 解密校验失败")
                 }
-                try {
-                    if (VaultCrypto.decryptField(mk, publicStatus.check) != "vault-ok") {
-                        throw SecurityException("PIN 解密校验失败")
-                    }
-                    withContext(Dispatchers.IO) { repo.openVault(mk) }
-                    rateLimiter.recordSuccess()
-                    quickUnlock.markVerified(fp)
-                    refreshPublicStatus()
-                    onUnlockedSuccess(isFreshUnlock = true)
-                } finally {
-                    mk.fill(0)
-                }
-            } catch (e: Exception) {
-                val cd = rateLimiter.recordFailure()
-                gateError = if (cd > 0) "PIN 不对，请 $cd 秒后再试" else (e.message ?: "PIN 不对")
+                if (gen != unlockGeneration) return@runRateLimitedUnlock
+                withContext(Dispatchers.IO) { repo.openVault(mk) }
+                rateLimiter.recordSuccess()
+                // 注意：PIN 解锁不刷新 7 天主密码强制复验计时，避免长期只用短 PIN 绕过主密码记忆核验
+                refreshPublicStatusAsync()
+                onUnlockedSuccess(isFreshUnlock = true, expectedGen = gen)
+            } finally {
+                mk.fill(0)
             }
         }
     }
@@ -569,47 +609,36 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
      * 两种都交给仓储层解析，界面只管把文件内容读出来。
      */
     fun unlockWithKeyfileUri(uri: Uri) {
-        val wait = rateLimiter.check()
-        if (wait > 0) {
-            gateError = "尝试次数过多，请 $wait 秒后再试"
-            return
-        }
-        gateError = null
-        runBusy("正在验证救援密钥...") {
+        val gen = unlockGeneration
+        runRateLimitedUnlock("正在验证救援密钥...", "救援密钥不对") {
+            // 流式读上限 4096 字节：选错大文件时直接拦截，避免 OOM
+            val bytes = withContext(Dispatchers.IO) { coldBackup.readBytesFromUri(uri, maxBytes = 4096) }
             try {
-                val bytes = withContext(Dispatchers.IO) { coldBackup.readBytesFromUri(uri) }
-                try {
-                    // 选错文件（比如把库本体选进来）时不要先解析再报「Base64 不对」
-                    if (bytes.size > 4096) throw SecurityException("这不是密钥文件（内容过大）")
-                    val text = String(bytes, Charsets.UTF_8)
-                    val key = withContext(Dispatchers.Default) { repo.unlockWithKeyfile(text) }
-                    key.fill(0)
-                    rateLimiter.recordSuccess()
-                    // 密钥验过一次：7 天计时重新起算，快捷解锁重新可用
-                    quickUnlock.markVerified(currentVaultFingerprint())
-                    refreshPublicStatus()
-                    onUnlockedSuccess(isFreshUnlock = true)
-                } finally {
-                    // 文件内容含私钥：读完立即抹掉字节；文本只在局部作用域，不存字段、不进日志
-                    bytes.fill(0)
-                }
-            } catch (e: SecurityException) {
-                val cd = rateLimiter.recordFailure()
-                val msg = e.message ?: "救援密钥不对"
-                gateError = if (cd > 0) "$msg，请 $cd 秒后再试" else msg
-            } catch (e: Exception) {
-                gateError = e.message ?: "解锁失败"
+                val text = String(bytes, Charsets.UTF_8)
+                val key = withContext(Dispatchers.Default) { repo.unlockWithKeyfile(text) }
+                key.fill(0)
+                if (gen != unlockGeneration) return@runRateLimitedUnlock
+                rateLimiter.recordSuccess()
+                // 密钥验过一次：7 天计时重新起算，快捷解锁重新可用
+                withContext(Dispatchers.IO) { quickUnlock.markVerified(currentVaultFingerprint()) }
+                refreshPublicStatusAsync()
+                onUnlockedSuccess(isFreshUnlock = true, expectedGen = gen)
+            } finally {
+                // 文件内容含私钥：读完立即抹掉字节；文本只在局部作用域，不存字段、不进日志
+                bytes.fill(0)
             }
         }
     }
 
     fun unlockWithBiometric(activity: FragmentActivity) {
         val fp = currentVaultFingerprint()
+        val gen = unlockGeneration
         gateError = null
         quickUnlock.unlockWithBiometric(activity, fp) { result ->
             result.onSuccess { mk ->
                 runBusy("正在解锁密码库...") {
                     try {
+                        if (gen != unlockGeneration) return@runBusy
                         val checkOk = try {
                             VaultCrypto.decryptField(mk, publicStatus.check) == "vault-ok"
                         } catch (_: Exception) {
@@ -618,14 +647,18 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                         if (!checkOk) {
                             // 指纹验过了却解不开：同步/冷备很可能把库换成了新钥匙，Keystore 里还是旧那把。
                             // 不清掉绑定就会陷入「验指纹 → 失败 → 再验」的死循环，所以这里主动解绑。
-                            quickUnlock.clearVaultBindings(fp)
+                            withContext(Dispatchers.IO) { quickUnlock.clearVaultBindings(fp) }
                             gateError = "密码库已更换钥匙，请用主密码解锁后重新开启指纹"
-                            refreshPublicStatus()
+                            refreshPublicStatusAsync()
                             return@runBusy
                         }
                         withContext(Dispatchers.IO) { repo.openVault(mk) }
+                        if (gen != unlockGeneration) {
+                            withContext(Dispatchers.IO) { repo.closeVault() }
+                            return@runBusy
+                        }
                         rateLimiter.recordSuccess()
-                        onUnlockedSuccess(isFreshUnlock = true)
+                        onUnlockedSuccess(isFreshUnlock = true, expectedGen = gen)
                     } catch (e: Exception) {
                         gateError = e.message ?: "生物识别解锁失败"
                     } finally {
@@ -634,6 +667,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 }
             }.onFailure { err ->
                 gateError = err.message ?: "生物识别已取消"
+                viewModelScope.launch { refreshPublicStatusAsync() }
             }
         }
     }
@@ -716,16 +750,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 // 解密失败的账号也算「没查成」，不能 mapNotNull 一滤了之——
                 // 否则它们既不算命中也不算失败，界面上会凭空少几个人。
                 val (pairs, failedIds) = withContext(Dispatchers.IO) {
-                    val ok = mutableListOf<Pair<Long, String>>()
-                    val bad = mutableListOf<Long>()
-                    for (a in accounts) {
-                        val pw = runCatching { repo.revealPassword(a.id) }.getOrNull()
-                        when {
-                            pw == null -> bad.add(a.id)
-                            pw.isNotEmpty() -> ok.add(a.id to pw)
-                        }
-                    }
-                    ok to bad
+                    repo.batchRevealPasswords(accounts.map { it.id }.toSet())
                 }
                 withContext(Dispatchers.Main.immediate) {
                     if (breachState.scanId != scanId) return@withContext
@@ -795,11 +820,13 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
 
     fun lockVault(reason: String? = null) {
         // 泄露体检结果随锁库一起丢掉：不留缓存、不留时间戳、不留任何「查过」的痕迹
+        unlockGeneration += 1L
         breachJob?.cancel()
         breachJob = null
         breachState = BreachScanState()
         trashItems = emptyList()
-        repo.closeVault()
+        cachedTotpSources = emptyList()
+        totpPreviewMeta = null
         clipboard.clearIfMatched()
         clipboardRemainingSec = 0
         isUnlocked = false
@@ -814,17 +841,22 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         selectedAccountIds = emptySet()
         revealedAccountIds = emptySet()
         revealedIdentityIds = emptySet()
-        refreshPublicStatus()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { repo.closeVault() }
+            refreshPublicStatusAsync()
+        }
         if (!reason.isNullOrEmpty()) {
             showToast(reason)
         }
     }
 
-    private suspend fun onUnlockedSuccess(isFreshUnlock: Boolean) {
+    private suspend fun onUnlockedSuccess(isFreshUnlock: Boolean, expectedGen: Long = unlockGeneration) {
+        if (expectedGen != unlockGeneration) return
         isUnlocked = true
         touchActivity()
-        refreshPublicStatus()
+        refreshPublicStatusAsync()
         reloadAllUnlockedData()
+        if (expectedGen != unlockGeneration) return
         if (isFreshUnlock) {
             privacyMask = snapshot?.privacyMaskConfig?.defaultOn ?: true
             revealedAccountIds = emptySet()
@@ -837,34 +869,53 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun reloadAllUnlockedData() {
+        val gen = unlockGeneration
         val snap = withContext(Dispatchers.Default) { repo.buildGraphAndAudit() }
         val prefsMap = withContext(Dispatchers.IO) { repo.getPreferences() }
         val kfList = withContext(Dispatchers.IO) { repo.listKfEntries() }
         val autoMins = withContext(Dispatchers.IO) { repo.getAutoLockMinutes() }
+        val totpSources = withContext(Dispatchers.Default) { repo.loadTotpSources() }
+        if (gen != unlockGeneration || !isUnlocked) return
         snapshot = snap
         vaultPreferences = prefsMap
         kfEntries = kfList
         autoLockMinutes = autoMins
+        cachedTotpSources = totpSources
         refreshTotpLive()
     }
 
     fun refreshTotpLive() {
         if (!isUnlocked) return
-        viewModelScope.launch {
-            try {
-                val list = withContext(Dispatchers.Default) { repo.listTotp() }
-                totpAccounts = list
-                if (totpPreviewSecret.isNotBlank()) {
-                    evaluateTotpPreview(totpPreviewSecret)
-                }
-            } catch (_: Exception) {
+        val now = System.currentTimeMillis() / 1000.0
+        totpAccounts = cachedTotpSources.map { src ->
+            val meta = src.meta
+            if (meta == null) {
+                StoredTotpAccount(
+                    id = src.id, platform = src.platform, username = src.username,
+                    url = src.url, category = src.category, pinned = src.pinned,
+                    error = src.error ?: "密钥无法解析",
+                )
+            } else {
+                val res = TotpEngine.generateTotpFromMeta(meta, now)
+                StoredTotpAccount(
+                    id = src.id, platform = src.platform, username = src.username,
+                    url = src.url, category = src.category, pinned = src.pinned,
+                    code = res.code, remaining = res.remaining, period = res.period,
+                    digits = res.digits, algorithm = res.algorithm,
+                    issuer = meta.issuer, label = meta.label,
+                )
             }
+        }
+        val previewMeta = totpPreviewMeta
+        if (previewMeta != null && totpPreviewSecret.isNotBlank()) {
+            totpPreviewResult = TotpEngine.generateTotpFromMeta(previewMeta, now)
         }
     }
 
     fun evaluateTotpPreview(raw: String) {
         totpPreviewSecret = raw
         if (raw.isBlank()) {
+            totpPreviewMeta = null
             totpPreviewResult = null
             totpPreviewIssuer = ""
             totpPreviewLabel = ""
@@ -873,12 +924,13 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
         try {
             val meta = TotpEngine.parseTotpSecret(raw)
-            val code = TotpEngine.generateTotp(raw)
-            totpPreviewResult = code
+            totpPreviewMeta = meta
+            totpPreviewResult = TotpEngine.generateTotpFromMeta(meta)
             totpPreviewIssuer = meta.issuer
             totpPreviewLabel = meta.label
             totpPreviewError = null
         } catch (e: Exception) {
+            totpPreviewMeta = null
             totpPreviewResult = null
             totpPreviewError = e.message ?: "密钥无效"
         }
@@ -911,40 +963,48 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
 
     // ---------- 账号、身份、分组 CRUD ----------
 
-    fun saveAccount(draft: AccountDraft, onDone: (Long) -> Unit = {}) {
+    private fun <T> launchRepoMutation(
+        busyMsg: String? = null,
+        errorFallback: String = "操作失败",
+        refreshStatus: Boolean = false,
+        work: () -> T,
+        onSuccess: (T) -> Unit = {},
+    ) {
         touchActivity()
-        runBusy("正在加密保存...") {
+        val runner: (suspend () -> Unit) -> Unit = if (busyMsg != null) {
+            { block -> runBusy(busyMsg, block) }
+        } else {
+            { block -> viewModelScope.launch { block() } }
+        }
+        runner {
             try {
-                val aid = withContext(Dispatchers.IO) { repo.saveAccount(draft) }
+                val res = withContext(Dispatchers.IO) { work() }
+                if (refreshStatus) refreshPublicStatusAsync()
                 reloadAllUnlockedData()
-                refreshSyncHistory()
-                showToast("账号已保存")
-                onDone(aid)
+                onSuccess(res)
             } catch (e: Exception) {
-                showToast(e.message ?: "保存失败", isError = true)
+                showToast(e.message ?: errorFallback, isError = true)
             }
         }
     }
 
+    fun saveAccount(draft: AccountDraft, onDone: (Long) -> Unit = {}) {
+        launchRepoMutation(busyMsg = "正在加密保存...", errorFallback = "保存失败", work = { repo.saveAccount(draft) }) { aid ->
+            showToast("账号已保存")
+            onDone(aid)
+        }
+    }
+
     fun deleteAccount(accountId: Long, onDone: () -> Unit = {}) {
-        touchActivity()
-        runBusy("正在彻底删除...") {
-            withContext(Dispatchers.IO) { repo.deleteAccount(accountId) }
+        launchRepoMutation(busyMsg = "正在彻底删除...", errorFallback = "删除失败", work = { repo.deleteAccount(accountId) }) {
             selectedAccountIds = selectedAccountIds - accountId
-            reloadAllUnlockedData()
-            refreshSyncHistory()
             showToast("账号已安全擦除")
             onDone()
         }
     }
 
     fun togglePinAccount(accountId: Long, pinned: Boolean) {
-        touchActivity()
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { repo.pinAccount(accountId, pinned) }
-            reloadAllUnlockedData()
-            refreshSyncHistory()
-        }
+        launchRepoMutation(work = { repo.pinAccount(accountId, pinned) })
     }
 
     // ---------- 回收站 ----------
@@ -959,19 +1019,16 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
 
     /** 把回收站里的一条恢复成正式条目（同步语义不变：它会在下一次同步时作为新条目推出去）。 */
     fun restoreTrashItem(id: Long) {
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                val newId = withContext(Dispatchers.IO) { repo.restoreTrash(id) }
-                // 回滚时仓储返回 -1；不检查就会把「没恢复成」报成「已恢复」
+        launchRepoMutation(
+            errorFallback = "恢复失败",
+            work = {
+                val newId = repo.restoreTrash(id)
                 if (newId <= 0L) throw IllegalStateException("恢复失败，库未改动")
-                reloadAllUnlockedData()
-                refreshTrash()
-                refreshSyncHistory()
-                showToast("已恢复")
-            } catch (e: Exception) {
-                showToast(e.message ?: "恢复失败", isError = true)
-            }
+                newId
+            },
+        ) {
+            refreshTrash()
+            showToast("已恢复")
         }
     }
 
@@ -1004,25 +1061,21 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         req: com.pwgraph.android.core.model.CredentialUpdateRequest,
         onDone: (com.pwgraph.android.core.model.CredentialUpdateResult) -> Unit = {},
     ) {
-        touchActivity()
-        runBusy("正在更新凭据...") {
-            try {
-                val res = withContext(Dispatchers.IO) { repo.updateAccountCredential(req) }
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-                val label = when (res.kind) {
-                    "password" -> "密码"
-                    "email" -> "邮箱"
-                    else -> "手机号"
-                }
-                showToast(
-                    if (res.archivedOld) "$label 已更新，旧值已存入账号历史"
-                    else "$label 已更新",
-                )
-                onDone(res)
-            } catch (e: Exception) {
-                showToast(e.message ?: "更新失败", isError = true)
+        launchRepoMutation(
+            busyMsg = "正在更新凭据...",
+            errorFallback = "更新失败",
+            work = { repo.updateAccountCredential(req) },
+        ) { res ->
+            val label = when (res.kind) {
+                "password" -> "密码"
+                "email" -> "邮箱"
+                else -> "手机号"
             }
+            showToast(
+                if (res.archivedOld) "$label 已更新，旧值已存入账号历史"
+                else "$label 已更新",
+            )
+            onDone(res)
         }
     }
 
@@ -1033,145 +1086,78 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         toastMsg: String = "备用验证码已更新",
         onDone: (List<String>) -> Unit = {},
     ) {
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                val saved = withContext(Dispatchers.IO) { repo.saveRecoveryCodes(accountId, codes) }
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-                if (toastMsg.isNotEmpty()) showToast(toastMsg)
-                onDone(saved)
-            } catch (e: Exception) {
-                showToast(e.message ?: "备用验证码保存失败", isError = true)
-            }
+        launchRepoMutation(
+            errorFallback = "备用验证码保存失败",
+            work = { repo.saveRecoveryCodes(accountId, codes) },
+        ) { saved ->
+            if (toastMsg.isNotEmpty()) showToast(toastMsg)
+            onDone(saved)
         }
     }
 
     fun deleteHistoryEntry(historyId: Long, onDone: () -> Unit = {}) {
-        touchActivity()
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { repo.deleteHistory(historyId = historyId) }
-            reloadAllUnlockedData()
-            onDone()
-        }
+        launchRepoMutation(work = { repo.deleteHistory(historyId = historyId) }) { onDone() }
     }
 
     fun saveIdentity(draft: IdentityDraft, onDone: (Long) -> Unit = {}) {
-        touchActivity()
-        runBusy("正在保存身份...") {
-            try {
-                val iid = withContext(Dispatchers.IO) { repo.saveIdentity(draft) }
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-                showToast("身份已保存")
-                onDone(iid)
-            } catch (e: Exception) {
-                showToast(e.message ?: "保存身份失败", isError = true)
-            }
+        launchRepoMutation(busyMsg = "正在保存身份...", errorFallback = "保存身份失败", work = { repo.saveIdentity(draft) }) { iid ->
+            showToast("身份已保存")
+            onDone(iid)
         }
     }
 
     fun deleteIdentity(identityId: Long, onDone: () -> Unit = {}) {
-        touchActivity()
-        runBusy("正在删除身份...") {
-            withContext(Dispatchers.IO) { repo.deleteIdentity(identityId) }
-            reloadAllUnlockedData()
-            refreshSyncHistory()
+        launchRepoMutation(busyMsg = "正在删除身份...", errorFallback = "删除身份失败", work = { repo.deleteIdentity(identityId) }) {
             showToast("身份已删除")
             onDone()
         }
     }
 
     fun linkAccountIdentity(accountId: Long, identityId: Long) {
-        touchActivity()
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { repo.link(accountId, identityId) }
-            reloadAllUnlockedData()
-            refreshSyncHistory()
-        }
+        launchRepoMutation(work = { repo.link(accountId, identityId) })
     }
 
     fun unlinkAccountIdentity(accountId: Long, identityId: Long) {
-        touchActivity()
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { repo.unlink(accountId, identityId) }
-            reloadAllUnlockedData()
-            refreshSyncHistory()
-        }
+        launchRepoMutation(work = { repo.unlink(accountId, identityId) })
     }
 
     fun createCategory(name: String) {
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                val clean = withContext(Dispatchers.IO) { repo.createCategory(name) }
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-                showToast("已新建分组「$clean」")
-            } catch (e: Exception) {
-                showToast(e.message ?: "新建分组失败", isError = true)
-            }
+        launchRepoMutation(errorFallback = "新建分组失败", work = { repo.createCategory(name) }) { clean ->
+            showToast("已新建分组「$clean」")
         }
     }
 
     fun renameCategory(oldName: String, newName: String) {
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                val updated = withContext(Dispatchers.IO) { repo.renameCategory(oldName, newName) }
-                if (categoryFilter == oldName) categoryFilter = newName.trim()
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-                showToast("分组已改名（同步 $updated 个账号）")
-            } catch (e: Exception) {
-                showToast(e.message ?: "重命名失败", isError = true)
-            }
+        launchRepoMutation(
+            errorFallback = "重命名失败",
+            work = { repo.renameCategory(oldName, newName) },
+        ) { updated ->
+            if (categoryFilter == oldName) categoryFilter = newName.trim()
+            showToast("分组已改名（同步 $updated 个账号）")
         }
     }
 
     fun deleteCategorySafe(name: String) {
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                val moved = withContext(Dispatchers.IO) { repo.deleteCategory(name) }
-                if (categoryFilter == name) categoryFilter = ""
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-                showToast("已移除分组「$name」，$moved 个账号已归回「未分类」")
-            } catch (e: Exception) {
-                showToast(e.message ?: "删除分组失败", isError = true)
-            }
+        launchRepoMutation(
+            errorFallback = "删除分组失败",
+            work = { repo.deleteCategory(name) },
+        ) { moved ->
+            if (categoryFilter == name) categoryFilter = ""
+            showToast("已移除分组「$name」，$moved 个账号已归回「未分类」")
         }
     }
 
     fun reorderCategories(order: List<String>, uncategorizedIndex: Int? = null) {
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) { repo.reorderCategories(order, uncategorizedIndex) }
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-            } catch (e: Exception) {
-                showToast(e.message ?: "保存排序失败", isError = true)
-            }
-        }
+        launchRepoMutation(errorFallback = "保存排序失败", work = { repo.reorderCategories(order, uncategorizedIndex) })
     }
 
     fun batchMoveSelectedToCategory(category: String) {
         val ids = selectedAccountIds.toList()
         if (ids.isEmpty()) return
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                val cnt = withContext(Dispatchers.IO) { repo.batchSetCategory(ids, category) }
-                selectedAccountIds = emptySet()
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-                val targetName = category.trim().ifEmpty { "未分类" }
-                showToast("已将 $cnt 个账号移至「$targetName」")
-            } catch (e: Exception) {
-                showToast(e.message ?: "批量移动失败", isError = true)
-            }
+        launchRepoMutation(errorFallback = "批量移动失败", work = { repo.batchSetCategory(ids, category) }) { cnt ->
+            selectedAccountIds = emptySet()
+            val targetName = category.trim().ifEmpty { "未分类" }
+            showToast("已将 $cnt 个账号移至「$targetName」")
         }
     }
 
@@ -1183,24 +1169,19 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         hintText: String? = null,
         privacyMaskConfig: PrivacyMaskConfig? = null,
     ) {
-        touchActivity()
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    repo.updatePreferences(
-                        name = name,
-                        autoLockMinutes = autoLockMinutes,
-                        hintText = hintText,
-                        privacyMaskConfig = privacyMaskConfig,
-                    )
-                }
-                refreshPublicStatus()
-                reloadAllUnlockedData()
-                refreshSyncHistory()
-                showToast("设置已加密保存")
-            } catch (e: Exception) {
-                showToast(e.message ?: "保存设置失败", isError = true)
-            }
+        launchRepoMutation(
+            errorFallback = "保存设置失败",
+            refreshStatus = true,
+            work = {
+                repo.updatePreferences(
+                    name = name,
+                    autoLockMinutes = autoLockMinutes,
+                    hintText = hintText,
+                    privacyMaskConfig = privacyMaskConfig,
+                )
+            },
+        ) {
+            showToast("设置已加密保存")
         }
     }
 
@@ -1208,13 +1189,17 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         touchActivity()
         val key = repo.currentKeyCopy() ?: return
         val fp = currentVaultFingerprint()
+        val gen = unlockGeneration
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.Default) {
+                    if (gen != unlockGeneration || !isUnlocked) return@withContext
                     quickUnlock.enrollDevicePin(fp, pin, key)
                 }
-                refreshPublicStatus()
-                showToast("已启用手机端独立 PIN 解锁")
+                if (gen == unlockGeneration && isUnlocked) {
+                    refreshPublicStatusAsync()
+                    showToast("已启用手机端独立 PIN 解锁")
+                }
             } catch (e: Exception) {
                 showToast(e.message ?: "设置手机 PIN 失败", isError = true)
             } finally {
@@ -1226,7 +1211,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     fun disableDevicePin() {
         touchActivity()
         quickUnlock.disableDevicePin(currentVaultFingerprint())
-        refreshPublicStatus()
+        viewModelScope.launch { refreshPublicStatusAsync() }
         showToast("已关闭手机端独立 PIN")
     }
 
@@ -1234,11 +1219,14 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         touchActivity()
         val key = repo.currentKeyCopy() ?: return
         val fp = currentVaultFingerprint()
+        val gen = unlockGeneration
         quickUnlock.enrollBiometric(activity, fp, key) { res ->
             key.fill(0)
             res.onSuccess {
-                refreshPublicStatus()
-                showToast("已启用生物识别快捷解锁")
+                if (gen == unlockGeneration && isUnlocked) {
+                    viewModelScope.launch { refreshPublicStatusAsync() }
+                    showToast("已启用生物识别快捷解锁")
+                }
             }.onFailure { err ->
                 showToast(err.message ?: "启用生物识别失败", isError = true)
             }
@@ -1248,7 +1236,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     fun disableBiometric() {
         touchActivity()
         quickUnlock.disableBiometric(currentVaultFingerprint())
-        refreshPublicStatus()
+        viewModelScope.launch { refreshPublicStatusAsync() }
         showToast("已关闭生物识别解锁")
     }
 
@@ -1273,10 +1261,9 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                         ok
                     }
                 }
-                if (oldFp.isNotEmpty()) quickUnlock.clearVaultBindings(oldFp)
-                refreshPublicStatus()
+                if (oldFp.isNotEmpty()) withContext(Dispatchers.IO) { quickUnlock.clearVaultBindings(oldFp) }
+                refreshPublicStatusAsync()
                 reloadAllUnlockedData()
-                refreshSyncHistory()
                 if (pairKeyBroken) {
                     showToast("主密码已更新，但同步配对已失效，下次同步需重新扫码", isError = true)
                 } else {
@@ -1316,19 +1303,18 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 // 导入会把整库换成另一个 salt：旧指纹/PIN 绑定随之作废，先记下身份再比
                 val before = repo.currentKeyIdentity()
                 val fpBefore = currentVaultFingerprint()
-                val enrolledBefore = quickCaps.biometricEnrolledForVault || quickCaps.pinEnrolledForVault
+                val enrolledBefore = withContext(Dispatchers.IO) { quickUnlock.hasAnyEnrollment(fpBefore) }
                 val res = withContext(Dispatchers.IO) {
                     coldBackup.importFromUri(uri, repo, syncState)
                 }
-                refreshPublicStatus()
                 refreshSyncHistory()
                 lockVault("已导入加密库，请用这份库的主密码解锁一次")
-                val after = repo.currentKeyIdentity()
+                val after = withContext(Dispatchers.IO) { repo.currentKeyIdentity() }
                 val invalidated = KeyChangeRules.biometricBindingInvalidated(
                     before.first, before.second, after.first, after.second, enrolledBefore)
                 if (invalidated) {
-                    quickUnlock.clearVaultBindings(fpBefore)
-                    refreshPublicStatus()
+                    withContext(Dispatchers.IO) { quickUnlock.clearVaultBindings(fpBefore) }
+                    refreshPublicStatusAsync()
                 }
                 showToast(
                     "导入完成（${res.bytes / 1024} KB）" +
@@ -1343,7 +1329,9 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun refreshSyncHistory() {
-        syncHistory = coldBackup.listHistorySnapshots()
+        viewModelScope.launch {
+            syncHistory = withContext(Dispatchers.IO) { coldBackup.listHistorySnapshots() }
+        }
     }
 
     fun rollbackHistorySnapshot(file: File) {
@@ -1353,7 +1341,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val before = repo.currentKeyIdentity()
                 val fpBefore = currentVaultFingerprint()
-                val enrolledBefore = quickCaps.biometricEnrolledForVault || quickCaps.pinEnrolledForVault
+                val enrolledBefore = withContext(Dispatchers.IO) { quickUnlock.hasAnyEnrollment(fpBefore) }
                 val newKey = withContext(Dispatchers.IO) { coldBackup.restoreHistorySnapshot(repo, key, file) }
                 // 回滚可能把库换回旧一代钥匙：配对密钥得用恢复后的钥匙重封，
                 // 否则旧封装解不开，下次同步只能重扫。
@@ -1366,15 +1354,15 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 } finally {
                     newKey.fill(0)
                 }
-                refreshPublicStatus()
+                refreshPublicStatusAsync()
                 reloadAllUnlockedData()
                 refreshSyncHistory()
-                val after = repo.currentKeyIdentity()
+                val after = withContext(Dispatchers.IO) { repo.currentKeyIdentity() }
                 val invalidated = KeyChangeRules.biometricBindingInvalidated(
                     before.first, before.second, after.first, after.second, enrolledBefore)
                 if (invalidated) {
-                    quickUnlock.clearVaultBindings(fpBefore)
-                    refreshPublicStatus()
+                    withContext(Dispatchers.IO) { quickUnlock.clearVaultBindings(fpBefore) }
+                    refreshPublicStatusAsync()
                 }
                 val suffix = buildString {
                     if (invalidated) append("；密码库已更换钥匙，旧指纹/PIN 已失效，请用主密码解锁后重新开启")
@@ -1399,7 +1387,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         java.io.File(application.filesDir, "sync_snapshots"),
         // 核心层不碰 Keystore：只问一句「本机现在有没有指纹/PIN 绑定」，决定要不要标失效
         biometricEnrolledProvider = {
-            quickCaps.biometricEnrolledForVault || quickCaps.pinEnrolledForVault
+            quickUnlock.hasAnyEnrollment(currentVaultFingerprint())
         },
     )
     val mdns = MdnsDiscovery(application)
@@ -1512,6 +1500,24 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private suspend fun handleSyncSuccess(fpBefore: String, res: SyncResult) {
+        lanSync = lanSync.copy(
+            running = false,
+            stage = "done",
+            stageDetail = if (res.route == "in_sync") "两端已经一致" else "同步完成",
+            error = null,
+        )
+        refreshSyncInfo()
+        refreshPublicStatusAsync()
+        reloadAllUnlockedData()
+        refreshSyncHistory()
+        if (res.biometricInvalidated) {
+            withContext(Dispatchers.IO) { quickUnlock.clearVaultBindings(fpBefore) }
+            refreshPublicStatusAsync()
+            showToast("密码库已更换钥匙，旧指纹/PIN 已失效，请用主密码解锁后重新开启")
+        }
+    }
+
     /** 手动输地址 / USB 直连（127.0.0.1:47821）走这里。 */
     fun startLanSync(host: String = "", port: Int = 0, usbMode: Boolean = false,
                      useMdns: Boolean = true) {
@@ -1540,20 +1546,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                 val res = withContext(Dispatchers.IO) {
                     syncClient.sync(syncCallbacks, 180_000, extra)
                 }
-                lanSync = lanSync.copy(
-                    running = false, stage = "done",
-                    stageDetail = if (res.route == "in_sync") "两端已经一致" else "同步完成",
-                    error = null,
-                )
-                refreshSyncInfo()
-                refreshPublicStatus()
-                reloadAllUnlockedData()
-                if (res.biometricInvalidated) {
-                    // 电脑删钥匙时换了盐和主钥匙：旧绑定已解不开新库，主动清掉并告知下一步
-                    quickUnlock.clearVaultBindings(fpBefore)
-                    refreshPublicStatus()
-                    showToast("密码库已更换钥匙，旧指纹/PIN 已失效，请用主密码解锁后重新开启")
-                }
+                handleSyncSuccess(fpBefore, res)
             } catch (e: Exception) {
                 lanSync = lanSync.copy(running = false, stage = "error",
                     error = describeError(e, "同步失败"))
@@ -1566,16 +1559,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             val fpBefore = currentVaultFingerprint()
             try {
                 val res = withContext(Dispatchers.IO) { syncClient.sync(syncCallbacks, 180_000) }
-                lanSync = lanSync.copy(running = false, stage = "done",
-                    stageDetail = if (res.route == "in_sync") "两端已经一致" else "同步完成")
-                refreshSyncInfo()
-                refreshPublicStatus()
-                reloadAllUnlockedData()
-                if (res.biometricInvalidated) {
-                    quickUnlock.clearVaultBindings(fpBefore)
-                    refreshPublicStatus()
-                    showToast("密码库已更换钥匙，旧指纹/PIN 已失效，请用主密码解锁后重新开启")
-                }
+                handleSyncSuccess(fpBefore, res)
             } catch (e: Exception) {
                 lanSync = lanSync.copy(running = false, stage = "error",
                     error = describeError(e, "首次同步失败"))

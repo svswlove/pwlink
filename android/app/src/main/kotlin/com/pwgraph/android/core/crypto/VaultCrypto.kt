@@ -104,11 +104,22 @@ object VaultCrypto {
 
     private val secureRandom = SecureRandom()
     private val json = Json { ignoreUnknownKeys = true }
+    private val aesGcmCipher = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
+    }
 
     fun randomBytes(len: Int): ByteArray = ByteArray(len).also { secureRandom.nextBytes(it) }
 
-    fun randomHex(byteLen: Int): String =
-        randomBytes(byteLen).joinToString("") { "%02x".format(it) }
+    fun randomHex(byteLen: Int): String = bytesToHex(randomBytes(byteLen))
 
     fun parseKdfN(raw: String?): Int {
         val v = raw?.trim()?.toIntOrNull() ?: return SCRYPT_N
@@ -143,14 +154,19 @@ object VaultCrypto {
     fun deriveKey(password: String, saltB64: String, n: Int? = null): ByteArray {
         val effN = if (n != null) parseKdfN(n.toString()) else SCRYPT_N
         val salt = Base64.getDecoder().decode(saltB64)
-        return SCrypt.generate(
-            password.toByteArray(Charsets.UTF_8),
-            salt,
-            effN,
-            SCRYPT_R,
-            SCRYPT_P,
-            KEY_LEN,
-        )
+        val pwBytes = password.toByteArray(Charsets.UTF_8)
+        return try {
+            SCrypt.generate(
+                pwBytes,
+                salt,
+                effN,
+                SCRYPT_R,
+                SCRYPT_P,
+                KEY_LEN,
+            )
+        } finally {
+            pwBytes.fill(0)
+        }
     }
 
     fun encryptAesGcm(
@@ -160,7 +176,7 @@ object VaultCrypto {
     ): Pair<ByteArray, ByteArray> {
         require(key.size == KEY_LEN) { "AES-256 key must be 32 bytes" }
         val nonce = randomBytes(GCM_NONCE_LEN)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val cipher = aesGcmCipher.get()!!
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
         if (aad != null) {
             cipher.updateAAD(aad)
@@ -177,7 +193,7 @@ object VaultCrypto {
     ): ByteArray {
         require(key.size == KEY_LEN) { "AES-256 key must be 32 bytes" }
         require(nonce.size == GCM_NONCE_LEN) { "GCM nonce must be 12 bytes" }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val cipher = aesGcmCipher.get()!!
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
         if (aad != null) {
             cipher.updateAAD(aad)
@@ -187,11 +203,16 @@ object VaultCrypto {
 
     fun encryptField(key: ByteArray, text: String?): String? {
         if (text.isNullOrEmpty()) return null
-        val (nonce, ct) = encryptAesGcm(key, text.toByteArray(Charsets.UTF_8), aad = null)
-        val combined = ByteArray(nonce.size + ct.size)
-        System.arraycopy(nonce, 0, combined, 0, nonce.size)
-        System.arraycopy(ct, 0, combined, nonce.size, ct.size)
-        return Base64.getEncoder().encodeToString(combined)
+        val plainBytes = text.toByteArray(Charsets.UTF_8)
+        return try {
+            val (nonce, ct) = encryptAesGcm(key, plainBytes, aad = null)
+            val combined = ByteArray(nonce.size + ct.size)
+            System.arraycopy(nonce, 0, combined, 0, nonce.size)
+            System.arraycopy(ct, 0, combined, nonce.size, ct.size)
+            Base64.getEncoder().encodeToString(combined)
+        } finally {
+            plainBytes.fill(0)
+        }
     }
 
     fun decryptField(key: ByteArray, blob: String?): String {
@@ -203,7 +224,11 @@ object VaultCrypto {
         val nonce = raw.copyOfRange(0, GCM_NONCE_LEN)
         val ct = raw.copyOfRange(GCM_NONCE_LEN, raw.size)
         val plain = decryptAesGcm(key, nonce, ct, aad = null)
-        return String(plain, Charsets.UTF_8)
+        return try {
+            String(plain, Charsets.UTF_8)
+        } finally {
+            plain.fill(0)
+        }
     }
 
     fun isPwv1(raw: ByteArray): Boolean {
@@ -289,7 +314,11 @@ object VaultCrypto {
             throw IllegalArgumentException("密码库元数据头过大")
         }
         val normalizedSqlite = normalizeSqliteBytes(sqliteBytes)
-        val (nonce, ct) = encryptAesGcm(key, normalizedSqlite, aad = PWV1_MAGIC)
+        val (nonce, ct) = try {
+            encryptAesGcm(key, normalizedSqlite, aad = PWV1_MAGIC)
+        } finally {
+            if (normalizedSqlite !== sqliteBytes) normalizedSqlite.fill(0)
+        }
         val out = ByteArray(PWV1_MAGIC.size + 4 + hdrBytes.size + nonce.size + ct.size)
         var pos = 0
         System.arraycopy(PWV1_MAGIC, 0, out, pos, PWV1_MAGIC.size)
@@ -306,7 +335,9 @@ object VaultCrypto {
 
     fun decryptPwv1Payload(key: ByteArray, nonce: ByteArray, ct: ByteArray): ByteArray {
         val plain = decryptAesGcm(key, nonce, ct, aad = PWV1_MAGIC)
-        return normalizeSqliteBytes(plain)
+        val normalized = normalizeSqliteBytes(plain)
+        if (normalized !== plain) plain.fill(0)
+        return normalized
     }
 
     fun verifyMasterPasswordForHeader(
@@ -318,12 +349,17 @@ object VaultCrypto {
         if (salt.isEmpty() || check.isEmpty()) return null
         val kdfN = parseKdfN(headerMeta["kdf_n"])
         for (cand in unlockCandidates(password)) {
+            var key: ByteArray? = null
             try {
-                val key = deriveKey(cand, salt, kdfN)
+                key = deriveKey(cand, salt, kdfN)
                 if (decryptField(key, check) == "vault-ok") {
-                    return key
+                    val matched = key
+                    key = null
+                    return matched
                 }
             } catch (_: Exception) {
+            } finally {
+                key?.fill(0)
             }
         }
         return null
@@ -346,33 +382,48 @@ object VaultCrypto {
         } catch (_: Exception) {
             return null
         }
-        if (kfBytes.size != KEY_LEN) return null
-        val mk = try {
-            Base64.getDecoder().decode(decryptField(kfBytes, fwrap))
-        } catch (_: Exception) {
-            return null
-        }
-        if (mk.size != KEY_LEN) return null
-        return try {
-            if (decryptField(mk, check) == "vault-ok") mk else null
-        } catch (_: Exception) {
-            null
+        try {
+            if (kfBytes.size != KEY_LEN) return null
+            val mk = try {
+                Base64.getDecoder().decode(decryptField(kfBytes, fwrap))
+            } catch (_: Exception) {
+                return null
+            }
+            if (mk.size != KEY_LEN) {
+                mk.fill(0)
+                return null
+            }
+            return try {
+                if (decryptField(mk, check) == "vault-ok") {
+                    mk
+                } else {
+                    mk.fill(0)
+                    null
+                }
+            } catch (_: Exception) {
+                mk.fill(0)
+                null
+            }
+        } finally {
+            kfBytes.fill(0)
         }
     }
 
     fun createKeyfileWrap(masterKey: ByteArray): Pair<String, String> {
         val kfBytes = randomBytes(KEY_LEN)
-        val kfB64 = Base64.getEncoder().encodeToString(kfBytes)
-        val mkB64 = Base64.getEncoder().encodeToString(masterKey)
-        val fwrap = encryptField(kfBytes, mkB64)
-            ?: throw IllegalStateException("fwrap encryption failed")
-        return kfB64 to fwrap
+        return try {
+            val kfB64 = Base64.getEncoder().encodeToString(kfBytes)
+            val mkB64 = Base64.getEncoder().encodeToString(masterKey)
+            val fwrap = encryptField(kfBytes, mkB64)
+                ?: throw IllegalStateException("fwrap encryption failed")
+            kfB64 to fwrap
+        } finally {
+            kfBytes.fill(0)
+        }
     }
 
-    fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
-    }
+    fun sha256Hex(bytes: ByteArray): String =
+        bytesToHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     fun sha256Hex(text: String): String = sha256Hex(text.toByteArray(Charsets.UTF_8))
 

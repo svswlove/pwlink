@@ -185,17 +185,26 @@ object ForceGraphLayout {
         return GraphModel(nodes = nodes, edges = edges, identToAcc = identToAcc, accToIdent = accToIdent)
     }
 
+    private fun buildAdjacency(edges: List<GraphEdge>, includeReuse: Boolean): Map<String, List<String>> {
+        val adj = HashMap<String, MutableList<String>>()
+        for (e in edges) {
+            if (!includeReuse && e.isReuseEdge) continue
+            adj.getOrPut(e.from) { ArrayList() }.add(e.to)
+            adj.getOrPut(e.to) { ArrayList() }.add(e.from)
+        }
+        return adj
+    }
+
     fun neighborsOf(model: GraphModel, nodeId: String, hops: Int): Set<String> {
         if (model.nodes.none { it.id == nodeId }) return emptySet()
+        val adj = buildAdjacency(model.edges, includeReuse = false)
         val visited = linkedSetOf(nodeId)
         var frontier = listOf(nodeId)
         repeat(hops.coerceIn(1, 2)) {
             val next = ArrayList<String>()
             for (cur in frontier) {
-                for (e in model.edges) {
-                    if (e.isReuseEdge) continue
-                    if (e.from == cur && visited.add(e.to)) next.add(e.to)
-                    else if (e.to == cur && visited.add(e.from)) next.add(e.from)
+                for (nb in adj[cur].orEmpty()) {
+                    if (visited.add(nb)) next.add(nb)
                 }
             }
             frontier = next
@@ -214,18 +223,16 @@ object ForceGraphLayout {
         // 当前焦点账号（从密码库/身份簿跳进来的那个）无论被搜索还是筛选排除，都必须保持满权重：
         // 它是用户「一眼要找到」的目标，淡掉就等于定位失败。
         val focalKeepId = selectedNodeId?.takeIf { id -> model.nodes.any { it.id == id } }
+        val adj by lazy(LazyThreadSafetyMode.NONE) { buildAdjacency(model.edges, includeReuse = true) }
         if (q.isNotEmpty()) {
             val matched = model.nodes.filter {
                 "${it.title} ${it.subtitle}".lowercase().contains(q)
-            }.map { it.id }.toSet()
+            }.map { it.id }
             if (matched.isNotEmpty()) {
                 val keep = linkedSetOf<String>()
                 for (id in matched) {
                     keep.add(id)
-                    for (e in model.edges) {
-                        if (e.from == id) keep.add(e.to)
-                        if (e.to == id) keep.add(e.from)
-                    }
+                    keep.addAll(adj[id].orEmpty())
                 }
                 if (focalKeepId != null) keep.add(focalKeepId)
                 return keep
@@ -244,10 +251,7 @@ object ForceGraphLayout {
                 }
                 if (match) {
                     keep.add(n.id)
-                    for (e in model.edges) {
-                        if (e.from == n.id) keep.add(e.to)
-                        if (e.to == n.id) keep.add(e.from)
-                    }
+                    keep.addAll(adj[n.id].orEmpty())
                 }
             }
             if (keep.isNotEmpty()) {
@@ -265,6 +269,7 @@ object ForceGraphLayout {
 
     /**
      * 计算确定性力导向布局（Fruchterman-Reingold + 中心引力 + 节点防重叠碰撞）。
+     * 节点数 > 240 时自动启用空间网格分桶近似远距离斥力 + 收敛早停，避免大库 O(N^2) 卡死。
      */
     fun computeLayout(model: GraphModel, iterations: Int = 180): Map<String, GraphPoint> {
         val nodes = model.nodes
@@ -276,7 +281,10 @@ object ForceGraphLayout {
         val py = FloatArray(n)
         val vx = FloatArray(n)
         val vy = FloatArray(n)
-        val idxMap = HashMap<String, Int>(n)
+        val fx = FloatArray(n)
+        val fy = FloatArray(n)
+        val radii = FloatArray(n) { nodes[it].radius }
+        val idxMap = HashMap<String, Int>(n * 2)
 
         // 确定性黄金角螺旋初始化，避免节点重叠并保证图谱稳定
         val goldenAngle = 2.3999632f
@@ -288,10 +296,18 @@ object ForceGraphLayout {
             py[i] = r * sin(theta)
         }
 
-        val edgePairs = model.edges.mapNotNull { e ->
-            val a = idxMap[e.from] ?: return@mapNotNull null
-            val b = idxMap[e.to] ?: return@mapNotNull null
-            Triple(a, b, e.isReuseEdge)
+        val edgeCount = model.edges.size
+        val edgeA = IntArray(edgeCount)
+        val edgeB = IntArray(edgeCount)
+        val edgeReuse = BooleanArray(edgeCount)
+        var validEdges = 0
+        for (e in model.edges) {
+            val a = idxMap[e.from] ?: continue
+            val b = idxMap[e.to] ?: continue
+            edgeA[validEdges] = a
+            edgeB[validEdges] = b
+            edgeReuse[validEdges] = e.isReuseEdge
+            validEdges++
         }
 
         val idealDist = 145f
@@ -299,39 +315,117 @@ object ForceGraphLayout {
         val springK = 0.045f
         val gravity = 0.015f
         val damping = 0.78f
+        val effIterations = if (n > 600) min(iterations, 90) else iterations
+        val useSpatialGrid = n > 240
+        val cellSize = 260f
 
-        for (iter in 0 until iterations) {
-            val fx = FloatArray(n)
-            val fy = FloatArray(n)
+        for (iter in 0 until effIterations) {
+            fx.fill(0f)
+            fy.fill(0f)
 
             // 斥力 + 碰撞避让
-            for (i in 0 until n) {
-                for (j in i + 1 until n) {
-                    var dx = px[i] - px[j]
-                    var dy = py[i] - py[j]
-                    var distSq = dx * dx + dy * dy
-                    if (distSq < 1f) {
-                        dx = 0.7f
-                        dy = 0.7f
-                        distSq = 1f
+            if (!useSpatialGrid) {
+                for (i in 0 until n) {
+                    val xi = px[i]
+                    val yi = py[i]
+                    val ri = radii[i]
+                    for (j in i + 1 until n) {
+                        var dx = xi - px[j]
+                        var dy = yi - py[j]
+                        var distSq = dx * dx + dy * dy
+                        if (distSq < 1f) {
+                            dx = 0.7f
+                            dy = 0.7f
+                            distSq = 1f
+                        }
+                        val dist = sqrt(distSq)
+                        val nx = dx / dist
+                        val ny = dy / dist
+                        var force = repulsion / distSq
+                        val minSep = ri + radii[j] + 46f
+                        if (dist < minSep) {
+                            force += (minSep - dist) * 0.45f
+                        }
+                        val ffx = nx * force
+                        val ffy = ny * force
+                        fx[i] += ffx
+                        fy[i] += ffy
+                        fx[j] -= ffx
+                        fy[j] -= ffy
                     }
-                    val dist = sqrt(distSq)
-                    val nx = dx / dist
-                    val ny = dy / dist
-                    var force = repulsion / distSq
-                    val minSep = nodes[i].radius + nodes[j].radius + 46f
-                    if (dist < minSep) {
-                        force += (minSep - dist) * 0.45f
+                }
+            } else {
+                // 空间网格：近邻格子内精确计算斥力+碰撞，远格子按质心权重近似，将 O(N^2) 降为近似 O(N)
+                val grid = HashMap<Long, MutableList<Int>>(n)
+                val cellSums = HashMap<Long, FloatArray>(n) // [sumX, sumY, count]
+                fun cellKey(cx: Int, cy: Int): Long = (cx.toLong() shl 32) xor (cy.toLong() and 0xFFFFFFFFL)
+                for (i in 0 until n) {
+                    val cx = kotlin.math.floor((px[i] / cellSize).toDouble()).toInt()
+                    val cy = kotlin.math.floor((py[i] / cellSize).toDouble()).toInt()
+                    val key = cellKey(cx, cy)
+                    grid.getOrPut(key) { ArrayList(4) }.add(i)
+                    val acc = cellSums.getOrPut(key) { FloatArray(3) }
+                    acc[0] += px[i]
+                    acc[1] += py[i]
+                    acc[2] += 1f
+                }
+                val cellEntries = cellSums.entries.map { (k, acc) ->
+                    val cx = (k shr 32).toInt()
+                    val cy = k.toInt()
+                    Triple(cx, cy, floatArrayOf(acc[0] / acc[2], acc[1] / acc[2], acc[2]))
+                }
+                for (i in 0 until n) {
+                    val xi = px[i]
+                    val yi = py[i]
+                    val ri = radii[i]
+                    val myCx = kotlin.math.floor((xi / cellSize).toDouble()).toInt()
+                    val myCy = kotlin.math.floor((yi / cellSize).toDouble()).toInt()
+                    for ((cx, cy, meta) in cellEntries) {
+                        if (abs(cx - myCx) <= 1 && abs(cy - myCy) <= 1) {
+                            val list = grid[cellKey(cx, cy)] ?: continue
+                            for (j in list) {
+                                if (j <= i) continue
+                                var dx = xi - px[j]
+                                var dy = yi - py[j]
+                                var distSq = dx * dx + dy * dy
+                                if (distSq < 1f) {
+                                    dx = 0.7f
+                                    dy = 0.7f
+                                    distSq = 1f
+                                }
+                                val dist = sqrt(distSq)
+                                val nx = dx / dist
+                                val ny = dy / dist
+                                var force = repulsion / distSq
+                                val minSep = ri + radii[j] + 46f
+                                if (dist < minSep) {
+                                    force += (minSep - dist) * 0.45f
+                                }
+                                val ffx = nx * force
+                                val ffy = ny * force
+                                fx[i] += ffx
+                                fy[i] += ffy
+                                fx[j] -= ffx
+                                fy[j] -= ffy
+                            }
+                        } else {
+                            val dx = xi - meta[0]
+                            val dy = yi - meta[1]
+                            val distSq = max(cellSize * cellSize, dx * dx + dy * dy)
+                            val dist = sqrt(distSq)
+                            val force = (repulsion * meta[2]) / distSq
+                            fx[i] += (dx / dist) * force
+                            fy[i] += (dy / dist) * force
+                        }
                     }
-                    fx[i] += nx * force
-                    fy[i] += ny * force
-                    fx[j] -= nx * force
-                    fy[j] -= ny * force
                 }
             }
 
             // 边引力
-            for ((a, b, isReuse) in edgePairs) {
+            for (idx in 0 until validEdges) {
+                val a = edgeA[idx]
+                val b = edgeB[idx]
+                val isReuse = edgeReuse[idx]
                 val dx = px[b] - px[a]
                 val dy = py[b] - py[a]
                 val dist = max(1f, sqrt(dx * dx + dy * dy))
@@ -340,10 +434,12 @@ object ForceGraphLayout {
                 val force = (dist - target) * k
                 val nx = dx / dist
                 val ny = dy / dist
-                fx[a] += nx * force
-                fy[a] += ny * force
-                fx[b] -= nx * force
-                fy[b] -= ny * force
+                val ffx = nx * force
+                val ffy = ny * force
+                fx[a] += ffx
+                fy[a] += ffy
+                fx[b] -= ffx
+                fy[b] -= ffy
             }
 
             // 中心弱引力
@@ -352,18 +448,24 @@ object ForceGraphLayout {
                 fy[i] -= py[i] * gravity
             }
 
-            val maxStep = max(6f, 28f * (1f - iter.toFloat() / iterations))
+            val maxStep = max(6f, 28f * (1f - iter.toFloat() / effIterations))
+            var maxDispSq = 0f
             for (i in 0 until n) {
                 vx[i] = (vx[i] + fx[i]) * damping
                 vy[i] = (vy[i] + fy[i]) * damping
-                val speed = sqrt(vx[i] * vx[i] + vy[i] * vy[i])
-                if (speed > maxStep) {
+                val speedSq = vx[i] * vx[i] + vy[i] * vy[i]
+                if (speedSq > maxStep * maxStep) {
+                    val speed = sqrt(speedSq)
                     vx[i] = vx[i] / speed * maxStep
                     vy[i] = vy[i] / speed * maxStep
+                    maxDispSq = max(maxDispSq, maxStep * maxStep)
+                } else {
+                    maxDispSq = max(maxDispSq, speedSq)
                 }
                 px[i] += vx[i]
                 py[i] += vy[i]
             }
+            if (iter >= 24 && maxDispSq < 0.04f) break
         }
 
         // 平移质心到原点

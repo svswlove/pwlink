@@ -4,19 +4,9 @@
 职责：把 M2 产出的 MergePlan 落到库上（M3）。拆成「暂存」与「提交」两段：
       stage_apply 在内存副本里单事务应用计划、校验完整性并打包成暂存容器；
       commit_staged 先把正式库复制成滚动快照，再原子替换。
-设计初心：合并是唯一会「替人丢弃改动」的动作，所以落地必须满足三条：
-          ① 中途任何一步失败，正式库一个字节都不变；
-          ② 明文绝不落盘——临时副本放内存，序列化后立刻加密，磁盘上只有密文；
-          ③ 暂存与提交分离，M4 的两阶段提交可以直接复用同一套接口，不必重写。
-数据源与口径：读正式库 → 内存副本应用 → 从副本重新解密算摘要，与计划声明的 expected_digest
-              对照；摘要口径与 sync_merge.logical_digest 完全一致（排除自增 id、整数外键、
-              updated_at、vault_edit_history，以及 last_applied_plan_id 与墓碑的确认字段）。
-上下游调用关系：上游是 sync_merge.build_plan 产出的计划；下游是 M4 传输层与 M5 安卓端。
-                不修改 M2 的逻辑，只在写盘侧实现它声明的语义。
 """
 import datetime
 import hashlib
-import json
 import os
 import secrets
 import sqlite3
@@ -28,6 +18,7 @@ if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import sync_merge  # noqa: E402
+from sync_state import _write_atomic as _atomic_write  # noqa: E402
 
 
 class PlanNotReady(RuntimeError):
@@ -54,25 +45,8 @@ def _rev(con: sqlite3.Connection) -> int:
         return 0
 
 
-def _id_by_uid(con: sqlite3.Connection, table: str, uid: str) -> int | None:
-    row = con.execute(f"SELECT id FROM {table} WHERE uid=?", (uid,)).fetchone()
-    return int(row[0]) if row else None
-
-
 def staged_path_for(db_path: str, plan_id: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(db_path)), f".staged-{plan_id}.pwv1")
-
-
-def _atomic_write(path: str, blob: bytes):
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.{secrets.token_hex(4)}.tmp"
-    with open(tmp, "wb") as f:
-        f.write(blob)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------------------
@@ -80,23 +54,17 @@ def _atomic_write(path: str, blob: bytes):
 # ---------------------------------------------------------------------------
 
 def stage_apply(plan: dict, db_path: str, key: bytes) -> dict:
-    """在内存副本上应用计划，校验通过后写成暂存容器。**不动正式库。**
-
-    返回 {staged_path, plan_id, digest, skipped}。
-    抛 PlanNotReady / DigestMismatch / ApplyFailed，三种情况正式库都原样未动。
-    """
+    """在内存副本上应用计划，校验通过后写成暂存容器。**不动正式库。**"""
     if not plan.get("ready", False):
         raise PlanNotReady(f"计划还有 {len(plan.get('conflicts', []))} 条未裁决冲突，拒绝执行")
 
     repo = VaultRepository(db_path)
-    repo.open_vault(key)  # 顺带完成 schema/uid 迁移；那是打开库的正常副作用，不属于本计划
+    repo.open_vault(key)
     with repo._io_lock:
         src = repo._mem_con
         if src is None:
             raise ApplyFailed("库未解锁")
 
-        # 幂等优先：同一 plan_id 已落地过就直接跳过。
-        # 必须放在摘要校验之前——应用后库的摘要必然变，先校验会把幂等重放误报成「库被改过」。
         if _meta(src, "last_applied_plan_id") == plan["plan_id"]:
             return {"ok": True, "skipped": True, "plan_id": plan["plan_id"],
                     "staged_path": None, "digest": plan.get("expected_digest", "")}
@@ -108,9 +76,8 @@ def stage_apply(plan: dict, db_path: str, key: bytes) -> dict:
                 "当前库与生成计划时的输入不一致（库在计划生成后被改过），请重新生成计划"
             )
 
-
         work = sqlite3.connect(":memory:")
-        work.isolation_level = None  # 手动控制事务，否则会和隐式 BEGIN 打架
+        work.isolation_level = None
         try:
             work.deserialize(VaultRepository._serialize_mem_con(src))
             work.row_factory = sqlite3.Row
@@ -158,12 +125,18 @@ def stage_apply(plan: dict, db_path: str, key: bytes) -> dict:
 
     target = staged_path_for(db_path, plan["plan_id"])
     _atomic_write(target, blob)
-    return {"ok": True, "skipped": False, "plan_id": plan["plan_id"],
-            "staged_path": target, "digest": got}
+    return {
+        "ok": True,
+        "skipped": False,
+        "plan_id": plan["plan_id"],
+        "staged_path": target,
+        "digest": got,
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "size": len(blob),
+    }
 
 
 def discard_staged(staged_path: str):
-    """丢弃暂存容器（用户取消或超时）。"""
     try:
         os.remove(staged_path)
     except OSError:
@@ -175,7 +148,6 @@ def discard_staged(staged_path: str):
 # ---------------------------------------------------------------------------
 
 def commit_staged(staged_path: str, db_path: str, snapshot_dir: str | None = None) -> dict:
-    """把暂存容器换成正式库；换之前先把现行正式库存成滚动快照。"""
     if not os.path.isfile(staged_path):
         raise ApplyFailed(f"暂存文件不存在：{staged_path}")
 
@@ -188,8 +160,6 @@ def commit_staged(staged_path: str, db_path: str, snapshot_dir: str | None = Non
             current = f.read()
         _atomic_write(snapshot, current)
 
-    # Windows 上 os.replace 要求目标没有被占用：VaultRepository 只把库读进内存，
-    # 不长期持有文件句柄，所以这里不需要额外 close；若仍有占用，异常会原样抛出、正式库不变。
     os.replace(staged_path, db_path)
     _fsync_dir(os.path.dirname(os.path.abspath(db_path)))
     _prune_snapshots(snapshot_dir, keep=5)
@@ -197,7 +167,6 @@ def commit_staged(staged_path: str, db_path: str, snapshot_dir: str | None = Non
 
 
 def _fsync_dir(path: str):
-    """尽力把目录项刷盘；Windows 不支持对目录 fsync，失败即忽略。"""
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError:
@@ -216,11 +185,10 @@ def _prune_snapshots(snapshot_dir: str, keep: int = 5):
         if not fn.endswith(".db"):
             continue
         full = os.path.join(snapshot_dir, fn)
-        if not os.path.isfile(full):
-            continue
-        entries.append((os.path.getmtime(full), full))
-    entries.sort(reverse=True)
-    for _mtime, full in entries[keep:]:
+        if os.path.isfile(full):
+            entries.append((fn, os.path.getmtime(full), full))
+    entries.sort(key=lambda x: (x[1], x[0]), reverse=True)
+    for _fn, _mtime, full in entries[keep:]:
         try:
             os.remove(full)
         except OSError:
@@ -232,16 +200,26 @@ def _prune_snapshots(snapshot_dir: str, keep: int = 5):
 # ---------------------------------------------------------------------------
 
 def _apply_operations(con: sqlite3.Connection, plan: dict, device_id: str):
-    """按固定顺序写：先清子表与待删分类（释放 UNIQUE 位置），再父到子 upsert，最后删父表写墓碑。"""
+    """按固定顺序写：先清子表与待删分类，再父到子 upsert，最后删父表写墓碑。"""
     ops = plan.get("operations", [])
-    by_op = {}
+    by_op: dict[str, list[dict]] = {}
     for op in ops:
         by_op.setdefault(op["op"], []).append(op)
 
     now = datetime.datetime.now().isoformat(timespec="seconds")
     today = datetime.date.today().isoformat()
 
-    # ---- 第一波：删子表、删待删分类、级联清历史 ----
+    # 预加载 uid -> integer id 映射，避免每条 upsert/link/history 重复 SELECT id
+    acc_ids = {r[1]: int(r[0]) for r in con.execute("SELECT id, uid FROM accounts WHERE uid IS NOT NULL")}
+    idn_ids = {r[1]: int(r[0]) for r in con.execute("SELECT id, uid FROM identities WHERE uid IS NOT NULL")}
+
+    # 整库覆盖模式必须清掉旧库的回收站、附件与旧墓碑，防止跨库敏感数据残留泄露
+    if plan.get("mode") == "override":
+        con.execute("DELETE FROM attachments")
+        con.execute("DELETE FROM trash")
+        con.execute("DELETE FROM tombstones")
+
+    # ---- 第一波：删子表、删待删分类、级联清历史/附件 ----
     for op in by_op.get("delete_link", []):
         con.execute("DELETE FROM links WHERE uid=?", (op["uid"],))
     for op in by_op.get("merge_history_uid", []):
@@ -251,35 +229,46 @@ def _apply_operations(con: sqlite3.Connection, plan: dict, device_id: str):
     for op in by_op.get("delete_category", []):
         con.execute("DELETE FROM categories WHERE uid=?", (op["uid"],))
     for op in by_op.get("delete_account", []):
-        con.execute("DELETE FROM password_history WHERE account_uid=?", (op["uid"],))
-        con.execute("DELETE FROM links WHERE account_uid=?", (op["uid"],))
+        uid = op["uid"]
+        aid = acc_ids.get(uid)
+        if aid is not None:
+            con.execute("DELETE FROM password_history WHERE account_id=?", (aid,))
+            con.execute("DELETE FROM links WHERE account_id=?", (aid,))
+            con.execute("DELETE FROM attachments WHERE account_id=?", (aid,))
+        con.execute("DELETE FROM password_history WHERE account_uid=?", (uid,))
+        con.execute("DELETE FROM links WHERE account_uid=?", (uid,))
+        con.execute("DELETE FROM attachments WHERE account_uid=?", (uid,))
     for op in by_op.get("delete_identity", []):
-        con.execute("DELETE FROM links WHERE identity_uid=?", (op["uid"],))
+        uid = op["uid"]
+        iid = idn_ids.get(uid)
+        if iid is not None:
+            con.execute("DELETE FROM links WHERE identity_id=?", (iid,))
+        con.execute("DELETE FROM links WHERE identity_uid=?", (uid,))
 
-    # ---- 第二波：父表 upsert（分类先做，账号要引用分类名）----
+    # ---- 第二波：父表 upsert ----
     for op in by_op.get("upsert_category", []):
         _upsert_category(con, op, device_id, now)
     for op in by_op.get("upsert_identity", []):
-        _upsert_identity(con, op, device_id, now, today)
+        _upsert_identity(con, op, device_id, now, today, idn_ids)
     for op in by_op.get("upsert_account", []):
-        _upsert_account(con, op, device_id, now, today)
+        _upsert_account(con, op, device_id, now, today, acc_ids)
 
-    # ---- 第三波：子表 upsert，按 uid 反查刚落盘的本地自增 id ----
+    # ---- 第三波：子表 upsert ----
     for op in by_op.get("upsert_link", []):
-        _upsert_link(con, op, device_id, now)
+        _upsert_link(con, op, device_id, now, acc_ids, idn_ids)
     for op in by_op.get("append_history", []):
-        _append_history(con, op, device_id)
+        _append_history(con, op, acc_ids)
 
     # ---- 第四波：删父表 + 墓碑 ----
-    # tombstone=False 用于「整库覆盖」（跨库初始化选覆盖）：那不是删除意图，
-    # 写墓碑会让下一轮同步把它当成「对方删了」而反复传播。
     rev = _rev(con)
     for op in by_op.get("delete_account", []):
         con.execute("DELETE FROM accounts WHERE uid=?", (op["uid"],))
+        acc_ids.pop(op["uid"], None)
         if op.get("tombstone", True):
             _write_tombstone(con, "account", op["uid"], device_id, rev)
     for op in by_op.get("delete_identity", []):
         con.execute("DELETE FROM identities WHERE uid=?", (op["uid"],))
+        idn_ids.pop(op["uid"], None)
         if op.get("tombstone", True):
             _write_tombstone(con, "identity", op["uid"], device_id, rev)
     for op in by_op.get("delete_category", []):
@@ -289,17 +278,11 @@ def _apply_operations(con: sqlite3.Connection, plan: dict, device_id: str):
         con.execute("DELETE FROM tombstones WHERE entity_type=? AND entity_uid=?",
                     (op["entity"], op["uid"]))
 
-    # 跨库覆盖会把整库身份也换掉：vault_id 跟着目标端走，否则下次连上又判成跨库
     for mk, mv in (plan.get("meta_ops") or {}).items():
-        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
-                    (str(mk), str(mv)))
+        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", (str(mk), str(mv)))
 
-    # 任何一次落地都推进修订号，供下一轮「本端是否改过」判断
-    if ops:
-        con.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES('vault_rev', ?)",
-            (str(rev + 1),),
-        )
+    if ops or plan.get("meta_ops"):
+        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('vault_rev', ?)", (str(rev + 1),))
 
 
 def _write_tombstone(con, entity_type: str, uid: str, device_id: str, rev: int):
@@ -310,81 +293,80 @@ def _write_tombstone(con, entity_type: str, uid: str, device_id: str, rev: int):
     )
 
 
-def _upsert_account(con, op: dict, device_id: str, now: str, today: str):
+def _upsert_account(con, op: dict, device_id: str, now: str, today: str, acc_ids: dict[str, int]):
     uid = op["uid"]
     v = op["values"]
-    row = con.execute("SELECT id FROM accounts WHERE uid=?", (uid,)).fetchone()
-    if row:
+    aid = acc_ids.get(uid)
+    args = (v.get("platform", ""), v.get("username", ""), v.get("url", ""),
+            v.get("category", ""), v.get("note", ""), int(v.get("pinned") or 0),
+            v.get("password_enc") or None, v.get("totp_enc") or None,
+            v.get("custom_fields_enc") or None, device_id, now)
+    if aid is not None:
         con.execute(
             "UPDATE accounts SET platform=?, username=?, url=?, category=?, note=?, pinned=?,"
             " password_enc=?, totp_enc=?, custom_fields_enc=?, device_id=?, updated_at=? WHERE id=?",
-            (v.get("platform", ""), v.get("username", ""), v.get("url", ""),
-             v.get("category", ""), v.get("note", ""), int(v.get("pinned") or 0),
-             v.get("password_enc") or None, v.get("totp_enc") or None,
-             v.get("custom_fields_enc") or None, device_id, now, int(row[0])),
+            (*args, aid),
         )
         return
-    con.execute(
+    cur = con.execute(
         "INSERT INTO accounts(platform, username, url, category, note, pinned, password_enc,"
-        " totp_enc, custom_fields_enc, uid, device_id, created_at, updated_at)"
+        " totp_enc, custom_fields_enc, device_id, updated_at, uid, created_at)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (v.get("platform", ""), v.get("username", ""), v.get("url", ""),
-         v.get("category", ""), v.get("note", ""), int(v.get("pinned") or 0),
-         v.get("password_enc") or None, v.get("totp_enc") or None,
-         v.get("custom_fields_enc") or None, uid, device_id, today, now),
+        (*args, uid, today),
     )
+    acc_ids[uid] = int(cur.lastrowid)
 
 
-def _upsert_identity(con, op: dict, device_id: str, now: str, today: str):
+def _upsert_identity(con, op: dict, device_id: str, now: str, today: str, idn_ids: dict[str, int]):
     uid = op["uid"]
     v = op["values"]
-    row = con.execute("SELECT id FROM identities WHERE uid=?", (uid,)).fetchone()
-    if row:
+    iid = idn_ids.get(uid)
+    args = (v.get("kind", ""), v.get("value", ""), v.get("label", ""),
+            v.get("ownership") or "self", v.get("owner_note", ""), v.get("note", ""),
+            device_id, now)
+    if iid is not None:
         con.execute(
             "UPDATE identities SET kind=?, value=?, label=?, ownership=?, owner_note=?, note=?,"
             " device_id=?, updated_at=? WHERE id=?",
-            (v.get("kind", ""), v.get("value", ""), v.get("label", ""),
-             v.get("ownership") or "self", v.get("owner_note", ""), v.get("note", ""),
-             device_id, now, int(row[0])),
+            (*args, iid),
         )
         return
-    con.execute(
-        "INSERT INTO identities(kind, value, label, ownership, owner_note, note, uid, device_id,"
-        " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (v.get("kind", ""), v.get("value", ""), v.get("label", ""),
-         v.get("ownership") or "self", v.get("owner_note", ""), v.get("note", ""),
-         uid, device_id, today, now),
+    cur = con.execute(
+        "INSERT INTO identities(kind, value, label, ownership, owner_note, note, device_id,"
+        " updated_at, uid, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (*args, uid, today),
     )
+    idn_ids[uid] = int(cur.lastrowid)
 
 
 def _upsert_category(con, op: dict, device_id: str, now: str):
     uid = op["uid"]
     v = op["values"]
     name = v.get("name", "")
+    sort_order = int(v.get("sort_order") or 0)
     row = con.execute("SELECT name FROM categories WHERE uid=?", (uid,)).fetchone()
-    # 名字是主键：先把同名但不同 uid 的旧行清掉，否则 INSERT/UPDATE 会撞 UNIQUE
     con.execute("DELETE FROM categories WHERE name=? AND uid<>?", (name, uid))
     if row:
         con.execute(
             "UPDATE categories SET name=?, sort_order=?, device_id=?, updated_at=? WHERE uid=?",
-            (name, int(v.get("sort_order") or 0), device_id, now, uid),
+            (name, sort_order, device_id, now, uid),
         )
         return
     con.execute(
         "INSERT INTO categories(name, sort_order, uid, device_id, created_at, updated_at)"
         " VALUES(?,?,?,?,?,?)",
-        (name, int(v.get("sort_order") or 0), uid, device_id, now, now),
+        (name, sort_order, uid, device_id, now, now),
     )
 
 
-def _upsert_link(con, op: dict, device_id: str, now: str):
-    aid = _id_by_uid(con, "accounts", op["account_uid"])
-    iid = _id_by_uid(con, "identities", op["identity_uid"])
+def _upsert_link(con, op: dict, device_id: str, now: str,
+                 acc_ids: dict[str, int], idn_ids: dict[str, int]):
+    aid = acc_ids.get(op["account_uid"])
+    iid = idn_ids.get(op["identity_uid"])
     if aid is None or iid is None:
         raise ApplyFailed(
             f"绑定 {op['account_uid']}/{op['identity_uid']} 的父项在落地后不存在，已中止"
         )
-    # (account_id, identity_id) 是复合主键：先删同组合的旧行，避免和别的 uid 撞
     con.execute("DELETE FROM links WHERE account_id=? AND identity_id=?", (aid, iid))
     con.execute(
         "INSERT INTO links(account_id, identity_id, relation, uid, device_id, updated_at,"
@@ -394,8 +376,8 @@ def _upsert_link(con, op: dict, device_id: str, now: str):
     )
 
 
-def _append_history(con, op: dict, device_id: str):
-    aid = _id_by_uid(con, "accounts", op["account_uid"])
+def _append_history(con, op: dict, acc_ids: dict[str, int]):
+    aid = acc_ids.get(op["account_uid"])
     if aid is None:
         raise ApplyFailed(f"历史条目所属账号 {op['account_uid']} 不存在，已中止")
     con.execute(
@@ -407,7 +389,7 @@ def _append_history(con, op: dict, device_id: str):
 
 
 # ---------------------------------------------------------------------------
-# 便捷入口：一次跑完（M4 会用两段式）
+# 便捷入口
 # ---------------------------------------------------------------------------
 
 def apply_plan(plan: dict, db_path: str, key: bytes, snapshot_dir: str | None = None) -> dict:

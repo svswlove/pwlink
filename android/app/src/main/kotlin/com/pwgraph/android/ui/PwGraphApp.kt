@@ -82,7 +82,6 @@ import com.pwgraph.android.ui.theme.PwGraphTheme
 import com.pwgraph.android.ui.tools.ToolsAndSettingsScreen
 import com.pwgraph.android.ui.sync.SyncScreen
 import com.pwgraph.android.ui.vault.VaultScreen
-import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -91,13 +90,6 @@ fun PwGraphApp(vm: PwGraphViewModel) {
     var pendingEditAccountId by remember { mutableStateOf<Long?>(null) }
     // 从其他页跳进账号详情时记住来源页，详情里能一键回去，不用重走流程
     var detailOriginTab by remember { mutableStateOf<AppTab?>(null) }
-
-    LaunchedEffect(vm.toastMessage) {
-        if (vm.toastMessage != null) {
-            delay(2800L)
-            vm.clearToast()
-        }
-    }
 
     PwGraphTheme(darkTheme = vm.darkTheme) {
         Box(

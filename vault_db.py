@@ -29,14 +29,17 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import keyfile_crypto as kf
 from security import (
+    atomic_write_bytes,
     decrypt,
     derive,
     encrypt,
     evaluate_password,
     generate_totp,
+    generate_totp_from_meta,
     parse_kdf_n,
     parse_totp_secret,
     password_candidates,
+    replace_with_retry,
 )
 
 _PWV1_MAGIC = b"PWGRAPH_VAULT_V1"
@@ -251,6 +254,23 @@ class CorruptedVaultRows(Exception):
         super().__init__(f"有 {len(self.rows)} 条已损坏的数据解不开，已取消本次改密")
 
 
+def _clean_str(val) -> str:
+    """将任意 JSON 标量安全转成去空白字符串，防止非字符串字段触发 AttributeError。"""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, (int, float)):
+        return str(val).strip()
+    return ""
+
+
+def _raw_str(val) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    return val if isinstance(val, str) else (str(val) if isinstance(val, (int, float)) else "")
+
+
 class VaultRepository:
     """封装 pwgraph 全库加密容器（PWV1）及内存 SQLite 仓储与审计逻辑。"""
 
@@ -266,6 +286,12 @@ class VaultRepository:
         # 设备标识属于「这台机器上的这个应用」，不属于某个库。同目录多库（例如同步副本）
         # 必须用不同 state_dir，否则会被当成同一台设备。
         self._state_dir = state_dir or os.path.dirname(os.path.abspath(db_path))
+        self._schema_ready = False
+        self._batch_depth = 0
+        self._batch_dirty = False
+        self._internal_tx = 0
+        self._cached_is_encrypted: bool | None = None
+        self._cached_auto_lock: int | None = None
 
     def _local_state_path(self) -> str:
         """端侧私有状态文件：与库分开存放，**绝不随库同步或导出**。
@@ -276,17 +302,11 @@ class VaultRepository:
         return os.path.join(self._state_dir, ".device_state.json")
 
     def _write_local_state(self, device_id: str) -> bool:
-        path = self._local_state_path()
         try:
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            tmp_path = f"{path}.{secrets.token_hex(4)}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump({"device_id": device_id}, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, path)
+            atomic_write_bytes(
+                self._local_state_path(),
+                json.dumps({"device_id": device_id}, ensure_ascii=False, indent=2).encode("utf-8"),
+            )
             return True
         except OSError:
             return False
@@ -332,10 +352,88 @@ class VaultRepository:
         raise ValueError("密码库文件格式损坏或不受支持")
 
     def is_encrypted_container(self) -> bool:
-        try:
-            return self._file_kind() == "pwv1"
-        except (OSError, ValueError):
-            return False
+        with self._io_lock:
+            if self._mem_con is not None and self._cached_is_encrypted is not None:
+                return self._cached_is_encrypted
+            try:
+                res = self._file_kind() == "pwv1"
+                if self._mem_con is not None:
+                    self._cached_is_encrypted = res
+                return res
+            except (OSError, ValueError):
+                return False
+
+    def _read_pwv1_header_from_disk(self) -> dict[str, str]:
+        """仅读取 PWV1 容器明文头（16+4+hdr_len 字节），避免锁定态轮询读入整个密文文件。"""
+        with open(self.db_path, "rb") as f:
+            magic = f.read(len(_PWV1_MAGIC))
+            if magic != _PWV1_MAGIC:
+                raise ValueError("密码库容器头无效")
+            len_raw = f.read(4)
+            if len(len_raw) != 4:
+                raise ValueError("密码库容器头无效")
+            hdr_len = struct.unpack(">I", len_raw)[0]
+            if hdr_len <= 0 or hdr_len > _MAX_HEADER_BYTES:
+                raise ValueError("密码库容器头长度越界")
+            hdr_raw = f.read(hdr_len)
+            if len(hdr_raw) != hdr_len:
+                raise ValueError("密码库容器头截断")
+        obj = json.loads(hdr_raw.decode("utf-8"))
+        if not isinstance(obj, dict) or not isinstance(obj.get("meta"), dict):
+            raise ValueError("密码库容器元数据无效")
+        return {str(k): str(v) for k, v in obj["meta"].items() if v is not None}
+
+    def read_public_meta_fast(self) -> tuple[dict[str, str], bool]:
+        """无 SQLite 构造的公开元数据快读：返回 (header_meta, is_encrypted_container)。"""
+        with self._io_lock:
+            if self._mem_con is not None:
+                if self._cached_is_encrypted is None:
+                    try:
+                        self._cached_is_encrypted = self._file_kind() == "pwv1"
+                    except (OSError, ValueError):
+                        self._cached_is_encrypted = False
+                out = dict(self._header_meta)
+                ke = self.get_meta(self._mem_con, "key_epoch")
+                if ke is not None:
+                    out["key_epoch"] = str(ke)
+                return out, self._cached_is_encrypted
+            kind = self._file_kind()
+            if kind == "pwv1":
+                meta = self._read_pwv1_header_from_disk()
+                self._header_meta = meta
+                return dict(meta), True
+            if kind == "legacy_sqlite":
+                con = self._open_raw()
+                try:
+                    rows = con.execute("SELECT key, value FROM meta").fetchall()
+                    return {str(r["key"]): str(r["value"]) for r in rows if r["value"] is not None}, False
+                finally:
+                    con.close()
+            return dict(self._header_meta), False
+
+    def get_auto_lock_minutes(self, default: int = 15) -> int:
+        """读取并缓存 auto_lock_minutes，避免后台守护线程每 0.5s 抢占 _io_lock。"""
+        cached = self._cached_auto_lock
+        if cached is not None:
+            return cached
+        with self._io_lock:
+            if self._cached_auto_lock is not None:
+                return self._cached_auto_lock
+            try:
+                if self._mem_con is not None:
+                    raw = self.get_meta(self._mem_con, "auto_lock_minutes")
+                else:
+                    meta, _ = self.read_public_meta_fast()
+                    raw = meta.get("auto_lock_minutes")
+                val = default if raw is None else max(0, min(240, int(raw)))
+            except Exception:
+                val = default
+            if self._mem_con is not None:
+                self._cached_auto_lock = val
+            return val
+
+    def invalidate_auto_lock_cache(self, value: int | None = None):
+        self._cached_auto_lock = value
 
     @staticmethod
     def _parse_pwv1_bytes(raw: bytes) -> tuple[dict[str, str], bytes, bytes]:
@@ -369,33 +467,11 @@ class VaultRepository:
 
     @staticmethod
     def _replace_with_retry(src: str, dst: str, retries: int = 5, delay: float = 0.05):
-        """Windows 上杀毒软件或同步客户端偶发短暂锁定文件，替换时做瞬时退避重试。"""
-        for attempt in range(retries):
-            try:
-                os.replace(src, dst)
-                return
-            except OSError:
-                if attempt == retries - 1:
-                    raise
-                time.sleep(delay)
+        replace_with_retry(src, dst, retries=retries, delay=delay)
 
     def _atomic_write_bytes(self, blob: bytes):
-        parent = os.path.dirname(os.path.abspath(self.db_path))
-        os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{self.db_path}.{secrets.token_hex(6)}.tmp"
-        try:
-            with open(tmp_path, "wb") as f:
-                f.write(blob)
-                f.flush()
-                os.fsync(f.fileno())
-            self._replace_with_retry(tmp_path, self.db_path)
-        except Exception:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            raise
+        atomic_write_bytes(self.db_path, blob)
+        self._cached_is_encrypted = blob.startswith(_PWV1_MAGIC)
 
     @staticmethod
     def _secure_unlink(path: str):
@@ -432,47 +508,29 @@ class VaultRepository:
         ("password_history", "account_uid", "accounts", "account_id"),
     )
 
-    def _ensure_sync_identity(self, con: sqlite3.Connection) -> bool:
-        """补齐跨端同步需要的稳定标识：业务表 uid / device_id、外键 uuid、库级 vault_id。
-
-        设计取舍：
-        - uid 用 SQL 的 hex(randomblob(8)) 逐行生成，不走 Python 循环——几千行也只是一条 UPDATE，
-          同一事务内原子完成；碰撞概率 2^-64，另有唯一索引兜底。
-        - 只补不改：已有 uid 一律保留。迁移与重跑都幂等，返回 False 表示这次零写入。
-        - 挂在写盘前（_ensure_schema 与 _flush_locked）而不是逐个改 INSERT：commit_pending、
-          import_json、安卓端写入的记录都能被兜住，不会漏某条路径。
-        - 外键列（links.account_uid 等）在每次写盘前按父表 uid 回填，父行已不存在时保持 NULL
-          且不重复重试，避免悬空引用被反复「修补」。
-        - digest 不含 uid（见 _summarize_con）：不能让「补 uid」把两端判成 diverged。
-        - 设备标识不进 meta：同步整库下发会把它覆盖成对方的。本机 device_id 存库外
-          .device_state.json，业务表只记录「这行最后由哪台设备写」。
-        """
+    @staticmethod
+    def _ensure_columns(con: sqlite3.Connection, table: str, col_defs: tuple[tuple[str, str], ...]) -> bool:
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
         changed = False
-        for table in ("accounts", "identities", "links", "categories"):
-            cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
-            if "uid" not in cols:
-                con.execute(f"ALTER TABLE {table} ADD COLUMN uid TEXT")
+        for col, col_def in col_defs:
+            if col not in cols:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
                 changed = True
-            if "device_id" not in cols:
-                con.execute(f"ALTER TABLE {table} ADD COLUMN device_id TEXT")
-                changed = True
-            if table == "links" and "updated_at" not in cols:
-                con.execute("ALTER TABLE links ADD COLUMN updated_at TEXT")
-                changed = True
+        return changed
 
-        # 密码历史条目也要跨端去重（按 账号 uid + 明文值），所以自成一类实体
-        ph_cols = {r[1] for r in con.execute("PRAGMA table_info(password_history)")}
-        if "uid" not in ph_cols:
-            con.execute("ALTER TABLE password_history ADD COLUMN uid TEXT")
-            changed = True
-        if "account_uid" not in ph_cols:
-            con.execute("ALTER TABLE password_history ADD COLUMN account_uid TEXT")
-            changed = True
-
-        link_cols = {r[1] for r in con.execute("PRAGMA table_info(links)")}
-        for col in ("account_uid", "identity_uid"):
-            if col not in link_cols:
-                con.execute(f"ALTER TABLE links ADD COLUMN {col} TEXT")
+    def _ensure_sync_identity(self, con: sqlite3.Connection, skip_ddl: bool = False) -> bool:
+        """补齐跨端同步需要的稳定标识：业务表 uid / device_id、外键 uuid、库级 vault_id。"""
+        changed = False
+        if not skip_ddl:
+            for table in ("accounts", "identities", "links", "categories"):
+                cols = [("uid", "TEXT"), ("device_id", "TEXT")]
+                if table == "links":
+                    cols.append(("updated_at", "TEXT"))
+                if self._ensure_columns(con, table, tuple(cols)):
+                    changed = True
+            if self._ensure_columns(con, "password_history", (("uid", "TEXT"), ("account_uid", "TEXT"))):
+                changed = True
+            if self._ensure_columns(con, "links", (("account_uid", "TEXT"), ("identity_uid", "TEXT"))):
                 changed = True
 
         for table in ("accounts", "identities", "links", "categories", "password_history"):
@@ -481,16 +539,16 @@ class VaultRepository:
             )
             if cur.rowcount:
                 changed = True
-            try:
-                con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
-            except sqlite3.IntegrityError:
-                # 理论上不会发生；真撞了就把重复项重发一遍，保证迁移能继续而不是卡死
-                con.execute(
-                    f"UPDATE {table} SET uid = lower(hex(randomblob(8))) WHERE rowid IN ("
-                    f"SELECT rowid FROM {table} GROUP BY uid HAVING COUNT(*) > 1)"
-                )
-                con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
-                changed = True
+            if not skip_ddl:
+                try:
+                    con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
+                except sqlite3.IntegrityError:
+                    con.execute(
+                        f"UPDATE {table} SET uid = lower(hex(randomblob(8))) WHERE rowid IN ("
+                        f"SELECT rowid FROM {table} GROUP BY uid HAVING COUNT(*) > 1)"
+                    )
+                    con.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
+                    changed = True
 
         for child, col, parent, fk in self._SYNC_FK:
             cur = con.execute(
@@ -501,40 +559,26 @@ class VaultRepository:
             if cur.rowcount:
                 changed = True
 
-        row = con.execute("SELECT value FROM meta WHERE key='vault_id'").fetchone()
-        if not row or not (row[0] or "").strip():
-            con.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('vault_id', ?)",
-                (self._new_uid(),),
-            )
-            changed = True
+        if not skip_ddl:
+            for k, val_fn in (
+                ("vault_id", self._new_uid),
+                ("key_epoch", lambda: "1"),
+                ("key_id", self._new_uid),
+            ):
+                row = con.execute("SELECT value FROM meta WHERE key=?", (k,)).fetchone()
+                if not row or not (row[0] or "").strip():
+                    con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (k, val_fn()))
+                    changed = True
 
-        # M1 曾把设备标识写在 meta 里：整库下发会覆盖它，这里迁到库外并沿用旧值，
-        # 让业务表里已写下的 device_id 语义保持连续。
-        legacy_row = con.execute("SELECT value FROM meta WHERE key='device_id'").fetchone()
-        if legacy_row is not None:
-            legacy = (legacy_row[0] or "").strip()
-            con.execute("DELETE FROM meta WHERE key='device_id'")
-            changed = True
-            if legacy and not os.path.isfile(self._local_state_path()):
-                self._device_id = legacy
-                self._write_local_state(legacy)
+            legacy_row = con.execute("SELECT value FROM meta WHERE key='device_id'").fetchone()
+            if legacy_row is not None:
+                legacy = (legacy_row[0] or "").strip()
+                con.execute("DELETE FROM meta WHERE key='device_id'")
+                changed = True
+                if legacy and not os.path.isfile(self._local_state_path()):
+                    self._device_id = legacy
+                    self._write_local_state(legacy)
 
-        # 密码库世代：主密码每重加密一次进一代（初始 1），key_id 每代唯一。
-        # 两端各自改密 → 世代号可能相同但 key_id 不同，这正是「世代分叉」的判定依据。
-        epoch_row = con.execute("SELECT value FROM meta WHERE key='key_epoch'").fetchone()
-        if not epoch_row or not (epoch_row[0] or "").strip():
-            con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('key_epoch', '1')")
-            changed = True
-        key_row = con.execute("SELECT value FROM meta WHERE key='key_id'").fetchone()
-        if not key_row or not (key_row[0] or "").strip():
-            con.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('key_id', ?)",
-                (self._new_uid(),),
-            )
-            changed = True
-
-        # device_id 记「这行最后由哪台设备写」，同样只补不改；NULL 表示来源未知
         device_id = self._load_device_id()
         for table in ("accounts", "identities", "links", "categories"):
             cur = con.execute(
@@ -589,6 +633,7 @@ class VaultRepository:
             CREATE INDEX IF NOT EXISTS idx_pw_hist_acc ON password_history(account_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_links_acc ON links(account_id);
             CREATE INDEX IF NOT EXISTS idx_links_ident ON links(identity_id);
+            CREATE INDEX IF NOT EXISTS idx_identities_kind_lower ON identities(kind, lower(value));
             CREATE TABLE IF NOT EXISTS tombstones(
               entity_type TEXT NOT NULL,
               entity_uid TEXT NOT NULL,
@@ -619,30 +664,22 @@ class VaultRepository:
             CREATE INDEX IF NOT EXISTS idx_attach_acc ON attachments(account_id);
             """
         )
-        # 墓碑表本身不算「同步标识变更」，但它被创建时也要落盘一次
         schema_changed = bool(
             {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")} - tables_before
         )
-        acc_cols = {r[1] for r in con.execute("PRAGMA table_info(accounts)")}
-        for col, col_def in (
-            ("created_at", "TEXT"),
-            ("updated_at", "TEXT"),
-            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
-            ("totp_enc", "TEXT"),
-            ("custom_fields_enc", "TEXT"),
-        ):
-            if col not in acc_cols:
-                con.execute(f"ALTER TABLE accounts ADD COLUMN {col} {col_def}")
-
-        id_cols = {r[1] for r in con.execute("PRAGMA table_info(identities)")}
-        for col, col_def in (
-            ("created_at", "TEXT"),
-            ("updated_at", "TEXT"),
-        ):
-            if col not in id_cols:
-                con.execute(f"ALTER TABLE identities ADD COLUMN {col} {col_def}")
-
-        sync_changed = self._ensure_sync_identity(con)
+        self._ensure_columns(
+            con,
+            "accounts",
+            (
+                ("created_at", "TEXT"),
+                ("updated_at", "TEXT"),
+                ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+                ("totp_enc", "TEXT"),
+                ("custom_fields_enc", "TEXT"),
+            ),
+        )
+        self._ensure_columns(con, "identities", (("created_at", "TEXT"), ("updated_at", "TEXT")))
+        sync_changed = self._ensure_sync_identity(con, skip_ddl=False)
         return sync_changed or schema_changed
 
     @staticmethod
@@ -721,18 +758,49 @@ class VaultRepository:
         finally:
             check_con.close()
 
-    def _flush_locked(self):
-        if self._mem_con is None or self._key is None:
+    def _reload_from_disk_locked(self, key: bytes):
+        """写盘失败时的兜底恢复：从磁盘重新挂载 _mem_con，保证内存与落盘文件严格一致。"""
+        try:
+            if self._file_kind() == "pwv1":
+                with open(self.db_path, "rb") as f:
+                    raw = f.read()
+                _, nonce, ct = self._parse_pwv1_bytes(raw)
+                sqlite_bytes = self._normalize_sqlite_bytes(AESGCM(key).decrypt(nonce, ct, _PWV1_MAGIC))
+                mem_con = sqlite3.connect(":memory:", check_same_thread=False)
+                mem_con.deserialize(sqlite_bytes)
+                self._configure_mem_con(mem_con)
+                if self._mem_con is not None:
+                    try:
+                        self._mem_con.close()
+                    except Exception:
+                        pass
+                self._mem_con = mem_con
+                self._key = key
+        except Exception:
+            pass
+
+    def _flush_locked(self, commit: bool = True, run_sync_identity: bool = True, key: bytes | None = None):
+        eff_key = key or self._key
+        if self._mem_con is None or eff_key is None:
             return
-        # 写盘前兜底补齐跨端标识：任何插入路径（含导入、安卓写入）都不会落出无 uid 的记录
-        self._ensure_sync_identity(self._mem_con)
-        self._mem_con.execute("DELETE FROM meta WHERE key IN ('hint', 'hint_positions')")
-        self._mem_con.commit()
+        if run_sync_identity:
+            self._ensure_sync_identity(self._mem_con, skip_ddl=self._schema_ready)
+        if not self._schema_ready:
+            self._mem_con.execute("DELETE FROM meta WHERE key IN ('hint', 'hint_positions')")
+        if commit:
+            self._mem_con.commit()
         header_meta = self._extract_header_meta(self._mem_con)
         sqlite_bytes = self._serialize_mem_con(self._mem_con)
-        blob = self._build_pwv1_bytes(header_meta, sqlite_bytes, self._key)
-        self._atomic_write_bytes(blob)
+        blob = self._build_pwv1_bytes(header_meta, sqlite_bytes, eff_key)
+        try:
+            self._atomic_write_bytes(blob)
+        except Exception:
+            # 写盘失败时从磁盘重挂回原库，杜绝内存态与磁盘文件裂脑
+            if self._key is not None:
+                self._reload_from_disk_locked(self._key)
+            raise
         self._header_meta = header_meta
+        self._cached_is_encrypted = True
 
     def _write_header_only_locked(self, header_meta: dict[str, str]):
         filtered = self._project_public_meta(header_meta)
@@ -814,7 +882,7 @@ class VaultRepository:
     def add_kf_entry(self, pub_b64: str, wrap_b64: str, label: str = "",
                      created_at: str | None = None) -> list[dict]:
         """登记一把救援密钥；重复或超过上限抛 ValueError。"""
-        with self.connect() as con:
+        with self._internal_connect() as con:
             entries = kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
             if any(e["pub"] == pub_b64 for e in entries):
                 raise ValueError("这把密钥已经登记过了")
@@ -831,18 +899,34 @@ class VaultRepository:
             self.set_meta(con, "kf_sealed_check", self.get_meta(con, "check") or "")
             return kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
 
+    def create_kf_entry(self, key: bytes, label: str = "") -> tuple[bytes, str, list[dict]]:
+        """同一库锁事务内校验上限、生成密钥对、用最新 salt/check 密封并登记，杜绝并发改密 TOCTOU。"""
+        self._ensure_mounted(key)
+        with self._internal_connect() as con:
+            entries = kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
+            if len(entries) >= kf.KF_MAX:
+                raise ValueError(f"最多登记 {kf.KF_MAX} 把救援密钥，请先移除不再使用的")
+            salt = self.get_meta(con, "salt") or ""
+            check = self.get_meta(con, "check") or ""
+            priv, pub = kf.generate_keypair()
+            box = kf.seal_master_key(key, pub, salt, check)
+            pub_b64 = base64.b64encode(pub).decode("ascii")
+            entries.append({
+                "pub": pub_b64,
+                "wrap": base64.b64encode(box).decode("ascii"),
+                "created_at": str(int(time.time() * 1000)),
+                "label": label,
+            })
+            self.set_meta(con, "kf_entries", kf.serialize_kf_entries(entries))
+            self.set_meta(con, "kf_sealed_salt", salt)
+            self.set_meta(con, "kf_sealed_check", check)
+            return priv, pub_b64, kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
+
     def open_vault(self, key: bytes) -> bool:
         """解锁时挂载内存 SQLite 库；若为老版明文头库（legacy_sqlite），自动迁移为全库密文 PWV1。"""
         with self._io_lock:
             if self._mem_con is not None and self._key == key:
                 return False
-            if self._mem_con is not None:
-                try:
-                    self._mem_con.close()
-                except Exception:
-                    pass
-                self._mem_con = None
-                self._key = None
 
             kind = self._file_kind()
             if kind == "pwv1":
@@ -860,12 +944,20 @@ class VaultRepository:
                 except Exception:
                     mem_con.close()
                     raise
+                if self._mem_con is not None:
+                    try:
+                        self._mem_con.close()
+                    except Exception:
+                        pass
                 self._key = key
                 self._mem_con = mem_con
                 self._header_meta = public_header
+                self._schema_ready = True
+                self._cached_is_encrypted = True
+                self._cached_auto_lock = None
                 healed = self._heal_kf_locked(header_meta)
                 if needs_header_scrub or schema_changed or healed:
-                    self._flush_locked()
+                    self._flush_locked(commit=True, run_sync_identity=False)
                 return False
 
             if kind == "legacy_sqlite":
@@ -886,20 +978,27 @@ class VaultRepository:
                     blob = self._build_pwv1_bytes(header_meta, self._serialize_mem_con(mem_con), key)
                     self._verify_pwv1_roundtrip(blob, key, exp_acc, exp_id)
                     self._atomic_write_bytes(blob)
-                    self._key = key
-                    self._mem_con = mem_con
-                    self._header_meta = header_meta
                 except Exception:
-                    self._key = None
-                    self._mem_con = None
                     mem_con.close()
                     raise
+                if self._mem_con is not None:
+                    try:
+                        self._mem_con.close()
+                    except Exception:
+                        pass
+                self._key = key
+                self._mem_con = mem_con
+                self._header_meta = header_meta
+                self._schema_ready = True
+                self._cached_is_encrypted = True
+                self._cached_auto_lock = None
                 self._secure_unlink(self.db_path + "-wal")
                 self._secure_unlink(self.db_path + "-shm")
                 return True
 
             # empty: 新库建内存库并落盘首个加密容器
             mem_con = sqlite3.connect(":memory:", check_same_thread=False)
+            prev_con, prev_key, prev_hdr = self._mem_con, self._key, self._header_meta
             try:
                 self._configure_mem_con(mem_con)
                 self._ensure_schema(mem_con)
@@ -909,12 +1008,21 @@ class VaultRepository:
                 self._key = key
                 self._mem_con = mem_con
                 self._heal_kf_locked()
-                self._flush_locked()
+                self._flush_locked(commit=True, run_sync_identity=False)
+                self._schema_ready = True
+                self._cached_is_encrypted = True
+                self._cached_auto_lock = None
             except Exception:
-                self._key = None
-                self._mem_con = None
+                self._key = prev_key
+                self._mem_con = prev_con
+                self._header_meta = prev_hdr
                 mem_con.close()
                 raise
+            if prev_con is not None:
+                try:
+                    prev_con.close()
+                except Exception:
+                    pass
             return False
 
     def close_vault(self):
@@ -927,6 +1035,10 @@ class VaultRepository:
                     pass
                 self._mem_con = None
             self._key = None
+            self._schema_ready = False
+            self._batch_depth = 0
+            self._batch_dirty = False
+            self._cached_auto_lock = None
 
     def _ensure_mounted(self, key: bytes):
         with self._io_lock:
@@ -934,18 +1046,71 @@ class VaultRepository:
                 self.open_vault(key)
 
     @contextlib.contextmanager
+    def batch(self):
+        """批量事务上下文：把多次仓储写入合并为一次全库序列化、加密与原子写盘。"""
+        with self._io_lock:
+            if self._mem_con is None:
+                yield
+                return
+            self._batch_depth += 1
+            try:
+                yield
+                if self._batch_depth == 1 and self._batch_dirty:
+                    self._flush_locked(commit=True, run_sync_identity=True)
+                    self._batch_dirty = False
+            except Exception:
+                if self._batch_depth == 1:
+                    self._batch_dirty = False
+                    try:
+                        self._mem_con.rollback()
+                    except Exception:
+                        pass
+                raise
+            finally:
+                self._batch_depth = max(0, self._batch_depth - 1)
+
+    @contextlib.contextmanager
+    def _internal_connect(self):
+        self._internal_tx += 1
+        try:
+            with self.connect() as con:
+                yield con
+        finally:
+            self._internal_tx -= 1
+
+    @contextlib.contextmanager
     def connect(self):
         """上下文管理器：解锁态操作内存库并在发生写入时原子刷写 PWV1；锁定态只操作公开 meta 头。"""
         with self._io_lock:
             if self._mem_con is not None:
                 changes_before = self._mem_con.total_changes
+                if self._batch_depth > 0:
+                    sp = f"pwg_sp_{self._batch_depth}_{changes_before}"
+                    self._mem_con.execute(f"SAVEPOINT {sp}")
+                    try:
+                        yield self._mem_con
+                        self._mem_con.execute(f"RELEASE {sp}")
+                        if self._mem_con.total_changes != changes_before:
+                            self._batch_dirty = True
+                    except Exception:
+                        try:
+                            self._mem_con.execute(f"ROLLBACK TO {sp}")
+                            self._mem_con.execute(f"RELEASE {sp}")
+                        except Exception:
+                            pass
+                        raise
+                    return
                 try:
                     yield self._mem_con
-                    self._mem_con.commit()
                     if self._mem_con.total_changes != changes_before:
-                        self._flush_locked()
+                        self._flush_locked(commit=True, run_sync_identity=(self._internal_tx == 0))
+                    else:
+                        self._mem_con.commit()
                 except Exception:
-                    self._mem_con.rollback()
+                    try:
+                        self._mem_con.rollback()
+                    except Exception:
+                        pass
                     raise
                 return
 
@@ -963,9 +1128,7 @@ class VaultRepository:
                 return
 
             if kind == "pwv1":
-                with open(self.db_path, "rb") as f:
-                    raw = f.read()
-                header_meta, _, _ = self._parse_pwv1_bytes(raw)
+                header_meta = self._read_pwv1_header_from_disk()
             else:
                 header_meta = dict(self._header_meta)
 
@@ -1000,9 +1163,8 @@ class VaultRepository:
         with self._io_lock:
             kind = self._file_kind()
             if kind == "pwv1":
-                with open(self.db_path, "rb") as f:
-                    raw = f.read()
-                self._header_meta, _, _ = self._parse_pwv1_bytes(raw)
+                self._header_meta = self._read_pwv1_header_from_disk()
+                self._cached_is_encrypted = True
 
     @staticmethod
     def get_meta(con: sqlite3.Connection, key: str, default=None):
@@ -1029,18 +1191,22 @@ class VaultRepository:
     def _today_iso() -> str:
         return datetime.date.today().isoformat()
 
-    def _record_password_history(self, con: sqlite3.Connection, account_id: int, old_enc: str | None):
-        """追加历史密码，不做库内截断。
+    @classmethod
+    def _get_int_meta(cls, con: sqlite3.Connection, key: str, default: int = 0) -> int:
+        try:
+            return int(cls.get_meta(con, key) or default)
+        except (TypeError, ValueError):
+            return default
 
-        同步层按「账号 uid + 明文密码值」只增求并集；一旦这里按 15 条硬删，
-        满 16 条后两端摘要会不一致，被删的条目还会被对端并集复活。
-        展示条数由 UI 控制（MAX_HISTORY_PER_ACCOUNT 仅作界面默认折叠条数）。
-        """
+    def _record_password_history(self, con: sqlite3.Connection, account_id: int,
+                                 old_enc: str | None, account_uid: str = ""):
+        """追加历史密码，不做库内截断。"""
         if not old_enc:
             return
         con.execute(
-            "INSERT INTO password_history(account_id, password_enc, changed_at) VALUES(?,?,?)",
-            (account_id, old_enc, self._now_iso()),
+            "INSERT INTO password_history(account_id, account_uid, password_enc, changed_at, uid) "
+            "VALUES(?,?,?,?,?)",
+            (account_id, account_uid or None, old_enc, self._now_iso(), self._new_uid()),
         )
 
     @staticmethod
@@ -1049,10 +1215,7 @@ class VaultRepository:
 
     def _bump_revision_con(self, con: sqlite3.Connection):
         """递增库内加密修订号与血缘轨迹，供手动云端同步校验新鲜度。"""
-        try:
-            rev = int(self.get_meta(con, "vault_rev") or 0)
-        except (TypeError, ValueError):
-            rev = 0
+        rev = self._get_int_meta(con, "vault_rev", 0)
         try:
             hist = json.loads(self.get_meta(con, "vault_edit_history") or "[]")
             if not isinstance(hist, list):
@@ -1105,10 +1268,11 @@ class VaultRepository:
         max_row = con.execute("SELECT COALESCE(MAX(sort_order), -1) FROM categories").fetchone()
         next_order = int(max_row[0]) + 1 if max_row and max_row[0] is not None else 0
         ts = now or self._now_iso()
+        dev_id = self._load_device_id()
         for name in missing:
             con.execute(
-                "INSERT OR IGNORE INTO categories(name, sort_order, created_at, updated_at) VALUES(?,?,?,?)",
-                (name, next_order, ts, ts),
+                "INSERT OR IGNORE INTO categories(name, sort_order, created_at, updated_at, uid, device_id) VALUES(?,?,?,?,?,?)",
+                (name, next_order, ts, ts, self._new_uid(), dev_id),
             )
             next_order += 1
 
@@ -1123,8 +1287,8 @@ class VaultRepository:
         next_order = int(max_row[0]) + 1 if max_row and max_row[0] is not None else 0
         ts = now or self._now_iso()
         con.execute(
-            "INSERT INTO categories(name, sort_order, created_at, updated_at) VALUES(?,?,?,?)",
-            (clean, next_order, ts, ts),
+            "INSERT INTO categories(name, sort_order, created_at, updated_at, uid, device_id) VALUES(?,?,?,?,?,?)",
+            (clean, next_order, ts, ts, self._new_uid(), self._load_device_id()),
         )
         return True
 
@@ -1204,7 +1368,7 @@ class VaultRepository:
         normalized = self.normalize_privacy_mask_config(raw_cfg, strict=True)
         serialized = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
         self._ensure_mounted(key)
-        with self.connect() as con:
+        with self._internal_connect() as con:
             cur_raw = self.get_meta(con, "privacy_mask_config") or ""
             if cur_raw != serialized:
                 self.set_meta(con, "privacy_mask_config", serialized)
@@ -1382,6 +1546,52 @@ class VaultRepository:
             self._mem_con = mem_con
             self._key = key
             self._header_meta = public_header
+            self._schema_ready = True
+            self._cached_is_encrypted = True
+            self._cached_auto_lock = None
+            self._batch_depth = 0
+            self._batch_dirty = False
+
+    def _resolve_or_create_identity_con(
+        self, con: sqlite3.Connection, kind: str, val: str, today: str, now: str,
+        label: str = "", ownership: str = "self", cache: dict | None = None,
+    ) -> tuple[int, str]:
+        """按 (kind, lower(value)) 查重或新建身份，返回 (identity_id, identity_uid)。"""
+        ckey = (kind, val.lower())
+        if cache is not None and ckey in cache:
+            return cache[ckey]
+        row = con.execute(
+            "SELECT id, uid FROM identities WHERE kind=? AND lower(value)=lower(?)",
+            (kind, val),
+        ).fetchone()
+        if row:
+            iid, iuid = int(row["id"]), str(row["uid"] or "")
+            if not iuid:
+                iuid = self._new_uid()
+                con.execute("UPDATE identities SET uid=? WHERE id=?", (iuid, iid))
+        else:
+            iuid = self._new_uid()
+            own = ownership if ownership in ("self", "other") else "self"
+            iid = int(con.execute(
+                "INSERT INTO identities(kind,value,label,ownership,created_at,updated_at,uid,device_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (kind, val, label, own, today, now, iuid, self._load_device_id()),
+            ).lastrowid)
+        if cache is not None:
+            cache[ckey] = (iid, iuid)
+        return iid, iuid
+
+    def _link_con(self, con: sqlite3.Connection, aid: int, iid: int,
+                  account_uid: str = "", identity_uid: str = "", relation: str = "bound",
+                  now: str | None = None) -> int:
+        ts = now or self._now_iso()
+        cur = con.execute(
+            "INSERT OR IGNORE INTO links(account_id,identity_id,relation,uid,account_uid,identity_uid,device_id,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (aid, iid, relation or "bound", self._new_uid(), account_uid or None, identity_uid or None,
+             self._load_device_id(), ts),
+        )
+        return cur.rowcount
 
     def commit_pending(self, key: bytes, pending_items: list[dict]) -> int:
         """把内存暂存的账号批量加密落库并自动查重/创建绑定身份。"""
@@ -1391,52 +1601,49 @@ class VaultRepository:
         count = 0
         today = self._today_iso()
         now = self._now_iso()
-        with self.connect() as con:
+        cipher = AESGCM(key)
+        dev_id = self._load_device_id()
+        with self._internal_connect() as con:
             self._materialize_categories_con(con, now)
+            ident_cache = {
+                (str(r["kind"]), _clean_str(r["value"]).lower()): (int(r["id"]), str(r["uid"] or ""))
+                for r in con.execute("SELECT id, kind, value, uid FROM identities")
+            }
             for item in pending_items:
-                pw_enc = encrypt(key, item["password"]) if isinstance(item.get("password"), str) and item["password"] else None
+                pw_raw = item.get("password")
+                pw_enc = encrypt(key, pw_raw, cipher=cipher) if isinstance(pw_raw, str) and pw_raw else None
                 cat = self._normalize_category_input(item.get("category"))
                 if cat:
                     self._ensure_category_exists_con(con, cat, now)
-                cur = con.execute(
-                    "INSERT INTO accounts(platform,username,url,category,note,password_enc,created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
+                auid = self._new_uid()
+                platform = _clean_str(item.get("platform"))
+                username = _clean_str(item.get("username"))
+                aid = int(con.execute(
+                    "INSERT INTO accounts(platform,username,url,category,note,password_enc,created_at,updated_at,uid,device_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (
-                        item.get("platform", ""),
-                        item.get("username", ""),
-                        item.get("url", ""),
+                        platform,
+                        username,
+                        _clean_str(item.get("url")),
                         cat,
-                        item.get("note", ""),
+                        _clean_str(item.get("note")),
                         pw_enc,
-                        item.get("created_at") or today,
+                        _clean_str(item.get("created_at")) or today,
                         now,
+                        auid,
+                        dev_id,
                     ),
-                )
-                aid = cur.lastrowid
-                uname_lower = (item.get("username") or "").strip().lower()
-                is_host = is_native_email_account(item.get("platform", ""), uname_lower)
+                ).lastrowid)
+                uname_lower = username.lower()
+                is_host = is_native_email_account(platform, uname_lower)
                 for kind, val in (("phone", item.get("phone")), ("email", item.get("email"))):
-                    val = (val or "").strip()
-                    if not val:
+                    val = _clean_str(val)
+                    if not val or (kind == "email" and is_host and val.lower() == uname_lower):
                         continue
-                    if kind == "email" and is_host and val.lower() == uname_lower:
-                        continue
-                    row = con.execute(
-                        "SELECT id FROM identities WHERE kind=? AND lower(value)=lower(?)",
-                        (kind, val),
-                    ).fetchone()
-                    if row:
-                        iid = row["id"]
-                    else:
-                        iid = con.execute(
-                            "INSERT INTO identities(kind,value,ownership,created_at,updated_at) "
-                            "VALUES(?,?,?,?,?)",
-                            (kind, val, "self", today, now),
-                        ).lastrowid
-                    con.execute(
-                        "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
-                        (aid, iid, "bound"),
+                    iid, iuid = self._resolve_or_create_identity_con(
+                        con, kind, val, today, now, cache=ident_cache,
                     )
+                    self._link_con(con, aid, iid, auid, iuid, "bound", now=now)
                 count += 1
             if count > 0:
                 self._bump_revision_con(con)
@@ -1446,25 +1653,26 @@ class VaultRepository:
         """新增或编辑账号，并在同一事务中同步密码历史、TOTP、自定义字段及身份绑定。"""
         self._ensure_mounted(key)
         aid = body.get("id")
-        platform = (body.get("platform") or "").strip()
+        platform = _clean_str(body.get("platform"))
         if not platform:
             raise ValueError("平台名不能为空")
 
-        username = (body.get("username") or "").strip()
-        url = (body.get("url") or "").strip()
+        username = _clean_str(body.get("username"))
+        url = _clean_str(body.get("url"))
         category = self._normalize_category_input(body.get("category"))
-        note = (body.get("note") or "").strip()
+        note = _clean_str(body.get("note"))
         today = self._today_iso()
         now = self._now_iso()
+        cipher = AESGCM(key)
+        dev_id = self._load_device_id()
 
-        # 提前校验 TOTP 与自定义字段，避免写入半截出错
         totp_supplied = "totp_secret" in body
         totp_enc = None
         if totp_supplied:
-            raw_totp = (body.get("totp_secret") or "").strip()
+            raw_totp = _clean_str(body.get("totp_secret"))
             if raw_totp:
                 parse_totp_secret(raw_totp)
-                totp_enc = encrypt(key, raw_totp)
+                totp_enc = encrypt(key, raw_totp, cipher=cipher)
 
         cf_supplied = "custom_fields" in body
         cleaned_cf = []
@@ -1475,18 +1683,11 @@ class VaultRepository:
             for item in raw_cf:
                 if not isinstance(item, dict):
                     continue
-                lbl = str(item.get("label") or "").strip()
-                val = str(item.get("value") or "").strip()
-                # 防止普通自定义字段误占或伪造备用验证码保留名
-                if lbl == RECOVERY_CODES_FIELD_LABEL:
+                lbl = _clean_str(item.get("label"))
+                val = _clean_str(item.get("value"))
+                if lbl == RECOVERY_CODES_FIELD_LABEL or (not lbl and not val):
                     continue
-                if not lbl and not val:
-                    continue
-                cleaned_cf.append({
-                    "label": lbl or "字段",
-                    "value": val,
-                    "secret": bool(item.get("secret")),
-                })
+                cleaned_cf.append({"label": lbl or "字段", "value": val, "secret": bool(item.get("secret"))})
 
         rc_supplied = "recovery_codes" in body
         cleaned_rc: list[str] = []
@@ -1503,66 +1704,69 @@ class VaultRepository:
 
         record_pw_hist = bool(body.get("record_password_history", True))
 
-        with self.connect() as con:
+        with self._internal_connect() as con:
             self._materialize_categories_con(con, now)
             if category:
                 self._ensure_category_exists_con(con, category, now)
             old_cf_enc = None
             if aid:
                 existing = con.execute(
-                    "SELECT id, password_enc, custom_fields_enc FROM accounts WHERE id=?", (aid,)
+                    "SELECT id, uid, password_enc, custom_fields_enc FROM accounts WHERE id=?", (aid,)
                 ).fetchone()
                 if not existing:
                     raise LookupError("账号不存在")
-                con.execute(
-                    "UPDATE accounts SET platform=?,username=?,url=?,category=?,note=?,updated_at=? WHERE id=?",
-                    (platform, username, url, category, note, now, aid),
-                )
+                auid = str(existing["uid"] or "") or self._new_uid()
+                if "pinned" in body:
+                    con.execute(
+                        "UPDATE accounts SET platform=?,username=?,url=?,category=?,note=?,pinned=?,updated_at=? WHERE id=?",
+                        (platform, username, url, category, note, 1 if body.get("pinned") else 0, now, aid),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE accounts SET platform=?,username=?,url=?,category=?,note=?,updated_at=? WHERE id=?",
+                        (platform, username, url, category, note, now, aid),
+                    )
                 old_enc = existing["password_enc"]
                 old_cf_enc = existing["custom_fields_enc"]
             else:
                 pinned = 1 if body.get("pinned") else 0
-                cur = con.execute(
-                    "INSERT INTO accounts(platform,username,url,category,note,password_enc,pinned,created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?)",
-                    (platform, username, url, category, note, None, pinned, today, now),
-                )
-                aid = cur.lastrowid
+                auid = self._new_uid()
+                aid = int(con.execute(
+                    "INSERT INTO accounts(platform,username,url,category,note,password_enc,pinned,created_at,updated_at,uid,device_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (platform, username, url, category, note, None, pinned, today, now, auid, dev_id),
+                ).lastrowid)
                 old_enc = None
-
-            if "pinned" in body and aid:
-                con.execute("UPDATE accounts SET pinned=? WHERE id=?", (1 if body.get("pinned") else 0, aid))
 
             if body.get("clear_password"):
                 if record_pw_hist:
-                    self._record_password_history(con, aid, old_enc)
+                    self._record_password_history(con, aid, old_enc, auid)
                 con.execute("UPDATE accounts SET password_enc=NULL, updated_at=? WHERE id=?", (now, aid))
             elif "password" in body and body.get("password") not in (None, "", "\u2022" * 8):
-                new_plain = str(body["password"])
+                new_plain = _raw_str(body["password"])
                 same_as_old = False
                 if old_enc:
                     try:
-                        same_as_old = decrypt(key, old_enc) == new_plain
+                        same_as_old = decrypt(key, old_enc, cipher=cipher) == new_plain
                     except Exception:
                         same_as_old = False
                 if not same_as_old:
                     if record_pw_hist:
-                        self._record_password_history(con, aid, old_enc)
+                        self._record_password_history(con, aid, old_enc, auid)
                     con.execute(
                         "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
-                        (encrypt(key, new_plain), now, aid),
+                        (encrypt(key, new_plain, cipher=cipher), now, aid),
                     )
 
             if totp_supplied:
                 con.execute("UPDATE accounts SET totp_enc=?, updated_at=? WHERE id=?", (totp_enc, now, aid))
             if cf_supplied or rc_supplied:
-                cur_normal, cur_rc = self._split_custom_fields_enc(key, old_cf_enc, ignore_errors=True)
+                cur_normal, cur_rc = self._split_custom_fields_enc(key, old_cf_enc, ignore_errors=True, cipher=cipher)
                 final_normal = cleaned_cf if cf_supplied else cur_normal
                 final_rc = cleaned_rc if rc_supplied else cur_rc
-                final_cf_enc = self._pack_custom_fields_enc(key, final_normal, final_rc)
+                final_cf_enc = self._pack_custom_fields_enc(key, final_normal, final_rc, cipher=cipher)
                 con.execute("UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?", (final_cf_enc, now, aid))
 
-            # 可选全量同步已有身份勾选
             if "identity_ids" in body and isinstance(body.get("identity_ids"), list):
                 wanted = []
                 for x in body["identity_ids"]:
@@ -1576,44 +1780,34 @@ class VaultRepository:
                 ]
                 for iid in set(current) - set(wanted):
                     con.execute("DELETE FROM links WHERE account_id=? AND identity_id=?", (aid, iid))
-                for iid in wanted:
-                    con.execute(
-                        "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
-                        (aid, iid, "bound"),
-                    )
+                if wanted:
+                    placeholders = ",".join("?" for _ in wanted)
+                    valid_iids = {
+                        int(r["id"]): str(r["uid"] or "")
+                        for r in con.execute(f"SELECT id, uid FROM identities WHERE id IN ({placeholders})", tuple(wanted))
+                    }
+                    for iid in wanted:
+                        if iid in valid_iids:
+                            self._link_con(con, aid, iid, auid, valid_iids[iid], "bound", now=now)
 
-            # 可选顺手新建并绑定身份（手机号 / 邮箱）
             if isinstance(body.get("new_identities"), list):
                 is_host = is_native_email_account(platform, username)
                 for item in body["new_identities"]:
                     if not isinstance(item, dict):
                         continue
-                    kind = (item.get("kind") or "email").strip()
-                    val = (item.get("value") or "").strip()
-                    if not val:
+                    kind = _clean_str(item.get("kind")) or "email"
+                    val = _clean_str(item.get("value"))
+                    if not val or (kind == "email" and is_host and val.lower() == username.lower()):
                         continue
-                    if kind == "email" and is_host and val.lower() == username.lower():
-                        continue
-                    row = con.execute(
-                        "SELECT id FROM identities WHERE kind=? AND lower(value)=lower(?)",
-                        (kind, val),
-                    ).fetchone()
-                    if row:
-                        iid = row["id"]
-                    else:
-                        iid = con.execute(
-                            "INSERT INTO identities(kind,value,ownership,created_at,updated_at) VALUES(?,?,?,?,?)",
-                            (kind, val, (item.get("ownership") or "self").strip(), today, now),
-                        ).lastrowid
-                    con.execute(
-                        "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
-                        (aid, iid, "bound"),
+                    iid, iuid = self._resolve_or_create_identity_con(
+                        con, kind, val, today, now, ownership=_clean_str(item.get("ownership")) or "self",
                     )
+                    self._link_con(con, aid, iid, auid, iuid, "bound", now=now)
             self._bump_revision_con(con)
         return int(aid)
 
     def pin_account(self, account_id: int, pinned: bool) -> bool:
-        with self.connect() as con:
+        with self._internal_connect() as con:
             cur = con.execute(
                 "UPDATE accounts SET pinned=? WHERE id=?",
                 (1 if pinned else 0, account_id),
@@ -1623,18 +1817,29 @@ class VaultRepository:
                 return True
             return False
 
-    def create_category(self, key: bytes, name: str, allow_existing: bool = False) -> str:
-        """新建分组（允许空分组持久化），保留并递增同步修订号。"""
-        clean = (name or "").strip() if isinstance(name, str) else ""
+    @staticmethod
+    def _validate_category_name(name, empty_msg: str = "分组名称不能为空") -> str:
+        clean = name.strip() if isinstance(name, str) else ""
         if not clean:
-            raise ValueError("分组名称不能为空")
+            raise ValueError(empty_msg)
         if len(clean) > 60:
             raise ValueError("分组名称不能超过 60 个字")
         if clean == "未分类":
             raise ValueError("「未分类」为系统默认分组名称")
+        return clean
+
+    @staticmethod
+    def _reindex_categories_con(con: sqlite3.Connection):
+        rows = con.execute("SELECT name FROM categories ORDER BY sort_order ASC, rowid ASC").fetchall()
+        for idx, r in enumerate(rows):
+            con.execute("UPDATE categories SET sort_order=? WHERE name=?", (idx, r["name"]))
+
+    def create_category(self, key: bytes, name: str, allow_existing: bool = False) -> str:
+        """新建分组（允许空分组持久化），保留并递增同步修订号。"""
+        clean = self._validate_category_name(name)
         self._ensure_mounted(key)
         now = self._now_iso()
-        with self.connect() as con:
+        with self._internal_connect() as con:
             self._materialize_categories_con(con, now)
             if con.execute("SELECT 1 FROM categories WHERE name=?", (clean,)).fetchone():
                 if not allow_existing:
@@ -1646,17 +1851,11 @@ class VaultRepository:
 
     def rename_category(self, key: bytes, old_name: str, new_name: str) -> dict:
         """重命名分组并同步更新组内全部账号分类（若新名已存在则自动合并）。"""
-        old_clean = (old_name or "").strip() if isinstance(old_name, str) else ""
-        new_clean = (new_name or "").strip() if isinstance(new_name, str) else ""
-        if not new_clean:
-            raise ValueError("新分组名称不能为空")
-        if len(new_clean) > 60:
-            raise ValueError("分组名称不能超过 60 个字")
-        if new_clean == "未分类":
-            raise ValueError("「未分类」为系统默认分组名称")
+        old_clean = old_name.strip() if isinstance(old_name, str) else ""
+        new_clean = self._validate_category_name(new_name, "新分组名称不能为空")
         self._ensure_mounted(key)
         now = self._now_iso()
-        with self.connect() as con:
+        with self._internal_connect() as con:
             self._materialize_categories_con(con, now)
             if old_clean in ("", "未分类"):
                 cur = con.execute(
@@ -1673,26 +1872,20 @@ class VaultRepository:
                 return {"name": new_clean, "updated_accounts": 0}
 
             old_in_cat = con.execute("SELECT 1 FROM categories WHERE name=?", (old_clean,)).fetchone()
-            old_in_acc = con.execute("SELECT 1 FROM accounts WHERE category=?", (old_clean,)).fetchone()
+            old_in_acc = con.execute("SELECT 1 FROM accounts WHERE TRIM(category)=?", (old_clean,)).fetchone()
             if not old_in_cat and not old_in_acc:
                 raise LookupError("原分组不存在")
 
-            target_exists = con.execute("SELECT 1 FROM categories WHERE name=?", (new_clean,)).fetchone()
-            if target_exists:
+            if con.execute("SELECT 1 FROM categories WHERE name=?", (new_clean,)).fetchone():
                 con.execute("DELETE FROM categories WHERE name=?", (old_clean,))
-                rows = con.execute("SELECT name FROM categories ORDER BY sort_order ASC, rowid ASC").fetchall()
-                for idx, r in enumerate(rows):
-                    con.execute("UPDATE categories SET sort_order=? WHERE name=?", (idx, r["name"]))
+                self._reindex_categories_con(con)
             elif old_in_cat:
-                con.execute(
-                    "UPDATE categories SET name=?, updated_at=? WHERE name=?",
-                    (new_clean, now, old_clean),
-                )
+                con.execute("UPDATE categories SET name=?, updated_at=? WHERE name=?", (new_clean, now, old_clean))
             else:
                 self._ensure_category_exists_con(con, new_clean, now)
 
             cur = con.execute(
-                "UPDATE accounts SET category=?, updated_at=? WHERE category=?",
+                "UPDATE accounts SET category=?, updated_at=? WHERE TRIM(category)=?",
                 (new_clean, now, old_clean),
             )
             self._bump_revision_con(con)
@@ -1700,23 +1893,21 @@ class VaultRepository:
 
     def delete_category(self, key: bytes, name: str) -> dict:
         """删除分组：仅移除分组并将原组内账号归回「未分类」，绝不删除任何账号本身。"""
-        clean = (name or "").strip() if isinstance(name, str) else ""
+        clean = name.strip() if isinstance(name, str) else ""
         if not clean or clean == "未分类":
             raise ValueError("「未分类」是默认兜底分组，不能删除")
         self._ensure_mounted(key)
         now = self._now_iso()
-        with self.connect() as con:
+        with self._internal_connect() as con:
             self._materialize_categories_con(con, now)
             del_cnt = con.execute("DELETE FROM categories WHERE name=?", (clean,)).rowcount
             acc_cur = con.execute(
-                "UPDATE accounts SET category='', updated_at=? WHERE category=?",
+                "UPDATE accounts SET category='', updated_at=? WHERE TRIM(category)=?",
                 (now, clean),
             )
             if del_cnt == 0 and acc_cur.rowcount == 0:
                 raise LookupError("分组不存在")
-            rows = con.execute("SELECT name FROM categories ORDER BY sort_order ASC, rowid ASC").fetchall()
-            for idx, r in enumerate(rows):
-                con.execute("UPDATE categories SET sort_order=? WHERE name=?", (idx, r["name"]))
+            self._reindex_categories_con(con)
             self._bump_revision_con(con)
             return {"deleted": clean, "moved_to_uncategorized": acc_cur.rowcount}
 
@@ -1749,7 +1940,8 @@ class VaultRepository:
 
         self._ensure_mounted(key)
         now = self._now_iso()
-        with self.connect() as con:
+        dev_id = self._load_device_id()
+        with self._internal_connect() as con:
             self._materialize_categories_con(con, now)
             cur_names = [
                 str(r["name"])
@@ -1757,10 +1949,7 @@ class VaultRepository:
             ]
             cur_set = set(cur_names)
             cur_uncat = self.get_meta(con, "cat_uncat_index")
-            final_order = list(cleaned)
-            for cname in cur_names:
-                if cname not in seen:
-                    final_order.append(cname)
+            final_order = list(cleaned) + [cname for cname in cur_names if cname not in seen]
             if new_uncat_str is None:
                 new_uncat_str = cur_uncat
 
@@ -1773,8 +1962,8 @@ class VaultRepository:
                         )
                     else:
                         con.execute(
-                            "INSERT INTO categories(name, sort_order, created_at, updated_at) VALUES(?,?,?,?)",
-                            (cname, idx, now, now),
+                            "INSERT INTO categories(name, sort_order, created_at, updated_at, uid, device_id) VALUES(?,?,?,?,?,?)",
+                            (cname, idx, now, now, self._new_uid(), dev_id),
                         )
                 if new_uncat_str is not None:
                     self.set_meta(con, "cat_uncat_index", new_uncat_str)
@@ -1800,7 +1989,7 @@ class VaultRepository:
         if not ids:
             raise ValueError("请先选择至少一个账号")
 
-        raw_cat = (category or "").strip() if isinstance(category, str) else (str(category).strip() if category is not None else "")
+        raw_cat = _clean_str(category)
         if len(raw_cat) > 60:
             raise ValueError("分组名称不能超过 60 个字")
         cat = self._normalize_category_input(raw_cat)
@@ -1808,7 +1997,7 @@ class VaultRepository:
         self._ensure_mounted(key)
         now = self._now_iso()
         placeholders = ",".join("?" for _ in ids)
-        with self.connect() as con:
+        with self._internal_connect() as con:
             matched_cnt = con.execute(
                 f"SELECT COUNT(*) FROM accounts WHERE id IN ({placeholders})",
                 tuple(ids),
@@ -1846,22 +2035,22 @@ class VaultRepository:
 
     def save_identity(self, body: dict) -> int:
         iid = body.get("id")
-        kind = (body.get("kind") or "email").strip()
+        kind = _clean_str(body.get("kind")) or "email"
         if kind not in ("email", "phone", "other"):
             kind = "other"
-        value = (body.get("value") or "").strip()
+        value = _clean_str(body.get("value"))
         if not value:
             raise ValueError("邮箱/号码不能为空")
-        label = (body.get("label") or "").strip()
-        ownership = (body.get("ownership") or "self").strip()
+        label = _clean_str(body.get("label"))
+        ownership = _clean_str(body.get("ownership")) or "self"
         if ownership not in ("self", "other"):
             ownership = "self"
-        owner_note = (body.get("owner_note") or "").strip()
-        note = (body.get("note") or "").strip()
+        owner_note = _clean_str(body.get("owner_note"))
+        note = _clean_str(body.get("note"))
         now = self._now_iso()
         today = self._today_iso()
 
-        with self.connect() as con:
+        with self._internal_connect() as con:
             if iid:
                 con.execute(
                     "UPDATE identities SET kind=?,value=?,label=?,ownership=?,owner_note=?,note=?,updated_at=? WHERE id=?",
@@ -1869,9 +2058,9 @@ class VaultRepository:
                 )
             else:
                 cur = con.execute(
-                    "INSERT INTO identities(kind,value,label,ownership,owner_note,note,created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
-                    (kind, value, label, ownership, owner_note, note, today, now),
+                    "INSERT INTO identities(kind,value,label,ownership,owner_note,note,created_at,updated_at,uid,device_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (kind, value, label, ownership, owner_note, note, today, now, self._new_uid(), self._load_device_id()),
                 )
                 iid = cur.lastrowid
             self._bump_revision_con(con)
@@ -1953,37 +2142,33 @@ class VaultRepository:
             raise ValueError("附件数据已损坏")
         return AESGCM(key).decrypt(raw[:12], raw[12:], self._ATTACH_AAD)
 
-    def _rekey_enc_fields(self, node, old_key: bytes, new_key: bytes) -> bool:
-        """把快照 JSON 里所有 *_enc 字段换成新钥匙的密文；返回是否真的改过。
-
-        用于换主密码时同步重封回收站里的快照：快照是整行备份，里面嵌着密码/2FA/
-        2FA／自定义字段的字段级密文，不跟着换就会变成解不开的废数据。
-        任一字段解不开就直接把异常抛给上层——不能局部成功、局部跳过。
-        """
+    def _rekey_enc_fields(self, node, old_key: bytes, new_key: bytes,
+                          old_cipher: AESGCM | None = None, new_cipher: AESGCM | None = None) -> bool:
+        """把快照 JSON 里所有 *_enc 字段换成新钥匙的密文；返回是否真的改过。"""
         changed = False
         if isinstance(node, dict):
             for k, v in list(node.items()):
                 if isinstance(v, str) and k.endswith("_enc") and v:
-                    node[k] = encrypt(new_key, decrypt(old_key, v))
+                    node[k] = encrypt(new_key, decrypt(old_key, v, cipher=old_cipher), cipher=new_cipher)
                     changed = True
                 elif isinstance(v, (dict, list)):
-                    changed = self._rekey_enc_fields(v, old_key, new_key) or changed
+                    changed = self._rekey_enc_fields(v, old_key, new_key, old_cipher, new_cipher) or changed
         elif isinstance(node, list):
             for item in node:
-                changed = self._rekey_enc_fields(item, old_key, new_key) or changed
+                changed = self._rekey_enc_fields(item, old_key, new_key, old_cipher, new_cipher) or changed
         return changed
 
     def add_attachment(self, key: bytes, account_id: int, name: str, mime: str, data: bytes) -> dict:
         """新增一个加密附件；超限直接报人话，不做静默截断。"""
         self._ensure_mounted(key)
-        label = (name or "").strip()
+        label = _clean_str(name)[:255]
         if not label:
             raise ValueError("附件名不能为空")
         if not data:
             raise ValueError("附件是空的")
         if len(data) > self.ATTACH_MAX_BYTES:
             raise ValueError(f"单个附件不能超过 {self.ATTACH_MAX_BYTES // (1024 * 1024)} MB")
-        with self.connect() as con:
+        with self._internal_connect() as con:
             acc = con.execute("SELECT uid FROM accounts WHERE id=?", (account_id,)).fetchone()
             if acc is None:
                 raise ValueError("账号不存在")
@@ -2000,7 +2185,7 @@ class VaultRepository:
             cur = con.execute(
                 "INSERT INTO attachments(account_id, account_uid, name, mime, size, data_enc, created_at) "
                 "VALUES(?,?,?,?,?,?,?)",
-                (account_id, acc["uid"], label, (mime or "").strip(), len(data),
+                (account_id, acc["uid"], label, _clean_str(mime)[:128], len(data),
                  self._seal_bytes(key, data), self._now_iso()),
             )
             new_id = int(cur.lastrowid)
@@ -2033,7 +2218,7 @@ class VaultRepository:
         }
 
     def delete_attachment(self, attachment_id: int) -> bool:
-        with self.connect() as con:
+        with self._internal_connect() as con:
             count = con.execute("DELETE FROM attachments WHERE id=?", (attachment_id,)).rowcount
             if count:
                 self._bump_revision_con(con)
@@ -2041,7 +2226,7 @@ class VaultRepository:
 
     def delete_account(self, account_id: int):
         """删除账号：先把整条快照放进回收站，再做原来的真删。"""
-        with self.connect() as con:
+        with self._internal_connect() as con:
             snapshot = self._snapshot_account_con(con, account_id)
             if snapshot is None:
                 return
@@ -2053,8 +2238,6 @@ class VaultRepository:
             )
             c1 = con.execute("DELETE FROM password_history WHERE account_id=?", (account_id,)).rowcount
             c2 = con.execute("DELETE FROM links WHERE account_id=?", (account_id,)).rowcount
-            # 附件不进回收站：一个账号最多 2MB×10，背进快照会让回收站失控，
-            # 删除确认框里会明确告知「附件一起删」。
             con.execute("DELETE FROM attachments WHERE account_id=?", (account_id,))
             c3 = con.execute("DELETE FROM accounts WHERE id=?", (account_id,)).rowcount
             if c1 or c2 or c3:
@@ -2069,128 +2252,76 @@ class VaultRepository:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def restore_trash(self, trash_id: int) -> dict:
-        """把一条回收站记录恢复成正式条目。
+    def _restore_entity_con(self, con: sqlite3.Connection, entity: str, payload: dict) -> dict:
+        is_acc = entity == "account"
+        table = "accounts" if is_acc else "identities"
+        rec = dict(payload.get(entity) or {})
+        if not rec:
+            raise ValueError("这条快照已损坏，无法恢复")
+        uid = str(rec.get("uid") or "")
+        if uid and con.execute(f"SELECT 1 FROM {table} WHERE uid=?", (uid,)).fetchone():
+            raise ValueError("这个账号已经恢复过，或已在另一端重建，不用再恢复" if is_acc else "这个身份已经恢复过，不用再恢复")
+        if not uid:
+            uid = self._new_uid()
+            rec["uid"] = uid
+        valid_cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        now = self._now_iso()
+        if "updated_at" in valid_cols:
+            rec["updated_at"] = now
+        if "device_id" in valid_cols and not rec.get("device_id"):
+            rec["device_id"] = self._load_device_id()
+        cols = [k for k in rec.keys() if k != "id" and k in valid_cols]
+        new_id = int(con.execute(
+            f"INSERT INTO {table}({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
+            tuple(rec.get(k) for k in cols),
+        ).lastrowid)
 
-        能恢复多少算多少：身份节点可能已经被单独删掉，那一部分绑定就跳过；
-        原 uid 已存在（另一端已经恢复或重建过）时直接拒绝，不让同一账号变成两份。
-        """
-        with self.connect() as con:
+        if is_acc:
+            cat = self._normalize_category_input(rec.get("category"))
+            if cat:
+                self._ensure_category_exists_con(con, cat, now)
+            for item in payload.get("history") or []:
+                con.execute(
+                    "INSERT INTO password_history(account_id, account_uid, password_enc, changed_at, uid) "
+                    "VALUES(?,?,?,?,?)",
+                    (new_id, uid, item.get("password_enc"), item.get("changed_at"), self._new_uid()),
+                )
+
+        peer_table = "identities" if is_acc else "accounts"
+        peer_uid_key = "identity_uid" if is_acc else "account_uid"
+        relinked = 0
+        for link in payload.get("links") or []:
+            peer_uid = str(link.get(peer_uid_key) or "")
+            if not peer_uid:
+                continue
+            peer = con.execute(f"SELECT id FROM {peer_table} WHERE uid=?", (peer_uid,)).fetchone()
+            if peer is None:
+                continue
+            aid = new_id if is_acc else int(peer["id"])
+            iid = int(peer["id"]) if is_acc else new_id
+            auid = uid if is_acc else peer_uid
+            iuid = peer_uid if is_acc else uid
+            self._link_con(con, aid, iid, auid, iuid, link.get("relation") or "bound", now=now)
+            relinked += 1
+        return {"entity": entity, "id": new_id, "links": relinked}
+
+    def restore_trash(self, trash_id: int) -> dict:
+        """把一条回收站记录恢复成正式条目。"""
+        with self._internal_connect() as con:
             row = con.execute("SELECT * FROM trash WHERE id=?", (trash_id,)).fetchone()
             if row is None:
                 raise ValueError("回收站里没有这条记录")
             entity = row["entity"]
-            payload = json.loads(row["payload"])
-            if entity == "account":
-                acc = dict(payload.get("account") or {})
-                if not acc:
-                    raise ValueError("这条快照已损坏，无法恢复")
-                uid = str(acc.get("uid") or "")
-                if uid and con.execute("SELECT 1 FROM accounts WHERE uid=?", (uid,)).fetchone():
-                    raise ValueError("这个账号已经恢复过，或已在另一端重建，不用再恢复")
-                # 老库快照可能没有 uid：先补齐再插，后面的密码历史与绑定才能挂到同一个 uid 上
-                if not uid:
-                    uid = self._new_uid()
-                    acc["uid"] = uid
-                # 快照是历史版本写的，列可能已经变了，按当前表结构过滤，不让旧快照直接报错
-                valid_cols = {r[1] for r in con.execute("PRAGMA table_info(accounts)")}
-                if "updated_at" in valid_cols:
-                    acc["updated_at"] = self._now_iso()   # 恢复等于一次写入，时间要刷新
-                cols = [k for k in acc.keys() if k != "id" and k in valid_cols]
-                placeholders = ",".join("?" for _ in cols)
-                cur = con.execute(
-                    f"INSERT INTO accounts({','.join(cols)}) VALUES({placeholders})",
-                    tuple(acc.get(k) for k in cols),
-                )
-                new_id = int(cur.lastrowid)
-                for item in payload.get("history") or []:
-                    con.execute(
-                        "INSERT INTO password_history(account_id, account_uid, password_enc, changed_at) "
-                        "VALUES(?,?,?,?)",
-                        (new_id, uid or None, item.get("password_enc"), item.get("changed_at")),
-                    )
-                link_cols = {r[1] for r in con.execute("PRAGMA table_info(links)")}
-                relinked = 0
-                for link in payload.get("links") or []:
-                    identity_uid = str(link.get("identity_uid") or "")
-                    if not identity_uid:
-                        continue
-                    ident = con.execute(
-                        "SELECT id FROM identities WHERE uid=?", (identity_uid,)
-                    ).fetchone()
-                    if ident is None:
-                        continue
-                    # 跨端外键列一并写回：否则这条绑定再次被删除时快照会丢身份引用
-                    sql_cols = ["account_id", "identity_id", "relation"]
-                    values = [new_id, ident["id"], link.get("relation") or "bound"]
-                    if "account_uid" in link_cols:
-                        sql_cols.append("account_uid")
-                        values.append(uid)
-                    if "identity_uid" in link_cols:
-                        sql_cols.append("identity_uid")
-                        values.append(identity_uid)
-                    con.execute(
-                        f"INSERT OR IGNORE INTO links({','.join(sql_cols)}) "
-                        f"VALUES({','.join('?' for _ in sql_cols)})",
-                        tuple(values),
-                    )
-                    relinked += 1
-                con.execute("DELETE FROM trash WHERE id=?", (trash_id,))
-                self._bump_revision_con(con)
-                return {"entity": "account", "id": new_id, "links": relinked}
-            if entity == "identity":
-                ident_raw = dict(payload.get("identity") or {})
-                if not ident_raw:
-                    raise ValueError("这条快照已损坏，无法恢复")
-                uid = str(ident_raw.get("uid") or "")
-                if uid and con.execute("SELECT 1 FROM identities WHERE uid=?", (uid,)).fetchone():
-                    raise ValueError("这个身份已经恢复过，不用再恢复")
-                if not uid:
-                    uid = self._new_uid()
-                    ident_raw["uid"] = uid
-                valid_cols = {r[1] for r in con.execute("PRAGMA table_info(identities)")}
-                if "updated_at" in valid_cols:
-                    ident_raw["updated_at"] = self._now_iso()
-                cols = [k for k in ident_raw.keys() if k != "id" and k in valid_cols]
-                placeholders = ",".join("?" for _ in cols)
-                cur = con.execute(
-                    f"INSERT INTO identities({','.join(cols)}) VALUES({placeholders})",
-                    tuple(ident_raw.get(k) for k in cols),
-                )
-                new_id = int(cur.lastrowid)
-                link_cols = {r[1] for r in con.execute("PRAGMA table_info(links)")}
-                relinked = 0
-                for link in payload.get("links") or []:
-                    account_uid = str(link.get("account_uid") or "")
-                    if not account_uid:
-                        continue
-                    acc = con.execute(
-                        "SELECT id FROM accounts WHERE uid=?", (account_uid,)
-                    ).fetchone()
-                    if acc is None:
-                        continue
-                    sql_cols = ["account_id", "identity_id", "relation"]
-                    values = [acc["id"], new_id, link.get("relation") or "bound"]
-                    if "account_uid" in link_cols:
-                        sql_cols.append("account_uid")
-                        values.append(account_uid)
-                    if "identity_uid" in link_cols:
-                        sql_cols.append("identity_uid")
-                        values.append(uid)
-                    con.execute(
-                        f"INSERT OR IGNORE INTO links({','.join(sql_cols)}) "
-                        f"VALUES({','.join('?' for _ in sql_cols)})",
-                        tuple(values),
-                    )
-                    relinked += 1
-                con.execute("DELETE FROM trash WHERE id=?", (trash_id,))
-                self._bump_revision_con(con)
-                return {"entity": "identity", "id": new_id, "links": relinked}
-            raise ValueError("未知的回收站类型")
+            if entity not in ("account", "identity"):
+                raise ValueError("未知的回收站类型")
+            res = self._restore_entity_con(con, entity, json.loads(row["payload"]))
+            con.execute("DELETE FROM trash WHERE id=?", (trash_id,))
+            self._bump_revision_con(con)
+            return res
 
     def purge_trash(self, trash_id: int | None = None) -> int:
         """彻底删除回收站里的条目；传 None 则清空。回收站不参与同步，所以不动 revision。"""
-        with self.connect() as con:
+        with self._internal_connect() as con:
             if trash_id is None:
                 count = con.execute("DELETE FROM trash").rowcount
             else:
@@ -2199,7 +2330,7 @@ class VaultRepository:
 
     def delete_identity(self, identity_id: int):
         """删除身份：同样先快照进回收站，再真删。"""
-        with self.connect() as con:
+        with self._internal_connect() as con:
             snapshot = self._snapshot_identity_con(con, identity_id)
             if snapshot is None:
                 return
@@ -2216,29 +2347,30 @@ class VaultRepository:
         self._best_effort_wal_truncate()
 
     def rollback_password_history(self, account_id: int, history_id: int) -> dict:
-        """把某条历史密码退回成当前密码。
-
-        回滚前先把当前密码写进历史，所以这一步本身也可逆；目标那条历史用完即删，
-        避免同一串密码在列表里同时出现两份。
-        """
-        with self.connect() as con:
+        """把某条历史密码退回成当前密码。"""
+        with self._internal_connect() as con:
             row = con.execute(
                 "SELECT id, password_enc FROM password_history WHERE id=? AND account_id=?",
                 (history_id, account_id),
             ).fetchone()
             if row is None:
                 raise ValueError("找不到这条历史记录")
+            if self._key is not None:
+                try:
+                    entry = decode_history_entry(decrypt(self._key, row["password_enc"]))
+                    if entry["kind"] != "password":
+                        raise ValueError("只能回滚密码历史记录")
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
             acc = con.execute("SELECT uid, password_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
             if acc is None:
                 raise ValueError("账号不存在")
             current = acc["password_enc"]
             now = self._now_iso()
             if current:
-                con.execute(
-                    "INSERT INTO password_history(account_id, account_uid, password_enc, changed_at) "
-                    "VALUES(?,?,?,?)",
-                    (account_id, acc["uid"], current, now),
-                )
+                self._record_password_history(con, account_id, current, str(acc["uid"] or ""))
             con.execute(
                 "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
                 (row["password_enc"], now, account_id),
@@ -2249,16 +2381,16 @@ class VaultRepository:
         return {"account_id": account_id}
 
     def link(self, account_id: int, identity_id: int, relation: str = "bound"):
-        with self.connect() as con:
-            cur = con.execute(
-                "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
-                (account_id, identity_id, relation or "bound"),
-            )
-            if cur.rowcount > 0:
+        with self._internal_connect() as con:
+            acc = con.execute("SELECT uid FROM accounts WHERE id=?", (account_id,)).fetchone()
+            ident = con.execute("SELECT uid FROM identities WHERE id=?", (identity_id,)).fetchone()
+            if not acc or not ident:
+                return
+            if self._link_con(con, account_id, identity_id, str(acc["uid"] or ""), str(ident["uid"] or ""), relation) > 0:
                 self._bump_revision_con(con)
 
     def unlink(self, account_id: int, identity_id: int):
-        with self.connect() as con:
+        with self._internal_connect() as con:
             cur = con.execute("DELETE FROM links WHERE account_id=? AND identity_id=?", (account_id, identity_id))
             if cur.rowcount > 0:
                 self._bump_revision_con(con)
@@ -2295,6 +2427,8 @@ class VaultRepository:
                 "FROM accounts WHERE totp_enc IS NOT NULL AND totp_enc != '' "
                 "ORDER BY COALESCE(pinned, 0) DESC, platform COLLATE NOCASE"
             ).fetchall()
+        cipher = AESGCM(key)
+        now = time.time()
         items: list[dict] = []
         for r in rows:
             base = {
@@ -2306,9 +2440,9 @@ class VaultRepository:
                 "pinned": bool(r["pinned"]),
             }
             try:
-                secret = decrypt(key, r["totp_enc"])
+                secret = decrypt(key, r["totp_enc"], cipher=cipher)
                 meta = parse_totp_secret(secret)
-                res = generate_totp(secret)
+                res = generate_totp_from_meta(meta, now=now)
             except Exception:
                 base["error"] = "密钥无法解析"
                 items.append(base)
@@ -2328,13 +2462,14 @@ class VaultRepository:
 
     @staticmethod
     def _split_custom_fields_enc(
-        key: bytes, cf_enc: str | None, ignore_errors: bool = False
+        key: bytes, cf_enc: str | None, ignore_errors: bool = False,
+        cipher: AESGCM | None = None,
     ) -> tuple[list[dict], list[str]]:
         """将 accounts.custom_fields_enc 拆分为 (普通自定义字段列表, 备用验证码列表)。"""
         if not cf_enc:
             return [], []
         try:
-            plain = decrypt(key, cf_enc)
+            plain = decrypt(key, cf_enc, cipher=cipher)
             data = json.loads(plain)
         except Exception:
             if ignore_errors:
@@ -2347,7 +2482,7 @@ class VaultRepository:
         for item in data:
             if not isinstance(item, dict):
                 continue
-            lbl = str(item.get("label") or "").strip()
+            lbl = _clean_str(item.get("label"))
             if lbl == RECOVERY_CODES_FIELD_LABEL:
                 try:
                     arr = json.loads(str(item.get("value") or "[]"))
@@ -2360,12 +2495,13 @@ class VaultRepository:
 
     @staticmethod
     def _pack_custom_fields_enc(
-        key: bytes, normal_fields: list[dict], recovery_codes: list[str]
+        key: bytes, normal_fields: list[dict], recovery_codes: list[str],
+        cipher: AESGCM | None = None,
     ) -> str | None:
         """将普通自定义字段与备用验证码打包加密回 custom_fields_enc 单个 JSON 数组列。"""
         items: list[dict] = [
             f for f in (normal_fields or [])
-            if isinstance(f, dict) and str(f.get("label") or "").strip() != RECOVERY_CODES_FIELD_LABEL
+            if isinstance(f, dict) and _clean_str(f.get("label")) != RECOVERY_CODES_FIELD_LABEL
         ]
         cleaned_rc = normalize_recovery_codes_list(recovery_codes)
         if cleaned_rc:
@@ -2376,38 +2512,35 @@ class VaultRepository:
             })
         if not items:
             return None
-        return encrypt(key, json.dumps(items, ensure_ascii=False))
+        return encrypt(key, json.dumps(items, ensure_ascii=False), cipher=cipher)
 
-    def get_custom_fields(self, key: bytes, account_id: int) -> list[dict] | None:
+    def _get_cf_part(self, key: bytes, account_id: int, part_idx: int):
         self._ensure_mounted(key)
         with self.connect() as con:
             row = con.execute("SELECT custom_fields_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
         if not row:
             return None
-        normal, _ = self._split_custom_fields_enc(key, row["custom_fields_enc"], ignore_errors=False)
-        return normal
+        return self._split_custom_fields_enc(key, row["custom_fields_enc"], ignore_errors=False)[part_idx]
+
+    def get_custom_fields(self, key: bytes, account_id: int) -> list[dict] | None:
+        return self._get_cf_part(key, account_id, 0)
 
     def get_recovery_codes(self, key: bytes, account_id: int) -> list[str] | None:
         """读取指定账号的 2FA 备用验证码列表；账号不存在返回 None。"""
-        self._ensure_mounted(key)
-        with self.connect() as con:
-            row = con.execute("SELECT custom_fields_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
-        if not row:
-            return None
-        _, recovery = self._split_custom_fields_enc(key, row["custom_fields_enc"], ignore_errors=False)
-        return recovery
+        return self._get_cf_part(key, account_id, 1)
 
     def save_recovery_codes(self, key: bytes, account_id: int, codes: list[str]) -> list[str]:
         """更新账号的备用验证码列表（保留原有普通自定义字段，密文写回并推进修订号）。"""
         self._ensure_mounted(key)
         cleaned = normalize_recovery_codes_list(codes)
         now = self._now_iso()
-        with self.connect() as con:
+        cipher = AESGCM(key)
+        with self._internal_connect() as con:
             row = con.execute("SELECT id, custom_fields_enc FROM accounts WHERE id=?", (account_id,)).fetchone()
             if not row:
                 raise LookupError("账号不存在")
-            normal, _ = self._split_custom_fields_enc(key, row["custom_fields_enc"], ignore_errors=True)
-            cf_enc = self._pack_custom_fields_enc(key, normal, cleaned)
+            normal, _ = self._split_custom_fields_enc(key, row["custom_fields_enc"], ignore_errors=True, cipher=cipher)
+            cf_enc = self._pack_custom_fields_enc(key, normal, cleaned, cipher=cipher)
             con.execute(
                 "UPDATE accounts SET custom_fields_enc=?, updated_at=? WHERE id=?",
                 (cf_enc, now, account_id),
@@ -2425,10 +2558,11 @@ class VaultRepository:
                 "SELECT id, password_enc, changed_at FROM password_history WHERE account_id=? ORDER BY id DESC",
                 (account_id,),
             ).fetchall()
+        cipher = AESGCM(key)
         items = []
         for r in rows:
             try:
-                plain = decrypt(key, r["password_enc"])
+                plain = decrypt(key, r["password_enc"], cipher=cipher)
                 entry = decode_history_entry(plain)
             except Exception:
                 entry = {"kind": "password", "value": "", "label": ""}
@@ -2436,7 +2570,6 @@ class VaultRepository:
                 "id": r["id"],
                 "kind": entry["kind"],
                 "value": entry["value"],
-                # password 字段保持等于 value，向后兼容旧测试/旧调用方
                 "password": entry["value"],
                 "label": entry["label"],
                 "changed_at": r["changed_at"],
@@ -2451,19 +2584,21 @@ class VaultRepository:
         except (TypeError, ValueError) as exc:
             raise ValueError("缺少有效账号 id") from exc
 
-        kind = str(body.get("kind") or "").strip().lower()
+        kind = _clean_str(body.get("kind")).lower()
         if kind not in ("password", "email", "phone"):
             raise ValueError("不支持的更新类型（仅支持 password / email / phone）")
         save_old = bool(body.get("save_old_to_history", True))
         today = self._today_iso()
         now = self._now_iso()
+        cipher = AESGCM(key)
 
-        with self.connect() as con:
+        with self._internal_connect() as con:
             acc = con.execute(
-                "SELECT id, platform, username, password_enc FROM accounts WHERE id=?", (aid,)
+                "SELECT id, uid, platform, username, password_enc FROM accounts WHERE id=?", (aid,)
             ).fetchone()
             if not acc:
                 raise LookupError("账号不存在")
+            auid = str(acc["uid"] or "")
 
             if kind == "password":
                 new_pw = body.get("new_password")
@@ -2472,7 +2607,7 @@ class VaultRepository:
                 old_enc = acc["password_enc"]
                 if old_enc:
                     try:
-                        if decrypt(key, old_enc) == new_pw:
+                        if decrypt(key, old_enc, cipher=cipher) == new_pw:
                             raise ValueError("新密码与当前密码一致")
                     except ValueError:
                         raise
@@ -2480,11 +2615,11 @@ class VaultRepository:
                         pass
                 archived = False
                 if save_old and old_enc:
-                    self._record_password_history(con, aid, old_enc)
+                    self._record_password_history(con, aid, old_enc, auid)
                     archived = True
                 con.execute(
                     "UPDATE accounts SET password_enc=?, updated_at=? WHERE id=?",
-                    (encrypt(key, new_pw), now, aid),
+                    (encrypt(key, new_pw, cipher=cipher), now, aid),
                 )
                 self._bump_revision_con(con)
                 return {
@@ -2495,42 +2630,29 @@ class VaultRepository:
                     "new_identity_id": None,
                 }
 
-            # kind in ("email", "phone")
             raw_new_iid = body.get("new_identity_id")
-            new_iid: int | None = None
             if raw_new_iid not in (None, "", 0):
                 try:
                     cand_id = int(raw_new_iid)
                 except (TypeError, ValueError) as exc:
                     raise ValueError("目标身份 id 无效") from exc
                 target_row = con.execute(
-                    "SELECT id, kind, value FROM identities WHERE id=?", (cand_id,)
+                    "SELECT id, uid, kind, value FROM identities WHERE id=?", (cand_id,)
                 ).fetchone()
                 if not target_row:
                     raise LookupError("目标邮箱/手机号不存在")
                 if target_row["kind"] != kind:
                     raise ValueError("目标身份类型不匹配")
-                new_iid = int(target_row["id"])
+                new_iid, new_iuid = int(target_row["id"]), str(target_row["uid"] or "")
             else:
-                new_val = str(body.get("new_value") or "").strip()
+                new_val = _clean_str(body.get("new_value"))
                 if not new_val:
                     raise ValueError("新的邮箱或手机号不能为空")
-                exist_row = con.execute(
-                    "SELECT id FROM identities WHERE kind=? AND lower(value)=lower(?)",
-                    (kind, new_val),
-                ).fetchone()
-                if exist_row:
-                    new_iid = int(exist_row["id"])
-                else:
-                    new_label = str(body.get("new_label") or "").strip()
-                    new_own = str(body.get("new_ownership") or "self").strip()
-                    if new_own not in ("self", "other"):
-                        new_own = "self"
-                    new_iid = int(con.execute(
-                        "INSERT INTO identities(kind,value,label,ownership,created_at,updated_at) "
-                        "VALUES(?,?,?,?,?,?)",
-                        (kind, new_val, new_label, new_own, today, now),
-                    ).lastrowid)
+                new_iid, new_iuid = self._resolve_or_create_identity_con(
+                    con, kind, new_val, today, now,
+                    label=_clean_str(body.get("new_label")),
+                    ownership=_clean_str(body.get("new_ownership")) or "self",
+                )
 
             raw_old_iid = body.get("old_identity_id")
             archived = False
@@ -2549,21 +2671,17 @@ class VaultRepository:
                 old_ident = con.execute(
                     "SELECT id, kind, value, label FROM identities WHERE id=?", (old_iid,)
                 ).fetchone()
-                if save_old and old_ident and str(old_ident["value"] or "").strip():
+                if save_old and old_ident and _clean_str(old_ident["value"]):
                     env_plain = encode_history_entry(
-                        str(old_ident["kind"] or kind),
-                        str(old_ident["value"] or ""),
-                        str(old_ident["label"] or ""),
+                        _clean_str(old_ident["kind"]) or kind,
+                        _clean_str(old_ident["value"]),
+                        _clean_str(old_ident["label"]),
                     )
-                    self._record_password_history(con, aid, encrypt(key, env_plain))
+                    self._record_password_history(con, aid, encrypt(key, env_plain, cipher=cipher), auid)
                     archived = True
-                # 仅解除该账号与旧身份的绑定，不删 identities 表本身（其他账号可能仍在用）
                 con.execute("DELETE FROM links WHERE account_id=? AND identity_id=?", (aid, old_iid))
 
-            con.execute(
-                "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
-                (aid, new_iid, "bound"),
-            )
+            self._link_con(con, aid, new_iid, auid, new_iuid, "bound", now=now)
             con.execute("UPDATE accounts SET updated_at=? WHERE id=?", (now, aid))
             self._bump_revision_con(con)
             return {
@@ -2575,7 +2693,7 @@ class VaultRepository:
             }
 
     def delete_history(self, history_id: int | None = None, account_id: int | None = None):
-        with self.connect() as con:
+        with self._internal_connect() as con:
             cnt = 0
             if history_id:
                 cnt = con.execute("DELETE FROM password_history WHERE id=?", (history_id,)).rowcount
@@ -2591,11 +2709,13 @@ class VaultRepository:
         delete_keys: tuple[str, ...] = (),
     ):
         """在同一事务内批量更新或删除 meta 配置项（未改主密码时避免全表重加密）。"""
-        with self.connect() as con:
+        with self._internal_connect() as con:
             for k, v in meta_updates.items():
                 self.set_meta(con, k, v)
             for k in delete_keys:
                 self.delete_meta(con, k)
+        if "auto_lock_minutes" in meta_updates or "auto_lock_minutes" in delete_keys:
+            self._cached_auto_lock = None
 
     def reencrypt_all(
         self,
@@ -2612,16 +2732,15 @@ class VaultRepository:
         原子重加密全部密文字段并切换容器外层主密钥（主密码变更或密钥文件重置时调用）。
         先在内存解密并预生成全部新密文，确认无一失败后再在同一事务内更新并原子刷盘，
         任何异常均整事务回滚且恢复原密钥，确保不毁库。
-
-        purge_corrupted：用户已看过坏行清单、明确同意删除的条目，形如
-        {"attachments": [id, ...], "trash": [id, ...]}。不传则碰到任何解不开的行
-        直接抛 CorruptedVaultRows（整批回滚、一行不改）。
         """
         purge = purge_corrupted or {}
+        purge_acc = set(purge.get("accounts") or ())
         purge_attach = set(purge.get("attachments") or ())
         purge_trash = set(purge.get("trash") or ())
         purge_hist = set(purge.get("password_history") or ())
         corrupted: list[tuple[str, int, str]] = []
+        old_cipher = AESGCM(old_key)
+        new_cipher = AESGCM(new_key)
         with self._io_lock:
             self._ensure_mounted(old_key)
             con = self._mem_con
@@ -2630,56 +2749,56 @@ class VaultRepository:
                 acc_rows = con.execute(
                     "SELECT id, password_enc, totp_enc, custom_fields_enc FROM accounts"
                 ).fetchall()
-                hist_rows = con.execute(
-                    "SELECT id, password_enc FROM password_history"
-                ).fetchall()
+                hist_rows = con.execute("SELECT id, password_enc FROM password_history").fetchall()
 
                 new_acc_updates = []
                 changed = 0
                 for r in acc_rows:
-                    pw_new = r["password_enc"]
-                    totp_new = r["totp_enc"]
-                    cf_new = r["custom_fields_enc"]
+                    aid = r["id"]
+                    if aid in purge_acc:
+                        continue
+                    pw_new, totp_new, cf_new = r["password_enc"], r["totp_enc"], r["custom_fields_enc"]
                     touched = False
-                    if r["password_enc"]:
-                        plain = decrypt(old_key, r["password_enc"])
-                        pw_new = encrypt(new_key, plain)
-                        changed += 1
-                        touched = True
-                    if r["totp_enc"]:
-                        t_plain = decrypt(old_key, r["totp_enc"])
-                        totp_new = encrypt(new_key, t_plain)
-                        touched = True
-                    if r["custom_fields_enc"]:
-                        cf_plain = decrypt(old_key, r["custom_fields_enc"])
-                        cf_new = encrypt(new_key, cf_plain)
-                        touched = True
+                    try:
+                        if r["password_enc"]:
+                            pw_new = encrypt(new_key, decrypt(old_key, r["password_enc"], cipher=old_cipher), cipher=new_cipher)
+                            changed += 1
+                            touched = True
+                        if r["totp_enc"]:
+                            totp_new = encrypt(new_key, decrypt(old_key, r["totp_enc"], cipher=old_cipher), cipher=new_cipher)
+                            touched = True
+                        if r["custom_fields_enc"]:
+                            cf_new = encrypt(new_key, decrypt(old_key, r["custom_fields_enc"], cipher=old_cipher), cipher=new_cipher)
+                            touched = True
+                    except Exception:
+                        corrupted.append(("accounts", aid, "账号密文解不开"))
+                        continue
                     if touched:
-                        new_acc_updates.append((pw_new, totp_new, cf_new, r["id"]))
+                        new_acc_updates.append((pw_new, totp_new, cf_new, aid))
 
                 new_hist_updates = []
                 for r in hist_rows:
                     hid = r["id"]
-                    if hid in purge_hist:
+                    if hid in purge_hist or not r["password_enc"]:
                         continue
-                    if r["password_enc"]:
-                        try:
-                            plain = decrypt(old_key, r["password_enc"])
-                            new_hist_updates.append((encrypt(new_key, plain), hid))
-                        except Exception:
-                            # 解不开就是不参与重封，但绝不能默默放过：整批会因它而取消
-                            corrupted.append(("password_history", hid, "历史密码密文解不开"))
+                    try:
+                        plain = decrypt(old_key, r["password_enc"], cipher=old_cipher)
+                        new_hist_updates.append((encrypt(new_key, plain, cipher=new_cipher), hid))
+                    except Exception:
+                        corrupted.append(("password_history", hid, "历史密码密文解不开"))
 
-                # 附件与回收站里的密文同样要跟着换钥匙：漏了它们，换完主密码后附件打不开、
-                # 回收站恢复出来的密码/2FA/自定义字段全是解不开的旧密文（数据看似还在，其实已废）。
                 new_attach_updates = []
                 for r in con.execute("SELECT id, data_enc FROM attachments").fetchall():
                     rid = r["id"]
                     if rid in purge_attach:
                         continue
                     try:
-                        plain = self._open_bytes(old_key, r["data_enc"])
-                        new_attach_updates.append((self._seal_bytes(new_key, plain), rid))
+                        raw_att = bytes(r["data_enc"])
+                        if len(raw_att) <= 12:
+                            raise ValueError("附件数据已损坏")
+                        plain = old_cipher.decrypt(raw_att[:12], raw_att[12:], self._ATTACH_AAD)
+                        n_att = secrets.token_bytes(12)
+                        new_attach_updates.append((n_att + new_cipher.encrypt(n_att, plain, self._ATTACH_AAD), rid))
                     except Exception:
                         corrupted.append(("attachments", rid, "附件密文解不开"))
 
@@ -2690,50 +2809,40 @@ class VaultRepository:
                         continue
                     try:
                         payload = json.loads(r["payload"])
-                        if self._rekey_enc_fields(payload, old_key, new_key):
+                        if self._rekey_enc_fields(payload, old_key, new_key, old_cipher, new_cipher):
                             new_trash_updates.append((json.dumps(payload, ensure_ascii=False), rid))
                     except Exception:
                         corrupted.append(("trash", rid, "回收站快照里的密文解不开"))
 
-                # 关键一步：只要有一行解不开，整批取消，库里一行也不改。
-                # 否则旧密钥随新密钥写盘而销毁，那几行就永久变成死密文，而用户还以为改密成功了。
                 if corrupted:
                     raise CorruptedVaultRows(corrupted)
 
-                # 用户确认过的坏行，到这里才真正删掉（删除和后续更新同属一次写盘）
-                for rid in purge_attach:
-                    con.execute("DELETE FROM attachments WHERE id=?", (rid,))
-                for rid in purge_trash:
-                    con.execute("DELETE FROM trash WHERE id=?", (rid,))
-                for rid in purge_hist:
-                    con.execute("DELETE FROM password_history WHERE id=?", (rid,))
+                for tbl, ids in (("accounts", purge_acc), ("attachments", purge_attach),
+                                 ("trash", purge_trash), ("password_history", purge_hist)):
+                    if ids:
+                        con.executemany(f"DELETE FROM {tbl} WHERE id=?", [(rid,) for rid in ids])
 
-                for pw_new, totp_new, cf_new, aid in new_acc_updates:
-                    con.execute(
+                if new_acc_updates:
+                    con.executemany(
                         "UPDATE accounts SET password_enc=?, totp_enc=?, custom_fields_enc=? WHERE id=?",
-                        (pw_new, totp_new, cf_new, aid),
+                        new_acc_updates,
                     )
-                for pw_new, hid in new_hist_updates:
-                    con.execute(
-                        "UPDATE password_history SET password_enc=? WHERE id=?",
-                        (pw_new, hid),
-                    )
-                for blob_new, atid in new_attach_updates:
-                    con.execute("UPDATE attachments SET data_enc=? WHERE id=?", (blob_new, atid))
-                for payload_new, tid in new_trash_updates:
-                    con.execute("UPDATE trash SET payload=? WHERE id=?", (payload_new, tid))
+                if new_hist_updates:
+                    con.executemany("UPDATE password_history SET password_enc=? WHERE id=?", new_hist_updates)
+                if new_attach_updates:
+                    con.executemany("UPDATE attachments SET data_enc=? WHERE id=?", new_attach_updates)
+                if new_trash_updates:
+                    con.executemany("UPDATE trash SET payload=? WHERE id=?", new_trash_updates)
+
                 for k, v in meta_updates.items():
                     self.set_meta(con, k, v)
                 for k in delete_meta_keys:
                     self.delete_meta(con, k)
-                # 换钥匙后救援密钥必须跟着重封：密封盒是拿当前主钥匙 + salt/check 做的，
-                # 不重封的话，用户改完密码 U 盘里的文件就全成了废纸。
-                # 重封只用公钥，不需要 U 盘到场。
+
                 kf_entries = kf.parse_kf_entries(self.get_meta(con, "kf_entries"))
                 new_salt = str(meta_updates.get("salt") or self.get_meta(con, "salt") or "")
                 new_check = str(meta_updates.get("check") or self.get_meta(con, "check") or "")
                 if not kf_entries:
-                    # 清单被清空：三个配套键一起删，别在库和明文头里留空数组与孤儿标记
                     for orphan in ("kf_entries", "kf_sealed_salt", "kf_sealed_check"):
                         self.delete_meta(con, orphan)
                 else:
@@ -2746,32 +2855,21 @@ class VaultRepository:
                     self.set_meta(con, "kf_entries", kf.serialize_kf_entries(resealed))
                     self.set_meta(con, "kf_sealed_salt", new_salt)
                     self.set_meta(con, "kf_sealed_check", new_check)
-                # 主密码/密钥重加密 = 库进入新的一代：世代号递增、换新 key_id。
-                # vault_id 不变——同一个库换了密码，仍然是同一个库。
-                # 跨世代同步采纳对方那一代时（高世代胜出），必须沿用对方的 epoch/key_id，
-                # 所以留两个覆盖口；不传时行为与原先完全一致。
-                try:
-                    epoch = int(self.get_meta(con, "key_epoch") or 1)
-                except (TypeError, ValueError):
-                    epoch = 1
+
+                epoch = self._get_int_meta(con, "key_epoch", 1)
                 next_epoch = key_epoch_override or str(epoch + 1)
                 if delete_fwrap:
-                    self.delete_meta(con, "fwrap")
-                    self.delete_meta(con, "fwrap_created_at")
-                    self.delete_meta(con, "fwrap_key_epoch")
+                    for fk in ("fwrap", "fwrap_created_at", "fwrap_key_epoch"):
+                        self.delete_meta(con, fk)
                 elif "fwrap" in meta_updates:
-                    # 本次重加密顺手换了新的密钥文件包裹：它包的就是新钥匙，记下世代号
                     self.set_meta(con, "fwrap_key_epoch", next_epoch)
-                # 换钥匙但没重包密钥文件：不删、不改，让它自然变成「只对旧备份有效」，
-                # 界面上会把这件事写明白，不静默丢。
                 self._bump_revision_con(con)
                 self.set_meta(con, "key_epoch", next_epoch)
                 self.set_meta(con, "key_id", key_id_override or self._new_uid())
-                # 换钥匙同时刷新它的出生时间：旧备份靠这个时间对新旧，找对 U 盘密钥。
                 self.set_meta(con, "key_created_at", str(int(time.time() * 1000)))
-                con.commit()
+                self._flush_locked(commit=True, run_sync_identity=False, key=new_key)
                 self._key = new_key
-                self._flush_locked()
+                self._cached_auto_lock = None
                 return changed
             except Exception:
                 self._key = prev_key
@@ -2788,10 +2886,13 @@ class VaultRepository:
             acc_rows = con.execute(
                 "SELECT id, platform, username, url, category, note, created_at, updated_at, "
                 "COALESCE(pinned, 0) AS pinned, password_enc, custom_fields_enc, "
-                "(totp_enc IS NOT NULL AND totp_enc != '') AS has_totp, "
-                "(SELECT COUNT(*) FROM password_history ph WHERE ph.account_id = accounts.id) AS history_count "
+                "(totp_enc IS NOT NULL AND totp_enc != '') AS has_totp "
                 "FROM accounts ORDER BY COALESCE(pinned, 0) DESC, platform COLLATE NOCASE"
             ).fetchall()
+            hist_counts = {
+                int(r["account_id"]): int(r["c"])
+                for r in con.execute("SELECT account_id, COUNT(*) AS c FROM password_history GROUP BY account_id")
+            }
             identities = [dict(r) for r in con.execute("SELECT * FROM identities ORDER BY kind, value")]
             links = [dict(r) for r in con.execute("SELECT account_id, identity_id, relation FROM links")]
             ordered_categories, uncat_index = self._read_ordered_categories_con(con)
@@ -2802,39 +2903,46 @@ class VaultRepository:
         for l in links:
             links_by_acc.setdefault(l["account_id"], []).append(l["identity_id"])
 
+        cipher = AESGCM(key)
         today = datetime.date.today()
         hash_groups = {}
         accounts = []
         eval_cache = {}
+        eval_by_digest: dict[str, dict] = {}
+        empty_eval = evaluate_password("")
 
         for r in acc_rows:
             d = dict(r)
             pw_enc = d.pop("password_enc", None)
             cf_enc = d.pop("custom_fields_enc", None)
             has_pw = bool(pw_enc)
-            normal_cf, recovery_codes = self._split_custom_fields_enc(key, cf_enc, ignore_errors=True)
+            normal_cf, recovery_codes = self._split_custom_fields_enc(key, cf_enc, ignore_errors=True, cipher=cipher)
             d["has_password"] = has_pw
             d["has_totp"] = bool(d.get("has_totp"))
             d["has_custom_fields"] = len(normal_cf) > 0
             d["has_recovery_codes"] = len(recovery_codes) > 0
             d["recovery_codes_count"] = len(recovery_codes)
             d["pinned"] = bool(d.get("pinned"))
-            d["history_count"] = int(d.get("history_count") or 0)
+            d["history_count"] = hist_counts.get(d["id"], 0)
             accounts.append(d)
 
             if has_pw:
                 try:
-                    plain = decrypt(key, pw_enc)
+                    plain = decrypt(key, pw_enc, cipher=cipher)
                 except Exception:
                     plain = ""
                 if plain:
                     digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()
                     hash_groups.setdefault(digest, []).append(d["id"])
-                    eval_cache[d["id"]] = evaluate_password(plain)
+                    ev = eval_by_digest.get(digest)
+                    if ev is None:
+                        ev = evaluate_password(plain)
+                        eval_by_digest[digest] = ev
+                    eval_cache[d["id"]] = ev
                 else:
-                    eval_cache[d["id"]] = evaluate_password("")
+                    eval_cache[d["id"]] = empty_eval
             else:
-                eval_cache[d["id"]] = evaluate_password("")
+                eval_cache[d["id"]] = empty_eval
 
         reused_groups = []
         reused_map = {}
@@ -2949,13 +3057,14 @@ class VaultRepository:
             links = [dict(r) for r in con.execute("SELECT * FROM links")]
             ordered_categories, _ = self._read_ordered_categories_con(con)
             pm_cfg = self._read_privacy_mask_config_con(con)
+        cipher = AESGCM(key)
         for a in accounts:
-            a["password"] = decrypt(key, a.pop("password_enc", None))
+            a["password"] = decrypt(key, a.pop("password_enc", None), cipher=cipher)
             totp_enc = a.pop("totp_enc", None)
             cf_enc = a.pop("custom_fields_enc", None)
-            a["totp_secret"] = decrypt(key, totp_enc) if totp_enc else ""
+            a["totp_secret"] = decrypt(key, totp_enc, cipher=cipher) if totp_enc else ""
             # 普通自定义字段与 2FA 备用验证码分列导出：保留名条目绝不外泄到 custom_fields
-            normal_cf, rc = self._split_custom_fields_enc(key, cf_enc, ignore_errors=True)
+            normal_cf, rc = self._split_custom_fields_enc(key, cf_enc, ignore_errors=True, cipher=cipher)
             a["custom_fields"] = normal_cf
             a["recovery_codes"] = rc
         return {
@@ -2981,18 +3090,15 @@ class VaultRepository:
         raw_pm_cfg = data.get("privacy_mask_config")
         today = self._today_iso()
         now = self._now_iso()
+        cipher = AESGCM(key)
+        dev_id = self._load_device_id()
 
-        added_identities = 0
-        added_accounts = 0
-        skipped_accounts = 0
-        added_links = 0
-        added_categories = 0
+        added_identities = added_accounts = skipped_accounts = added_links = added_categories = 0
         imported_pm = False
-
         old_id_to_new_ident = {}
         old_id_to_new_acc = {}
 
-        with self.connect() as con:
+        with self._internal_connect() as con:
             self._materialize_categories_con(con, now)
             if isinstance(raw_pm_cfg, dict) and not self.get_meta(con, "privacy_mask_config"):
                 norm_pm = self.normalize_privacy_mask_config(raw_pm_cfg, strict=False)
@@ -3009,52 +3115,51 @@ class VaultRepository:
                         if self._ensure_category_exists_con(con, c_name, now):
                             added_categories += 1
 
-            existing_idents = {}
-            for r in con.execute("SELECT id, kind, value FROM identities"):
-                existing_idents[(r["kind"], r["value"].strip().lower())] = r["id"]
+            existing_idents = {
+                (r["kind"], _clean_str(r["value"]).lower()): (r["id"], str(r["uid"] or ""))
+                for r in con.execute("SELECT id, uid, kind, value FROM identities")
+            }
 
             for ident in raw_identities:
                 if not isinstance(ident, dict):
                     continue
-                kind = (ident.get("kind") or "email").strip()
-                val = (ident.get("value") or "").strip()
+                kind = _clean_str(ident.get("kind")) or "email"
+                val = _clean_str(ident.get("value"))
                 if not val:
                     continue
                 k = (kind, val.lower())
                 if k in existing_idents:
-                    new_iid = existing_idents[k]
+                    new_iid, _ = existing_idents[k]
                 else:
-                    cur = con.execute(
-                        "INSERT INTO identities(kind,value,label,ownership,owner_note,note,created_at,updated_at) "
-                        "VALUES(?,?,?,?,?,?,?,?)",
+                    iuid = self._new_uid()
+                    new_iid = con.execute(
+                        "INSERT INTO identities(kind,value,label,ownership,owner_note,note,created_at,updated_at,uid,device_id) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (
-                            kind,
-                            val,
-                            (ident.get("label") or "").strip(),
-                            (ident.get("ownership") or "self").strip(),
-                            (ident.get("owner_note") or "").strip(),
-                            (ident.get("note") or "").strip(),
-                            ident.get("created_at") or today,
-                            ident.get("updated_at") or now,
+                            kind, val, _clean_str(ident.get("label")),
+                            _clean_str(ident.get("ownership")) or "self",
+                            _clean_str(ident.get("owner_note")), _clean_str(ident.get("note")),
+                            ident.get("created_at") or today, ident.get("updated_at") or now,
+                            iuid, dev_id,
                         ),
-                    )
-                    new_iid = cur.lastrowid
-                    existing_idents[k] = new_iid
+                    ).lastrowid
+                    existing_idents[k] = (new_iid, iuid)
                     added_identities += 1
                 if ident.get("id") is not None:
-                    old_id_to_new_ident[ident["id"]] = new_iid
+                    old_id_to_new_ident[ident["id"]] = (new_iid, existing_idents[k][1])
 
-            existing_accs = {}
-            for r in con.execute("SELECT id, platform, username FROM accounts"):
-                existing_accs[((r["platform"] or "").strip().lower(), (r["username"] or "").strip().lower())] = r["id"]
+            existing_accs = {
+                (_clean_str(r["platform"]).lower(), _clean_str(r["username"]).lower()): (r["id"], str(r["uid"] or ""))
+                for r in con.execute("SELECT id, uid, platform, username FROM accounts")
+            }
 
             for acc in raw_accounts:
                 if not isinstance(acc, dict):
                     continue
-                platform = (acc.get("platform") or "").strip()
+                platform = _clean_str(acc.get("platform"))
                 if not platform:
                     continue
-                username = (acc.get("username") or "").strip()
+                username = _clean_str(acc.get("username"))
                 key_pair = (platform.lower(), username.lower())
                 if mode == "merge" and key_pair in existing_accs:
                     if acc.get("id") is not None:
@@ -3062,71 +3167,66 @@ class VaultRepository:
                     skipped_accounts += 1
                     continue
 
-                pw_plain = acc.get("password") or ""
-                totp_plain = (acc.get("totp_secret") or "").strip()
+                pw_plain = _raw_str(acc.get("password"))
+                totp_plain = _clean_str(acc.get("totp_secret"))
                 totp_enc = None
                 if totp_plain:
                     try:
                         parse_totp_secret(totp_plain)
-                        totp_enc = encrypt(key, totp_plain)
+                        totp_enc = encrypt(key, totp_plain, cipher=cipher)
                     except Exception:
                         totp_enc = None
                 cf = acc.get("custom_fields")
                 normal_cf = [
                     f for f in (cf if isinstance(cf, list) else [])
-                    if isinstance(f, dict) and str(f.get("label") or "").strip() != RECOVERY_CODES_FIELD_LABEL
+                    if isinstance(f, dict) and _clean_str(f.get("label")) != RECOVERY_CODES_FIELD_LABEL
                 ]
-                # 兼容旧导出：备用码可能混在 custom_fields 的保留名条目里
                 rc_extra: list[str] = []
                 if isinstance(cf, list):
                     for f in cf:
-                        if isinstance(f, dict) and str(f.get("label") or "").strip() == RECOVERY_CODES_FIELD_LABEL:
+                        if isinstance(f, dict) and _clean_str(f.get("label")) == RECOVERY_CODES_FIELD_LABEL:
                             try:
                                 rc_extra.extend(json.loads(str(f.get("value") or "[]")))
                             except Exception:
                                 pass
                 rc_from_col = acc.get("recovery_codes")
                 rc_new = rc_from_col if isinstance(rc_from_col, list) else []
-                cf_enc = self._pack_custom_fields_enc(key, normal_cf, normalize_recovery_codes_list(rc_new + rc_extra))
+                cf_enc = self._pack_custom_fields_enc(
+                    key, normal_cf, normalize_recovery_codes_list(rc_new + rc_extra), cipher=cipher,
+                )
                 acc_cat = self._normalize_category_input(acc.get("category"))
                 if acc_cat and len(acc_cat) <= 60:
                     if self._ensure_category_exists_con(con, acc_cat, now):
                         added_categories += 1
 
-                cur = con.execute(
-                    "INSERT INTO accounts(platform,username,password_enc,url,category,note,pinned,totp_enc,custom_fields_enc,created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                auid = self._new_uid()
+                new_aid = con.execute(
+                    "INSERT INTO accounts(platform,username,password_enc,url,category,note,pinned,totp_enc,custom_fields_enc,created_at,updated_at,uid,device_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
-                        platform,
-                        username,
-                        encrypt(key, pw_plain) if pw_plain else None,
-                        (acc.get("url") or "").strip(),
-                        acc_cat,
-                        (acc.get("note") or "").strip(),
-                        1 if acc.get("pinned") else 0,
-                        totp_enc,
-                        cf_enc,
-                        acc.get("created_at") or today,
-                        acc.get("updated_at") or now,
+                        platform, username,
+                        encrypt(key, pw_plain, cipher=cipher) if pw_plain else None,
+                        _clean_str(acc.get("url")), acc_cat, _clean_str(acc.get("note")),
+                        1 if acc.get("pinned") else 0, totp_enc, cf_enc,
+                        acc.get("created_at") or today, acc.get("updated_at") or now,
+                        auid, dev_id,
                     ),
-                )
-                new_aid = cur.lastrowid
-                existing_accs[key_pair] = new_aid
+                ).lastrowid
+                existing_accs[key_pair] = (new_aid, auid)
                 added_accounts += 1
                 if acc.get("id") is not None:
-                    old_id_to_new_acc[acc["id"]] = new_aid
+                    old_id_to_new_acc[acc["id"]] = (new_aid, auid)
 
             for lnk in raw_links:
                 if not isinstance(lnk, dict):
                     continue
-                new_aid = old_id_to_new_acc.get(lnk.get("account_id"))
-                new_iid = old_id_to_new_ident.get(lnk.get("identity_id"))
-                if new_aid and new_iid:
-                    cur = con.execute(
-                        "INSERT OR IGNORE INTO links(account_id,identity_id,relation) VALUES(?,?,?)",
-                        (new_aid, new_iid, lnk.get("relation") or "bound"),
+                acc_pair = old_id_to_new_acc.get(lnk.get("account_id"))
+                ident_pair = old_id_to_new_ident.get(lnk.get("identity_id"))
+                if acc_pair and ident_pair:
+                    added_links += self._link_con(
+                        con, acc_pair[0], ident_pair[0], acc_pair[1], ident_pair[1],
+                        _clean_str(lnk.get("relation")) or "bound", now=now,
                     )
-                    added_links += cur.rowcount
             if added_accounts or added_identities or added_links or added_categories or imported_pm:
                 self._bump_revision_con(con)
 

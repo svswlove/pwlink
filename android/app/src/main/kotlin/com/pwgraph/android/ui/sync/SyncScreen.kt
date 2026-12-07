@@ -8,11 +8,6 @@ package com.pwgraph.android.ui.sync
 
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,7 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -57,19 +51,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
-import com.pwgraph.android.platform.QrCodeScanner
 import com.pwgraph.android.ui.PwGraphViewModel
-import java.util.concurrent.Executors
+import com.pwgraph.android.ui.common.ConfirmAlertDialog
+import com.pwgraph.android.ui.common.QrCameraDialog
+import com.pwgraph.android.ui.common.SensitiveSurfaceGuard
+import com.pwgraph.android.ui.common.rememberCameraPermissionAction
 
 /** 阶段代号 → 人话。顺序即进度顺序，页面据此画步骤条。 */
 private val STAGE_LABELS = linkedMapOf(
@@ -98,11 +89,11 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
 
     // 6 位核对码与「输入电脑主密码」弹窗都属于敏感界面：即使主人关掉防截屏总开关，
     // 这两处也强制 FLAG_SECURE（系统截屏与多任务缩略图都拿不到明文）
-    val sensitiveVisible = st.sas.length == 6 || vm.syncPasswordPrompt != null
-    DisposableEffect(sensitiveVisible) {
-        if (sensitiveVisible) vm.beginSensitiveSurface()
-        onDispose { if (sensitiveVisible) vm.endSensitiveSurface() }
-    }
+    SensitiveSurfaceGuard(st.sas.length == 6 || vm.syncPasswordPrompt != null, vm)
+    val openSyncScanner = rememberCameraPermissionAction(
+        vm = vm,
+        deniedMessage = "未授予相机权限，请改用「粘贴配对码」或手动输入地址",
+    ) { showScanner = true }
 
     // 同步进行中屏幕常亮：读到一半黑屏会把连接一起弄断
     DisposableEffect(st.running) {
@@ -191,7 +182,7 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Button(
-                            onClick = { showScanner = true },
+                            onClick = openSyncScanner,
                             modifier = Modifier.fillMaxWidth(),
                             enabled = !st.running,
                         ) {
@@ -285,7 +276,7 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
                 }
 
                 OutlinedButton(
-                    onClick = { showScanner = true },
+                    onClick = openSyncScanner,
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !st.running,
                 ) {
@@ -365,17 +356,12 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
     }
 
     if (confirmUnpair) {
-        AlertDialog(
-            onDismissRequest = { confirmUnpair = false },
-            title = { Text("解除配对？") },
-            text = { Text("解除后这台手机再也连不上这台电脑，要重新扫码配对。密码库与本机数据不受影响。") },
-            confirmButton = {
-                Button(
-                    onClick = { confirmUnpair = false; vm.unpair() },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) { Text("解除配对") }
-            },
-            dismissButton = { TextButton(onClick = { confirmUnpair = false }) { Text("取消") } },
+        ConfirmAlertDialog(
+            title = "解除配对？",
+            message = "解除后这台手机再也连不上这台电脑，要重新扫码配对。密码库与本机数据不受影响。",
+            confirmText = "解除配对",
+            onDismiss = { confirmUnpair = false },
+            onConfirm = { confirmUnpair = false; vm.unpair() },
         )
     }
 
@@ -411,83 +397,16 @@ fun SyncScreen(vm: PwGraphViewModel, onClose: () -> Unit) {
     }
 
     if (showScanner) {
-        SyncQrScannerDialog(
-            onDismiss = { showScanner = false },
+        QrCameraDialog(
+            title = "扫电脑上的配对二维码",
+            validate = { raw -> raw.trimStart().startsWith("{") },
+            invalidHint = "这不是电脑端同步配对二维码",
+            fallbackHint = "相机不可用，请改用手动输入 IP 与端口",
             onScanned = { text ->
                 showScanner = false
                 vm.pairWithQrText(text)
             },
+            onDismiss = { showScanner = false },
         )
     }
-}
-
-/** 只认配对码：扫到别的二维码（比如 2FA）就继续扫，不误配。 */
-@Composable
-private fun SyncQrScannerDialog(onDismiss: () -> Unit, onScanned: (String) -> Unit) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val executor = remember { Executors.newSingleThreadExecutor() }
-    var handled by remember { mutableStateOf(false) }
-    var camError by remember { mutableStateOf<String?>(null) }
-
-    DisposableEffect(Unit) { onDispose { executor.shutdown() } }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("扫电脑上的配对二维码") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.fillMaxWidth().height(280.dp).clip(RoundedCornerShape(12.dp))) {
-                    AndroidView(
-                        factory = { ctx ->
-                            val previewView = PreviewView(ctx)
-                            val future = ProcessCameraProvider.getInstance(ctx)
-                            future.addListener({
-                                try {
-                                    val provider = future.get()
-                                    val preview = Preview.Builder().build().also {
-                                        it.setSurfaceProvider(previewView.surfaceProvider)
-                                    }
-                                    val analysis = ImageAnalysis.Builder()
-                                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                        .build()
-                                    analysis.setAnalyzer(executor) { imageProxy ->
-                                        if (!handled) {
-                                            val text = QrCodeScanner.decodeCameraImageProxy(imageProxy)
-                                            if (!text.isNullOrBlank() && text.trimStart().startsWith("{")) {
-                                                handled = true
-                                                ContextCompat.getMainExecutor(ctx).execute { onScanned(text) }
-                                            }
-                                        }
-                                        imageProxy.close()
-                                    }
-                                    provider.unbindAll()
-                                    provider.bindToLifecycle(
-                                        lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis,
-                                    )
-                                } catch (_: Exception) {
-                                    camError = "相机不可用，请改用手动输入 IP 与端口"
-                                }
-                            }, ContextCompat.getMainExecutor(ctx))
-                            previewView
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    camError?.let { msg ->
-                        Box(
-                            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)),
-                            contentAlignment = Alignment.Center,
-                        ) { Text(msg, color = Color.White, modifier = Modifier.padding(24.dp)) }
-                    }
-                }
-                Text(
-                    "把电脑屏幕上的码对准取景框即可；扫不出来就关掉这里，改用手动输入地址。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
-    )
 }

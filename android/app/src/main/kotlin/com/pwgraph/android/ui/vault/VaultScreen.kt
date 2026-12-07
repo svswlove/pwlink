@@ -6,8 +6,6 @@
 package com.pwgraph.android.ui.vault
 
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.background
@@ -114,7 +112,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -142,8 +139,13 @@ import com.pwgraph.android.core.model.PrivacyMaskFields
 import com.pwgraph.android.core.model.TotpCodeResult
 import com.pwgraph.android.core.model.VaultSnapshot
 import com.pwgraph.android.core.storage.VaultRepository
-import com.pwgraph.android.platform.QrCodeScanner
+import com.pwgraph.android.ui.common.AccountSheetHost
+import com.pwgraph.android.ui.common.ConfirmAlertDialog
+import com.pwgraph.android.ui.common.PasswordGeneratorPanel
 import com.pwgraph.android.ui.common.QrCameraDialog
+import com.pwgraph.android.ui.common.SensitiveSurfaceGuard
+import com.pwgraph.android.ui.common.rememberCameraPermissionAction
+import com.pwgraph.android.ui.common.rememberQrPhotoPickerLauncher
 import com.pwgraph.android.ui.AccountFullDetail
 import com.pwgraph.android.ui.PwGraphViewModel
 import com.pwgraph.android.ui.VaultLayoutMode
@@ -217,9 +219,29 @@ import kotlinx.coroutines.launch
         snap.links.groupBy { it.accountId }.mapValues { (_, list) -> list.map { it.identityId } }
     }
     val identMap = remember(snap.identities) { snap.identities.associateBy { it.id } }
+    val boundIdentsByAcc = remember(linksByAcc, identMap) {
+        linksByAcc.mapValues { (_, ids) -> ids.mapNotNull { identMap[it] } }
+    }
+    val categoryCounts = remember(snap.accounts) {
+        val map = HashMap<String, Int>()
+        var pinned = 0
+        var uncat = 0
+        for (a in snap.accounts) {
+            if (a.pinned) pinned++
+            if (a.category.isBlank()) uncat++ else map[a.category] = (map[a.category] ?: 0) + 1
+        }
+        Triple(map, uncat, pinned)
+    }
+    val searchHaystackById = remember(snap.accounts, linksByAcc, identMap) {
+        snap.accounts.associate { a ->
+            val idTexts = linksByAcc[a.id].orEmpty().mapNotNull { identMap[it]?.value }.joinToString(" ")
+            a.id to "${a.platform} ${a.username} ${a.url} ${a.category} ${a.note} $idTexts".lowercase()
+        }
+    }
 
     val filteredAccounts = remember(
         snap.accounts,
+        searchHaystackById,
         vm.searchQuery,
         vm.categoryFilter,
         vm.onlyPinnedFilter,
@@ -239,10 +261,8 @@ import kotlinx.coroutines.launch
                 "__uncat__" -> if (a.category.isNotBlank()) return@filter false
                 else -> if (a.category != vm.categoryFilter) return@filter false
             }
-            if (q.isNotEmpty()) {
-                val idTexts = linksByAcc[a.id].orEmpty().mapNotNull { identMap[it]?.value }.joinToString(" ")
-                val hay = "${a.platform} ${a.username} ${a.url} ${a.category} ${a.note} $idTexts".lowercase()
-                if (q !in hay) return@filter false
+            if (q.isNotEmpty() && q !in searchHaystackById[a.id].orEmpty()) {
+                return@filter false
             }
             true
         }
@@ -278,7 +298,10 @@ import kotlinx.coroutines.launch
             ModalDrawerSheet(modifier = Modifier.width(280.dp)) {
                 VaultCategoryDrawer(
                     categories = orderedDisplayCategories,
-                    accounts = snap.accounts,
+                    totalCount = snap.accounts.size,
+                    pinnedCount = categoryCounts.third,
+                    uncatCount = categoryCounts.second,
+                    categoryCounts = categoryCounts.first,
                     categoryFilter = vm.categoryFilter,
                     onlyPinned = vm.onlyPinnedFilter,
                     onSelectCategory = { key ->
@@ -357,8 +380,8 @@ import kotlinx.coroutines.launch
                     }
                     val curCount = when (vm.categoryFilter) {
                         "" -> snap.accounts.size
-                        "__uncat__" -> snap.accounts.count { it.category.isBlank() }
-                        else -> snap.accounts.count { it.category == vm.categoryFilter }
+                        "__uncat__" -> categoryCounts.second
+                        else -> categoryCounts.first[vm.categoryFilter] ?: 0
                     }
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -466,7 +489,7 @@ import kotlinx.coroutines.launch
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(filteredAccounts, key = { it.id }) { acc ->
-                        val boundIdents = linksByAcc[acc.id].orEmpty().mapNotNull { identMap[it] }
+                        val boundIdents = boundIdentsByAcc[acc.id].orEmpty()
                         AccountRowCard(
                             account = acc,
                             boundIdents = boundIdents,
@@ -573,50 +596,27 @@ import kotlinx.coroutines.launch
     }
     }
 
-    // 账号详情 Bottom Sheet
-    val curDetailAcc = detailAccountId?.let { id -> snap.accounts.find { it.id == id } }
-    if (curDetailAcc != null) {
-        AccountDetailBottomSheet(
-            account = curDetailAcc,
-            snap = snap,
-            vm = vm,
-            onDismiss = { detailAccountId = null },
-            onEdit = {
-                editingAccount = curDetailAcc
-                showEditor = true
-            },
-            onLocateInGraph = {
+    // 账号详情 Bottom Sheet + 新建 / 编辑账号弹窗
+    AccountSheetHost(
+        snap = snap,
+        vm = vm,
+        detailAccountId = detailAccountId,
+        onDetailAccountIdChange = { detailAccountId = it },
+        editingAccount = editingAccount,
+        showEditor = showEditor,
+        defaultCategory = editorDefaultCat,
+        onOpenEditor = { acc ->
+            editingAccount = acc
+            showEditor = true
+        },
+        onDismissEditor = { showEditor = false },
+        onBackToOrigin = onBackToOrigin?.let { back ->
+            {
                 detailAccountId = null
-                vm.jumpToAccountInGraph(curDetailAcc.id)
-            },
-            onOpenOtherAccount = { targetId -> detailAccountId = targetId },
-            onDelete = {
-                detailAccountId = null
-                vm.deleteAccount(curDetailAcc.id)
-            },
-            onBackToOrigin = onBackToOrigin?.let { back ->
-                {
-                    detailAccountId = null
-                    back()
-                }
-            },
-        )
-    }
-
-    // 新建 / 编辑账号弹窗
-    if (showEditor) {
-        AccountEditorDialog(
-            editing = editingAccount,
-            defaultCategory = editorDefaultCat,
-            snap = snap,
-            vm = vm,
-            onDismiss = { showEditor = false },
-            onSaved = { newId ->
-                showEditor = false
-                detailAccountId = newId
-            },
-        )
-    }
+                back()
+            }
+        },
+    )
 
     // 长按分组弹出的手机端 Bottom Sheet（替代桌面右键菜单）
     if (sheetCategoryAction != null) {
@@ -709,25 +709,14 @@ import kotlinx.coroutines.launch
 
     if (deletingCatTarget != null) {
         val target = deletingCatTarget!!
-        AlertDialog(
-            onDismissRequest = { deletingCatTarget = null },
-            title = { Text("确认移除分组「$target」？") },
-            text = {
-                Text("安全铁律：删除分组绝不会删除该组内的任何账号，原组内账号将自动归回「未分类」。")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        deletingCatTarget = null
-                        vm.deleteCategorySafe(target)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) {
-                    Text("确认移除分组")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingCatTarget = null }) { Text("取消") }
+        ConfirmAlertDialog(
+            title = "确认移除分组「$target」？",
+            message = "安全铁律：删除分组绝不会删除该组内的任何账号，原组内账号将自动归回「未分类」。",
+            confirmText = "确认移除分组",
+            onDismiss = { deletingCatTarget = null },
+            onConfirm = {
+                deletingCatTarget = null
+                vm.deleteCategorySafe(target)
             },
         )
     }
@@ -760,7 +749,10 @@ import kotlinx.coroutines.launch
 @Composable
 private fun VaultCategoryDrawer(
     categories: List<String>,
-    accounts: List<AccountSummary>,
+    totalCount: Int,
+    pinnedCount: Int,
+    uncatCount: Int,
+    categoryCounts: Map<String, Int>,
     categoryFilter: String,
     onlyPinned: Boolean,
     layoutIsList: Boolean,
@@ -770,7 +762,6 @@ private fun VaultCategoryDrawer(
     onAddCategory: () -> Unit,
     onManageCategories: () -> Unit,
 ) {
-    val pinnedCount = accounts.count { it.pinned }
     Column(modifier = Modifier.fillMaxHeight().padding(vertical = 8.dp)) {
         Text(
             text = "分组",
@@ -778,7 +769,7 @@ private fun VaultCategoryDrawer(
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
         )
-        DrawerEntry(label = "全部", count = accounts.size, selected = categoryFilter == "", accent = null) {
+        DrawerEntry(label = "全部", count = totalCount, selected = categoryFilter == "", accent = null) {
             onSelectCategory("")
         }
         DrawerEntry(
@@ -800,11 +791,7 @@ private fun VaultCategoryDrawer(
             items(categories, key = { it }) { catKey ->
                 val isUncat = catKey == "__uncat__"
                 val label = if (isUncat) "未分类" else catKey
-                val count = if (isUncat) {
-                    accounts.count { it.category.isBlank() }
-                } else {
-                    accounts.count { it.category == catKey }
-                }
+                val count = if (isUncat) uncatCount else (categoryCounts[catKey] ?: 0)
                 DrawerEntry(
                     label = label,
                     count = count,
@@ -1107,9 +1094,9 @@ private fun MatrixClustersView(
             top = 10.dp,
             bottom = if (vm.selectedAccountIds.isNotEmpty()) 96.dp else 84.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(clusterOrder, key = { it }) { catKey ->
+        clusterOrder.forEach { catKey ->
             val items = grouped[catKey].orEmpty()
             val isUncat = catKey == "__uncat__"
             val title = if (isUncat) "未分类" else catKey
@@ -1117,60 +1104,64 @@ private fun MatrixClustersView(
             val accent = if (isUncat) Color(0xFF64748B) else categoryAccentColor(catKey)
             val maskCat = vm.privacyMask && snap.privacyMaskConfig.fields.category
 
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-            ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .combinedClickable(
-                                onClick = { vm.categoryFilter = if (vm.categoryFilter == catKey) "" else catKey },
-                                onLongClick = { if (!isUncat) onLongClickCategory(catKey) },
+            item(key = "cluster_hdr_$catKey") {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .combinedClickable(
+                                    onClick = { vm.categoryFilter = if (vm.categoryFilter == catKey) "" else catKey },
+                                    onLongClick = { if (!isUncat) onLongClickCategory(catKey) },
+                                )
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(10.dp).clip(CircleShape).background(accent))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (maskCat && !isUncat) "分组" else title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
                             )
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.size(10.dp).clip(CircleShape).background(accent))
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (maskCat && !isUncat) "分组" else title,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("${items.size} 条 · $pct%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(Modifier.weight(1f))
-                        if (!isUncat) {
-                            Text("长按管理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(6.dp))
+                            Text("${items.size} 条 · $pct%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.weight(1f))
+                            if (!isUncat) {
+                                Text("长按管理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
                         }
-                    }
-                    LinearProgressIndicator(
-                        progress = { (items.size.toFloat() / total).coerceIn(0.05f, 1f) },
-                        color = accent,
-                        trackColor = accent.copy(alpha = 0.15f),
-                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
-                    )
-                    items.forEach { acc ->
-                        val bound = linksByAcc[acc.id].orEmpty().mapNotNull { identMap[it] }
-                        AccountRowCard(
-                            account = acc,
-                            boundIdents = bound,
-                            snap = snap,
-                            privacyMask = vm.privacyMask && acc.id !in vm.revealedAccountIds,
-                            isRevealedSingle = acc.id in vm.revealedAccountIds,
-                            selected = acc.id in vm.selectedAccountIds,
-                            inSelectionMode = vm.selectedAccountIds.isNotEmpty(),
-                            onToggleSingleReveal = { vm.toggleRevealAccount(acc.id) },
-                            onClick = { onClickAccount(acc) },
-                            onLongClick = { onLongClickAccount(acc) },
-                            onTogglePin = { vm.togglePinAccount(acc.id, !acc.pinned) },
+                        LinearProgressIndicator(
+                            progress = { (items.size.toFloat() / total).coerceIn(0.05f, 1f) },
+                            color = accent,
+                            trackColor = accent.copy(alpha = 0.15f),
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
                         )
                     }
                 }
+            }
+            items(items, key = { acc -> "cluster_${catKey}_${acc.id}" }) { acc ->
+                val bound = remember(linksByAcc, identMap, acc.id) {
+                    linksByAcc[acc.id].orEmpty().mapNotNull { identMap[it] }
+                }
+                AccountRowCard(
+                    account = acc,
+                    boundIdents = bound,
+                    snap = snap,
+                    privacyMask = vm.privacyMask && acc.id !in vm.revealedAccountIds,
+                    isRevealedSingle = acc.id in vm.revealedAccountIds,
+                    selected = acc.id in vm.selectedAccountIds,
+                    inSelectionMode = vm.selectedAccountIds.isNotEmpty(),
+                    onToggleSingleReveal = { vm.toggleRevealAccount(acc.id) },
+                    onClick = { onClickAccount(acc) },
+                    onLongClick = { onLongClickAccount(acc) },
+                    onTogglePin = { vm.togglePinAccount(acc.id, !acc.pinned) },
+                )
             }
         }
     }
@@ -1205,6 +1196,8 @@ internal fun AccountDetailBottomSheet(
     var updateCredInitialKind by remember(account.id) { mutableStateOf<String?>(null) }
     var showRecoveryCodesDialog by remember(account.id) { mutableStateOf(false) }
 
+    SensitiveSurfaceGuard(showPassword || showTotpCode || showAllRecoveryCodes, vm)
+
     LaunchedEffect(
         account.id,
         account.updatedAt,
@@ -1223,15 +1216,17 @@ internal fun AccountDetailBottomSheet(
         }
     }
 
-    LaunchedEffect(detail?.totpSecret) {
+    val totpMeta = remember(detail?.totpSecret) {
         val sec = detail?.totpSecret.orEmpty()
-        if (sec.isEmpty()) return@LaunchedEffect
+        if (sec.isEmpty()) null else runCatching { TotpEngine.parseTotpSecret(sec) }.getOrNull()
+    }
+    LaunchedEffect(totpMeta) {
+        if (totpMeta == null) {
+            totpResult = null
+            return@LaunchedEffect
+        }
         while (true) {
-            totpResult = try {
-                TotpEngine.generateTotp(sec)
-            } catch (_: Exception) {
-                null
-            }
+            totpResult = runCatching { TotpEngine.generateTotpFromMeta(totpMeta) }.getOrNull()
             delay(1000L)
         }
     }
@@ -1764,25 +1759,16 @@ internal fun AccountDetailBottomSheet(
     }
 
     if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("彻底删除「${account.platform}」？") },
-            text = {
-                Text(
-                    "删除后将从加密库中永久抹除该账号、历史密码与关联关系，无法撤销。\n\n" +
-                        "附件不进回收站，会跟账号一起删掉；回收站里只留账号本身，不包含附件。",
-                )
+        ConfirmAlertDialog(
+            title = "彻底删除「${account.platform}」？",
+            message = "删除后将从加密库中永久抹除该账号、历史密码与关联关系，无法撤销。\n\n" +
+                "附件不进回收站，会跟账号一起删掉；回收站里只留账号本身，不包含附件。",
+            confirmText = "确认删除",
+            onDismiss = { confirmDelete = false },
+            onConfirm = {
+                confirmDelete = false
+                onDelete()
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmDelete = false
-                        onDelete()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) { Text("确认删除") }
-            },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
         )
     }
 }
@@ -1841,8 +1827,7 @@ private fun UpdateCredentialDialog(
     var showCurPw by remember { mutableStateOf(false) }
     var saveOldPw by remember { mutableStateOf(true) }
     var showGenPanel by remember { mutableStateOf(false) }
-    var genLength by remember { mutableFloatStateOf(18f) }
-    var genSegments by remember { mutableStateOf(false) }
+    SensitiveSurfaceGuard(showNewPw || showCurPw, vm)
 
     val boundSameKind = boundIdentities.filter { it.kind == kind }
     var oldIid by remember(kind, boundIdentities) { mutableStateOf(boundSameKind.firstOrNull()?.id) }
@@ -1944,29 +1929,9 @@ private fun UpdateCredentialDialog(
                         Text("强密码生成器")
                     }
                     if (showGenPanel) {
-                        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp)) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text("长度：${genLength.toInt()} 位", style = MaterialTheme.typography.labelSmall)
-                                Slider(value = genLength, onValueChange = { genLength = it }, valueRange = 8f..32f)
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(checked = genSegments, onCheckedChange = { genSegments = it })
-                                    Text("易读分段口令", style = MaterialTheme.typography.bodySmall)
-                                    Spacer(Modifier.weight(1f))
-                                    Button(
-                                        onClick = {
-                                            newPw = PasswordTools.generatePassword(
-                                                length = genLength.toInt(),
-                                                mode = if (genSegments) "segments" else "random",
-                                                excludeAmbiguous = true,
-                                            )
-                                            showNewPw = true
-                                        },
-                                    ) { Text("生成填入") }
-                                }
-                            }
+                        PasswordGeneratorPanel(initialLength = 18f) { pw ->
+                            newPw = pw
+                            showNewPw = true
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2080,6 +2045,7 @@ private fun RecoveryCodesDialog(
     onDismiss: () -> Unit,
     onSaved: () -> Unit,
 ) {
+    SensitiveSurfaceGuard(true, vm)
     var raw by remember { mutableStateOf("") }
     var chunkChoice by remember { mutableIntStateOf(0) }
     var customLen by remember { mutableStateOf("") }
@@ -2245,8 +2211,7 @@ internal fun AccountEditorDialog(
     onDismiss: () -> Unit,
     onSaved: (Long) -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    SensitiveSurfaceGuard(true, vm)
 
     var platform by remember(editing) { mutableStateOf(editing?.platform.orEmpty()) }
     var username by remember(editing) { mutableStateOf(editing?.username.orEmpty()) }
@@ -2280,28 +2245,21 @@ internal fun AccountEditorDialog(
 
     var showPwGenPanel by remember { mutableStateOf(false) }
     var showQrCamera by remember { mutableStateOf(false) }
-    var genLength by remember { mutableFloatStateOf(16f) }
-    var genSegments by remember { mutableStateOf(false) }
 
-    val qrPhotoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val decoded = QrCodeScanner.decodeFromImageUri(context, uri)
-                if (decoded != null) {
-                    try {
-                        TotpEngine.parseTotpSecret(decoded)
-                        totpSecret = decoded
-                        totpLoaded = true
-                        vm.showToast("已识别 2FA 二维码")
-                    } catch (e: Exception) {
-                        vm.showToast(e.message ?: "二维码不是有效 2FA 密钥", isError = true)
-                    }
-                } else {
-                    vm.showToast("未在图片中识别到二维码", isError = true)
-                }
-            }
+    val launchQrPhoto = rememberQrPhotoPickerLauncher(vm) { decoded ->
+        try {
+            TotpEngine.parseTotpSecret(decoded)
+            totpSecret = decoded
+            totpLoaded = true
+            vm.showToast("已识别 2FA 二维码")
+        } catch (e: Exception) {
+            vm.showToast(e.message ?: "二维码不是有效 2FA 密钥", isError = true)
         }
     }
+    val openQrCamera = rememberCameraPermissionAction(
+        vm = vm,
+        deniedMessage = "未授予相机权限，请改用旁边的相册选码或手动输入",
+    ) { showQrCamera = true }
 
     LaunchedEffect(editing?.id) {
         if (editing != null) {
@@ -2357,24 +2315,9 @@ internal fun AccountEditorDialog(
                     }
                 }
                 if (showPwGenPanel) {
-                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp)) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("长度：${genLength.toInt()} 位", style = MaterialTheme.typography.labelSmall)
-                            Slider(value = genLength, onValueChange = { genLength = it }, valueRange = 8f..32f)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(checked = genSegments, onCheckedChange = { genSegments = it })
-                                Text("易读分段口令", style = MaterialTheme.typography.bodySmall)
-                                Spacer(Modifier.weight(1f))
-                                Button(onClick = {
-                                    password = PasswordTools.generatePassword(
-                                        length = genLength.toInt(),
-                                        mode = if (genSegments) "segments" else "random",
-                                        excludeAmbiguous = true,
-                                    )
-                                    clearPassword = false
-                                }) { Text("生成填入") }
-                            }
-                        }
+                    PasswordGeneratorPanel(initialLength = 16f) { pw ->
+                        password = pw
+                        clearPassword = false
                     }
                 }
 
@@ -2409,15 +2352,11 @@ internal fun AccountEditorDialog(
                     },
                     label = { Text("2FA 密钥（Base32 或 otpauth://）") },
                     trailingIcon = {
-                        // 相机扫码与相册选图各给一个入口：默认手边就是码，扫一扫最快；相册留给屏幕截图
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { showQrCamera = true }) {
+                            IconButton(onClick = openQrCamera) {
                                 Icon(Icons.Default.CameraAlt, contentDescription = "打开相机扫 2FA 二维码")
                             }
-                            IconButton(onClick = {
-                                vm.suppressShieldForPicker()
-                                qrPhotoLauncher.launch("image/*")
-                            }) {
+                            IconButton(onClick = launchQrPhoto) {
                                 Icon(Icons.Default.QrCodeScanner, contentDescription = "从图片识别 2FA 二维码")
                             }
                         }

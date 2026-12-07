@@ -70,6 +70,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.pwgraph.android.ui.PwGraphViewModel
+import com.pwgraph.android.ui.common.SensitiveSurfaceGuard
 
 @Composable
 fun GateScreen(vm: PwGraphViewModel) {
@@ -238,6 +239,7 @@ private fun InitVaultCard(
     var devicePin by remember { mutableStateOf("") }
     var hintText by remember { mutableStateOf("") }
     var showPw by remember { mutableStateOf(false) }
+    SensitiveSurfaceGuard(showPw, vm)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -420,6 +422,7 @@ private fun UnlockVaultCard(
     var passwordInput by remember { mutableStateOf("") }
     var pinInput by remember { mutableStateOf("") }
     var showPw by remember { mutableStateOf(false) }
+    SensitiveSurfaceGuard(showPw, vm)
     val wordCount = status.pwGroups.coerceIn(2, 8)
     val wordInputs = remember(wordCount) { mutableStateListOf("", "", "", "", "", "", "", "") }
 

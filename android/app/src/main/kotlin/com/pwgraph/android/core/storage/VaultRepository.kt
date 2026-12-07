@@ -85,6 +85,7 @@ class VaultRepository(
     private var keyBytes: ByteArray? = null
     private var memSession: SqlSession? = null
     private var headerMeta: MutableMap<String, String> = linkedMapOf()
+    private var syncIdentityEnsured: Boolean = false
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -120,16 +121,20 @@ class VaultRepository(
             accounts: List<AccountSummary>,
             identities: List<IdentityItem>,
         ): Pair<Map<Long, Long>, Map<Long, IdentityItem>> {
+            val hostByEmail = HashMap<String, AccountSummary>(accounts.size)
+            for (a in accounts) {
+                val u = a.username.trim().lowercase()
+                if ('@' in u && isNativeEmailAccount(a.platform, u)) {
+                    hostByEmail.putIfAbsent(u, a)
+                }
+            }
             val identToAcc = linkedMapOf<Long, Long>()
             val accToIdent = linkedMapOf<Long, IdentityItem>()
             for (ident in identities) {
                 if (ident.kind != "email") continue
                 val valLower = ident.value.trim().lowercase()
                 if (valLower.isEmpty()) continue
-                val host = accounts.firstOrNull { a ->
-                    a.username.trim().lowercase() == valLower &&
-                        isNativeEmailAccount(a.platform, a.username)
-                }
+                val host = hostByEmail[valLower]
                 if (host != null && !accToIdent.containsKey(host.id)) {
                     identToAcc[ident.id] = host.id
                     accToIdent[host.id] = ident
@@ -206,15 +211,19 @@ class VaultRepository(
                 throw SecurityException("云端备份密钥不匹配")
             }
 
-            sqlEngine.openFromBytes(sqliteBytes).use { tmp ->
-                val tables = tmp.query(
-                    "SELECT name FROM sqlite_master WHERE type='table'",
-                ).map { it.getString("name") }.toSet()
-                if (!tables.containsAll(setOf("meta", "accounts", "identities"))) {
-                    matchedKey.fill(0)
-                    throw IllegalArgumentException("密码库结构不完整")
+            return try {
+                sqlEngine.openFromBytes(sqliteBytes).use { tmp ->
+                    val tables = tmp.query(
+                        "SELECT name FROM sqlite_master WHERE type='table'",
+                    ).map { it.getString("name") }.toSet()
+                    if (!tables.containsAll(setOf("meta", "accounts", "identities"))) {
+                        matchedKey.fill(0)
+                        throw IllegalArgumentException("密码库结构不完整")
+                    }
+                    summarizeSession(tmp) to matchedKey
                 }
-                return summarizeSession(tmp) to matchedKey
+            } finally {
+                sqliteBytes.fill(0)
             }
         }
 
@@ -364,6 +373,7 @@ class VaultRepository(
      * 这类断言能直接查库，而不是靠业务方法反推。
      */
     internal fun <T> inspectSession(block: (SqlSession) -> T): T = synchronized(ioLock) {
+        syncIdentityEnsured = false
         block(requireSession())
     }
 
@@ -393,34 +403,41 @@ class VaultRepository(
         return headerMeta["salt"].orEmpty() to (headerMeta["key_epoch"] ?: "1")
     }
 
+    private fun buildPublicStatus(
+        exists: Boolean,
+        isPwv1: Boolean,
+        get: (String) -> String?,
+    ): VaultPublicStatus {
+        val salt = get("salt").orEmpty()
+        val check = get("check").orEmpty()
+        val qsalt = get("qsalt").orEmpty()
+        val fwrap = get("fwrap").orEmpty()
+        val pwMode = get("pw_mode")?.trim()?.ifEmpty { "single" } ?: "single"
+        val pwGroups = (get("pw_groups")?.toIntOrNull() ?: 4).coerceIn(2, 8)
+        return VaultPublicStatus(
+            exists = exists,
+            initialized = salt.isNotEmpty() && check.isNotEmpty(),
+            isPwv1 = isPwv1,
+            hasQuick = qsalt.isNotEmpty(),
+            hasKeyfile = fwrap.isNotEmpty(),
+            pwMode = pwMode,
+            pwGroups = pwGroups,
+            name = get("name").orEmpty(),
+            hintText = get("hint_text").orEmpty(),
+            bootLock = get("boot_lock") == "1",
+            salt = salt,
+            check = check,
+            kdfN = VaultCrypto.parseKdfN(get("kdf_n")),
+        )
+    }
+
     fun readPublicStatus(): VaultPublicStatus = synchronized(ioLock) {
         if (memSession != null) {
             val s = memSession!!
-            val salt = getMeta(s, "salt").orEmpty()
-            val check = getMeta(s, "check").orEmpty()
-            val qsalt = getMeta(s, "qsalt").orEmpty()
-            val fwrap = getMeta(s, "fwrap").orEmpty()
-            val pwMode = getMeta(s, "pw_mode")?.trim()?.ifEmpty { "single" } ?: "single"
-            val pwGroups = (getMeta(s, "pw_groups")?.toIntOrNull() ?: 4).coerceIn(2, 8)
-            val name = getMeta(s, "name").orEmpty()
-            val hintText = if (qsalt.isNotEmpty()) getMeta(s, "hint_text").orEmpty() else getMeta(s, "hint_text").orEmpty()
-            val bootLock = getMeta(s, "boot_lock") == "1"
-            val kdfN = VaultCrypto.parseKdfN(getMeta(s, "kdf_n"))
-            return@synchronized VaultPublicStatus(
+            return@synchronized buildPublicStatus(
                 exists = dbFile.exists() && dbFile.length() > 0,
-                initialized = salt.isNotEmpty() && check.isNotEmpty(),
                 isPwv1 = true,
-                hasQuick = qsalt.isNotEmpty(),
-                hasKeyfile = fwrap.isNotEmpty(),
-                pwMode = pwMode,
-                pwGroups = pwGroups,
-                name = name,
-                hintText = hintText,
-                bootLock = bootLock,
-                salt = salt,
-                check = check,
-                kdfN = kdfN,
-            )
+            ) { getMeta(s, it) }
         }
 
         if (!dbFile.exists() || dbFile.length() == 0L) {
@@ -445,61 +462,18 @@ class VaultRepository(
         if (VaultCrypto.isPwv1(raw)) {
             val parts = VaultCrypto.parsePwv1Bytes(raw)
             headerMeta = parts.headerMeta.toMutableMap()
-            val m = parts.headerMeta
-            val salt = m["salt"].orEmpty()
-            val check = m["check"].orEmpty()
-            val qsalt = m["qsalt"].orEmpty()
-            val fwrap = m["fwrap"].orEmpty()
-            val pwMode = m["pw_mode"]?.trim()?.ifEmpty { "single" } ?: "single"
-            val pwGroups = (m["pw_groups"]?.toIntOrNull() ?: 4).coerceIn(2, 8)
-            val name = m["name"].orEmpty()
-            val hintText = m["hint_text"].orEmpty()
-            val bootLock = m["boot_lock"] == "1"
-            val kdfN = VaultCrypto.parseKdfN(m["kdf_n"])
-            return@synchronized VaultPublicStatus(
+            return@synchronized buildPublicStatus(
                 exists = true,
-                initialized = salt.isNotEmpty() && check.isNotEmpty(),
                 isPwv1 = true,
-                hasQuick = qsalt.isNotEmpty(),
-                hasKeyfile = fwrap.isNotEmpty(),
-                pwMode = pwMode,
-                pwGroups = pwGroups,
-                name = name,
-                hintText = hintText,
-                bootLock = bootLock,
-                salt = salt,
-                check = check,
-                kdfN = kdfN,
-            )
+            ) { parts.headerMeta[it] }
         }
 
         if (VaultCrypto.isLegacySqlite(raw)) {
             sqlEngine.openLegacyFile(dbFile.absolutePath).use { con ->
-                val salt = getMeta(con, "salt").orEmpty()
-                val check = getMeta(con, "check").orEmpty()
-                val qsalt = getMeta(con, "qsalt").orEmpty()
-                val fwrap = getMeta(con, "fwrap").orEmpty()
-                val pwMode = getMeta(con, "pw_mode")?.trim()?.ifEmpty { "single" } ?: "single"
-                val pwGroups = (getMeta(con, "pw_groups")?.toIntOrNull() ?: 4).coerceIn(2, 8)
-                val name = getMeta(con, "name").orEmpty()
-                val hintText = getMeta(con, "hint_text").orEmpty()
-                val bootLock = getMeta(con, "boot_lock") == "1"
-                val kdfN = VaultCrypto.parseKdfN(getMeta(con, "kdf_n"))
-                return@synchronized VaultPublicStatus(
+                return@synchronized buildPublicStatus(
                     exists = true,
-                    initialized = salt.isNotEmpty() && check.isNotEmpty(),
                     isPwv1 = false,
-                    hasQuick = qsalt.isNotEmpty(),
-                    hasKeyfile = fwrap.isNotEmpty(),
-                    pwMode = pwMode,
-                    pwGroups = pwGroups,
-                    name = name,
-                    hintText = hintText,
-                    bootLock = bootLock,
-                    salt = salt,
-                    check = check,
-                    kdfN = kdfN,
-                )
+                ) { getMeta(con, it) }
             }
         }
 
@@ -664,7 +638,11 @@ class VaultRepository(
             val parts = VaultCrypto.parsePwv1Bytes(raw)
             val sqliteBytes = VaultCrypto.decryptPwv1Payload(key, parts.nonce, parts.ciphertext)
             val needsHeaderScrub = parts.headerMeta.keys.any { it !in VaultCrypto.PUBLIC_HEADER_META_KEYS }
-            val session = sqlEngine.openFromBytes(sqliteBytes)
+            val session = try {
+                sqlEngine.openFromBytes(sqliteBytes)
+            } finally {
+                sqliteBytes.fill(0)
+            }
             try {
                 ensureSchema(session)
                 val pubHeader = mountPwv1Con(session, parts.headerMeta)
@@ -723,6 +701,7 @@ class VaultRepository(
         } catch (_: Exception) {
         }
         memSession = null
+        syncIdentityEnsured = false
         keyBytes?.fill(0)
         keyBytes = null
     }
@@ -750,8 +729,13 @@ class VaultRepository(
         val parts = VaultCrypto.parsePwv1Bytes(raw)
         val sqliteBytes = VaultCrypto.decryptPwv1Payload(key, parts.nonce, parts.ciphertext)
         val needsHeaderScrub = parts.headerMeta.keys.any { it !in VaultCrypto.PUBLIC_HEADER_META_KEYS }
-        val newSession = sqlEngine.openFromBytes(sqliteBytes)
+        val newSession = try {
+            sqlEngine.openFromBytes(sqliteBytes)
+        } finally {
+            sqliteBytes.fill(0)
+        }
         try {
+            syncIdentityEnsured = false
             ensureSchema(newSession)
             val pubHeader = mountPwv1Con(newSession, parts.headerMeta)
             val outBlob = if (needsHeaderScrub) {
@@ -985,60 +969,67 @@ class VaultRepository(
         /** 与 changeMasterPassword 同一个必填联动口：漏传就会留下解不开的配对密钥，交给编译器拦。 */
         onKeyChanged: (oldKey: ByteArray, newKey: ByteArray) -> Boolean,
     ): Int = synchronized(ioLock) {
-        // 新版（v2）密钥文件归电脑端管：手机只做「只读清单 + 解锁」。
-        // 先拦一句说清楚，否则 v2 文本进 base64 解码会报成含糊的「密钥不对或已作废」，
-        // 用户会一直换 U 盘试。
         if (keyfileB64.trim().startsWith(KeyfileCrypto.KEYFILE_V2_PREFIX)) {
             throw UnsupportedOperationException(
                 "这是新版救援密钥：手机端可以用它直接解锁，重置主密码请到电脑端操作。"
             )
         }
-        val oldKey = unlockWithKeyfile(keyfileB64)
-        val s = requireSession()
         val cleanNew = VaultCrypto.normalizePassword(newMasterPassword.trim())
         if (cleanNew.length < 8) {
             throw IllegalArgumentException("新主密码至少 8 位")
         }
-        val newSalt = Base64.getEncoder().encodeToString(VaultCrypto.randomBytes(16))
-        val newKey = VaultCrypto.deriveKey(cleanNew, newSalt, VaultCrypto.SCRYPT_N_STRONG)
-        val newCheck = VaultCrypto.encryptField(newKey, "vault-ok")
-            ?: throw IllegalStateException("check encryption failed")
         val kfBytes = try {
             Base64.getDecoder().decode(keyfileB64.trim())
         } catch (_: Exception) {
             throw SecurityException("救援密钥不对或已作废")
         }
         if (kfBytes.size != VaultCrypto.KEY_LEN) {
+            kfBytes.fill(0)
             throw SecurityException("救援密钥不对或已作废")
         }
-        val metaUpdates = linkedMapOf(
-            "salt" to newSalt,
-            "kdf_n" to VaultCrypto.SCRYPT_N_STRONG.toString(),
-            "check" to newCheck,
-            // 密钥文件是最后一道找回手段：重置后用它把新主钥匙重新包一遍，
-            // 让它继续可用，而不是作废。只有用户主动「停用密钥文件」才会删掉。
-            // 世代号由 reencryptAllInternal 统一写成换钥匙后的新值，这里不能写旧值。
-            "fwrap" to (VaultCrypto.encryptField(kfBytes, Base64.getEncoder().encodeToString(newKey))
-                ?: throw IllegalStateException("fwrap encryption failed")),
-        )
-        val changed = reencryptAllInternal(
-            s = s,
-            oldKey = oldKey,
-            newKey = newKey,
-            metaUpdates = metaUpdates,
-            deleteMetaKeys = listOf("qsalt", "wrap", "qver", "qenv", "hint", "hint_positions"),
-        )
-        // 新库已经落盘之后才重封配对密钥；旧钥匙还是本次解密出的那一把，尚未释放。
-        // reencrypt 在 finally 里零化了传入的 newKey，真钥匙要从当前会话再取一份。
-        val rotatedKey = requireKey().copyOf()
-        try {
-            notifyKeyRotated(oldKey, rotatedKey, onKeyChanged)
-        } finally {
-            rotatedKey.fill(0)
+        val oldKey = try {
+            unlockWithKeyfile(keyfileB64)
+        } catch (e: Exception) {
+            kfBytes.fill(0)
+            throw e
         }
-        oldKey.fill(0)
-        newKey.fill(0)
-        return@synchronized changed
+        try {
+            val s = requireSession()
+            val newSalt = Base64.getEncoder().encodeToString(VaultCrypto.randomBytes(16))
+            val newKey = VaultCrypto.deriveKey(cleanNew, newSalt, VaultCrypto.SCRYPT_N_STRONG)
+            val newCheck = VaultCrypto.encryptField(newKey, "vault-ok")
+                ?: run {
+                    newKey.fill(0)
+                    throw IllegalStateException("check encryption failed")
+                }
+            val metaUpdates = linkedMapOf(
+                "salt" to newSalt,
+                "kdf_n" to VaultCrypto.SCRYPT_N_STRONG.toString(),
+                "check" to newCheck,
+                "fwrap" to (VaultCrypto.encryptField(kfBytes, Base64.getEncoder().encodeToString(newKey))
+                    ?: run {
+                        newKey.fill(0)
+                        throw IllegalStateException("fwrap encryption failed")
+                    }),
+            )
+            val changed = reencryptAllInternal(
+                s = s,
+                oldKey = oldKey,
+                newKey = newKey,
+                metaUpdates = metaUpdates,
+                deleteMetaKeys = listOf("qsalt", "wrap", "qver", "qenv", "hint", "hint_positions"),
+            )
+            val rotatedKey = requireKey().copyOf()
+            try {
+                notifyKeyRotated(oldKey, rotatedKey, onKeyChanged)
+            } finally {
+                rotatedKey.fill(0)
+            }
+            return@synchronized changed
+        } finally {
+            kfBytes.fill(0)
+            oldKey.fill(0)
+        }
     }
 
     /**
@@ -1070,6 +1061,7 @@ class VaultRepository(
         deleteMetaKeys: List<String>,
     ): Int {
         val prevKey = oldKey.copyOf()
+        var restoredPrevKey = false
         try {
             val accRows = s.query("SELECT id, password_enc, totp_enc, custom_fields_enc FROM accounts")
             val histRows = s.query("SELECT id, password_enc FROM password_history")
@@ -1077,6 +1069,7 @@ class VaultRepository(
             data class AccEncUpdate(val id: Long, val pw: String?, val totp: String?, val cf: String?)
             val accUpdates = ArrayList<AccEncUpdate>()
             var changed = 0
+            val corrupted = ArrayList<Triple<String, Long, String>>()
 
             for (r in accRows) {
                 val id = r.getLong("id")
@@ -1087,28 +1080,30 @@ class VaultRepository(
                 var newTotp = totpEnc
                 var newCf = cfEnc
                 var touched = false
-                if (!pwEnc.isNullOrEmpty()) {
-                    val plain = VaultCrypto.decryptField(oldKey, pwEnc)
-                    newPw = VaultCrypto.encryptField(newKey, plain)
-                    changed++
-                    touched = true
-                }
-                if (!totpEnc.isNullOrEmpty()) {
-                    val plain = VaultCrypto.decryptField(oldKey, totpEnc)
-                    newTotp = VaultCrypto.encryptField(newKey, plain)
-                    touched = true
-                }
-                if (!cfEnc.isNullOrEmpty()) {
-                    val plain = VaultCrypto.decryptField(oldKey, cfEnc)
-                    newCf = VaultCrypto.encryptField(newKey, plain)
-                    touched = true
-                }
-                if (touched) {
-                    accUpdates.add(AccEncUpdate(id, newPw, newTotp, newCf))
+                try {
+                    if (!pwEnc.isNullOrEmpty()) {
+                        val plain = VaultCrypto.decryptField(oldKey, pwEnc)
+                        newPw = VaultCrypto.encryptField(newKey, plain)
+                        changed++
+                        touched = true
+                    }
+                    if (!totpEnc.isNullOrEmpty()) {
+                        val plain = VaultCrypto.decryptField(oldKey, totpEnc)
+                        newTotp = VaultCrypto.encryptField(newKey, plain)
+                        touched = true
+                    }
+                    if (!cfEnc.isNullOrEmpty()) {
+                        val plain = VaultCrypto.decryptField(oldKey, cfEnc)
+                        newCf = VaultCrypto.encryptField(newKey, plain)
+                        touched = true
+                    }
+                    if (touched) {
+                        accUpdates.add(AccEncUpdate(id, newPw, newTotp, newCf))
+                    }
+                } catch (_: Exception) {
+                    corrupted.add(Triple("accounts", id, "账号密文解不开"))
                 }
             }
-
-            val corrupted = ArrayList<Triple<String, Long, String>>()
 
             val histUpdates = ArrayList<Pair<Long, String>>()
             for (r in histRows) {
@@ -1142,11 +1137,15 @@ class VaultRepository(
                         blob.copyOfRange(12, blob.size),
                         ATTACH_AAD,
                     )
-                    val (nonce, ct) = VaultCrypto.encryptAesGcm(newKey, plain, ATTACH_AAD)
-                    val out = ByteArray(nonce.size + ct.size)
-                    System.arraycopy(nonce, 0, out, 0, nonce.size)
-                    System.arraycopy(ct, 0, out, nonce.size, ct.size)
-                    attachUpdates.add(atid to out)
+                    try {
+                        val (nonce, ct) = VaultCrypto.encryptAesGcm(newKey, plain, ATTACH_AAD)
+                        val out = ByteArray(nonce.size + ct.size)
+                        System.arraycopy(nonce, 0, out, 0, nonce.size)
+                        System.arraycopy(ct, 0, out, nonce.size, ct.size)
+                        attachUpdates.add(atid to out)
+                    } finally {
+                        plain.fill(0)
+                    }
                 } catch (_: Exception) {
                     corrupted.add(Triple("attachments", atid, "附件密文解不开"))
                 }
@@ -1252,8 +1251,10 @@ class VaultRepository(
         } catch (e: Exception) {
             keyBytes?.fill(0)
             keyBytes = prevKey
+            restoredPrevKey = true
             throw e
         } finally {
+            if (!restoredPrevKey) prevKey.fill(0)
             newKey.fill(0)
         }
     }
@@ -1597,6 +1598,31 @@ class VaultRepository(
         return (this as? JsonPrimitive)?.content
     }
 
+    private fun snapshotLinksCon(
+        s: SqlSession,
+        whereCol: String,
+        uidCol: String,
+        joinTable: String,
+        joinOnCol: String,
+        entityId: Long,
+    ): List<JsonObject> = s.query(
+        "SELECT l.relation, l.$uidCol, p.uid AS peer_uid FROM links l " +
+            "LEFT JOIN $joinTable p ON p.id = l.$joinOnCol WHERE l.$whereCol=?",
+        listOf(entityId),
+    ).map { l ->
+        buildJsonObject {
+            put("relation", JsonPrimitive(l.getStringOrNull("relation") ?: "bound"))
+            // uid 回填是写盘时才做的，删得早的时候外键列可能还是空，用父表 uid 兜底
+            put(
+                uidCol,
+                JsonPrimitive(
+                    l.getStringOrNull(uidCol)?.takeIf { it.isNotEmpty() }
+                        ?: l.getStringOrNull("peer_uid") ?: "",
+                ),
+            )
+        }
+    }
+
     /** 账号整条快照：账号行 + 密码历史 + 绑定关系（带 identity_uid，否则恢复后同步关联会断）。 */
     private fun snapshotAccountCon(s: SqlSession, accountId: Long): Pair<String, JsonObject>? {
         val row = s.queryOne("SELECT * FROM accounts WHERE id=?", listOf(accountId)) ?: return null
@@ -1610,23 +1636,7 @@ class VaultRepository(
                 put("changed_at", JsonPrimitive(h.getStringOrNull("changed_at") ?: ""))
             }
         }
-        val links = s.query(
-            "SELECT l.relation, l.identity_uid, i.uid AS ident_uid FROM links l " +
-                "LEFT JOIN identities i ON i.id = l.identity_id WHERE l.account_id=?",
-            listOf(accountId),
-        ).map { l ->
-            buildJsonObject {
-                put("relation", JsonPrimitive(l.getStringOrNull("relation") ?: "bound"))
-                // uid 回填是写盘时才做的，删得早的时候外键列可能还是空，用父表 uid 兜底
-                put(
-                    "identity_uid",
-                    JsonPrimitive(
-                        l.getStringOrNull("identity_uid")?.takeIf { it.isNotEmpty() }
-                            ?: l.getStringOrNull("ident_uid") ?: "",
-                    ),
-                )
-            }
-        }
+        val links = snapshotLinksCon(s, "account_id", "identity_uid", "identities", "identity_id", accountId)
         val payload = buildJsonObject {
             put("account", rowToJsonObject(row, accCols))
             put("history", JsonArray(history))
@@ -1638,22 +1648,7 @@ class VaultRepository(
     private fun snapshotIdentityCon(s: SqlSession, identityId: Long): Pair<String, JsonObject>? {
         val row = s.queryOne("SELECT * FROM identities WHERE id=?", listOf(identityId)) ?: return null
         val idCols = columnNames(s, "identities")
-        val links = s.query(
-            "SELECT l.relation, l.account_uid, a.uid AS acc_uid FROM links l " +
-                "LEFT JOIN accounts a ON a.id = l.account_id WHERE l.identity_id=?",
-            listOf(identityId),
-        ).map { l ->
-            buildJsonObject {
-                put("relation", JsonPrimitive(l.getStringOrNull("relation") ?: "bound"))
-                put(
-                    "account_uid",
-                    JsonPrimitive(
-                        l.getStringOrNull("account_uid")?.takeIf { it.isNotEmpty() }
-                            ?: l.getStringOrNull("acc_uid") ?: "",
-                    ),
-                )
-            }
-        }
+        val links = snapshotLinksCon(s, "identity_id", "account_uid", "accounts", "account_id", identityId)
         val payload = buildJsonObject {
             put("identity", rowToJsonObject(row, idCols))
             put("links", JsonArray(links))
@@ -1706,19 +1701,21 @@ class VaultRepository(
         newId
     }
 
-    private fun restoreAccountCon(s: SqlSession, payload: JsonObject): Long {
-        val accEl = payload["account"] as? JsonObject
-            ?: throw IllegalArgumentException("这条快照已损坏，无法恢复")
-        var uid = accEl["uid"].asText()
-        if (uid.isNotEmpty() && s.queryOne("SELECT 1 AS x FROM accounts WHERE uid=?", listOf(uid)) != null) {
-            throw IllegalArgumentException("这个账号已经恢复过，或已在另一端重建，不用再恢复")
+    private fun restoreRowFromSnapshot(
+        s: SqlSession,
+        table: String,
+        entityEl: JsonObject,
+        dupMsg: String,
+    ): Pair<Long, String> {
+        var uid = entityEl["uid"].asText()
+        if (uid.isNotEmpty() && s.queryOne("SELECT 1 AS x FROM $table WHERE uid=?", listOf(uid)) != null) {
+            throw IllegalArgumentException(dupMsg)
         }
         if (uid.isEmpty()) uid = SyncProtocol.newUid()
-        // 快照是旧版本写的，列可能已变，按当前表结构过滤，不让旧快照直接报错
-        val validCols = columnNames(s, "accounts").toSet()
+        val validCols = columnNames(s, table).toSet()
         val cols = mutableListOf<String>()
         val vals = mutableListOf<Any?>()
-        for ((k, v) in accEl) {
+        for ((k, v) in entityEl) {
             if (k == "id" || k !in validCols) continue
             cols.add(k)
             vals.add(if (k == "updated_at") nowIso() else v.asTextOrNull())
@@ -1728,8 +1725,53 @@ class VaultRepository(
             vals.add(uid)
         }
         val newId = s.insert(
-            "INSERT INTO accounts(${cols.joinToString(",")}) VALUES(${cols.joinToString(",") { "?" }})",
+            "INSERT INTO $table(${cols.joinToString(",")}) VALUES(${cols.joinToString(",") { "?" }})",
             vals,
+        )
+        return newId to uid
+    }
+
+    private fun restoreLinksFromSnapshot(
+        s: SqlSession,
+        linksArr: JsonArray?,
+        isAccount: Boolean,
+        selfId: Long,
+        selfUid: String,
+    ) {
+        val linkCols = columnNames(s, "links").toSet()
+        val peerUidKey = if (isAccount) "identity_uid" else "account_uid"
+        val peerTable = if (isAccount) "identities" else "accounts"
+        for (l in linksArr.orEmpty()) {
+            val lo = l as? JsonObject ?: continue
+            val peerUid = lo[peerUidKey].asText()
+            if (peerUid.isEmpty()) continue
+            val peer = s.queryOne("SELECT id FROM $peerTable WHERE uid=?", listOf(peerUid)) ?: continue
+            val accId = if (isAccount) selfId else peer.getLong("id")
+            val identId = if (isAccount) peer.getLong("id") else selfId
+            val accUid = if (isAccount) selfUid else peerUid
+            val identUid = if (isAccount) peerUid else selfUid
+            val sqlCols = mutableListOf("account_id", "identity_id", "relation")
+            val sqlVals = mutableListOf<Any?>(accId, identId, lo["relation"].asText().ifEmpty { "bound" })
+            if ("account_uid" in linkCols) {
+                sqlCols.add("account_uid")
+                sqlVals.add(accUid)
+            }
+            if ("identity_uid" in linkCols) {
+                sqlCols.add("identity_uid")
+                sqlVals.add(identUid)
+            }
+            s.execute(
+                "INSERT OR IGNORE INTO links(${sqlCols.joinToString(",")}) VALUES(${sqlCols.joinToString(",") { "?" }})",
+                sqlVals,
+            )
+        }
+    }
+
+    private fun restoreAccountCon(s: SqlSession, payload: JsonObject): Long {
+        val accEl = payload["account"] as? JsonObject
+            ?: throw IllegalArgumentException("这条快照已损坏，无法恢复")
+        val (newId, uid) = restoreRowFromSnapshot(
+            s, "accounts", accEl, "这个账号已经恢复过，或已在另一端重建，不用再恢复",
         )
         for (h in (payload["history"] as? JsonArray).orEmpty()) {
             val ho = h as? JsonObject ?: continue
@@ -1738,89 +1780,31 @@ class VaultRepository(
                 listOf(newId, uid, ho["password_enc"].asText(), ho["changed_at"].asText()),
             )
         }
-        val linkCols = columnNames(s, "links").toSet()
-        for (l in (payload["links"] as? JsonArray).orEmpty()) {
-            val lo = l as? JsonObject ?: continue
-            val identityUid = lo["identity_uid"].asText()
-            if (identityUid.isEmpty()) continue
-            // 身份节点可能已经被单独删掉，那一部分绑定就跳过
-            val ident = s.queryOne("SELECT id FROM identities WHERE uid=?", listOf(identityUid)) ?: continue
-            val sqlCols = mutableListOf("account_id", "identity_id", "relation")
-            val sqlVals = mutableListOf<Any?>(newId, ident.getLong("id"), lo["relation"].asText().ifEmpty { "bound" })
-            // 跨端外键列一并写回：否则这条绑定再次被删除时快照会丢身份引用
-            if ("account_uid" in linkCols) {
-                sqlCols.add("account_uid")
-                sqlVals.add(uid)
-            }
-            if ("identity_uid" in linkCols) {
-                sqlCols.add("identity_uid")
-                sqlVals.add(identityUid)
-            }
-            s.execute(
-                "INSERT OR IGNORE INTO links(${sqlCols.joinToString(",")}) VALUES(${sqlCols.joinToString(",") { "?" }})",
-                sqlVals,
-            )
-        }
+        restoreLinksFromSnapshot(s, payload["links"] as? JsonArray, true, newId, uid)
         return newId
     }
 
     private fun restoreIdentityCon(s: SqlSession, payload: JsonObject): Long {
         val identEl = payload["identity"] as? JsonObject
             ?: throw IllegalArgumentException("这条快照已损坏，无法恢复")
-        var uid = identEl["uid"].asText()
-        if (uid.isNotEmpty() && s.queryOne("SELECT 1 AS x FROM identities WHERE uid=?", listOf(uid)) != null) {
-            throw IllegalArgumentException("这个身份已经恢复过，不用再恢复")
-        }
-        if (uid.isEmpty()) uid = SyncProtocol.newUid()
-        val validCols = columnNames(s, "identities").toSet()
-        val cols = mutableListOf<String>()
-        val vals = mutableListOf<Any?>()
-        for ((k, v) in identEl) {
-            if (k == "id" || k !in validCols) continue
-            cols.add(k)
-            vals.add(if (k == "updated_at") nowIso() else v.asTextOrNull())
-        }
-        if ("uid" !in cols) {
-            cols.add("uid")
-            vals.add(uid)
-        }
-        val newId = s.insert(
-            "INSERT INTO identities(${cols.joinToString(",")}) VALUES(${cols.joinToString(",") { "?" }})",
-            vals,
+        val (newId, uid) = restoreRowFromSnapshot(
+            s, "identities", identEl, "这个身份已经恢复过，不用再恢复",
         )
-        val linkCols = columnNames(s, "links").toSet()
-        for (l in (payload["links"] as? JsonArray).orEmpty()) {
-            val lo = l as? JsonObject ?: continue
-            val accountUid = lo["account_uid"].asText()
-            if (accountUid.isEmpty()) continue
-            val acc = s.queryOne("SELECT id FROM accounts WHERE uid=?", listOf(accountUid)) ?: continue
-            val sqlCols = mutableListOf("account_id", "identity_id", "relation")
-            val sqlVals = mutableListOf<Any?>(acc.getLong("id"), newId, lo["relation"].asText().ifEmpty { "bound" })
-            if ("account_uid" in linkCols) {
-                sqlCols.add("account_uid")
-                sqlVals.add(accountUid)
-            }
-            if ("identity_uid" in linkCols) {
-                sqlCols.add("identity_uid")
-                sqlVals.add(uid)
-            }
-            s.execute(
-                "INSERT OR IGNORE INTO links(${sqlCols.joinToString(",")}) VALUES(${sqlCols.joinToString(",") { "?" }})",
-                sqlVals,
-            )
-        }
+        restoreLinksFromSnapshot(s, payload["links"] as? JsonArray, false, newId, uid)
         return newId
     }
 
     /** 彻底删除回收站条目；传 null 则清空。回收站不参与同步，所以不动 revision。 */
     fun purgeTrash(trashId: Long? = null): Int = synchronized(ioLock) {
         val s = requireSession()
-        val count = if (trashId == null) {
-            s.execute("DELETE FROM trash")
-        } else {
-            s.execute("DELETE FROM trash WHERE id=?", listOf(trashId))
+        var count = 0
+        withWriteTransaction(s) {
+            count = if (trashId == null) {
+                s.execute("DELETE FROM trash")
+            } else {
+                s.execute("DELETE FROM trash WHERE id=?", listOf(trashId))
+            }
         }
-        if (count > 0) flushLocked()
         count
     }
 
@@ -2040,6 +2024,34 @@ class VaultRepository(
         VaultCrypto.decryptField(k, row.getStringOrNull("password_enc"))
     }
 
+    /** 批量读取全部含密码账号的明文（供在线泄露检测单次加锁完成，避免 N+1 SQL 查询）。 */
+    fun batchRevealPasswords(accountIds: Set<Long>): Pair<List<Pair<Long, String>>, List<Long>> = synchronized(ioLock) {
+        val s = requireSession()
+        val k = requireKey()
+        val rows = s.query("SELECT id, password_enc FROM accounts WHERE password_enc IS NOT NULL AND password_enc != ''")
+        val ok = ArrayList<Pair<Long, String>>(rows.size)
+        val bad = ArrayList<Long>()
+        val foundIds = HashSet<Long>(rows.size)
+        for (r in rows) {
+            val id = r.getLong("id")
+            if (accountIds.isNotEmpty() && id !in accountIds) continue
+            foundIds.add(id)
+            val pw = try {
+                VaultCrypto.decryptField(k, r.getStringOrNull("password_enc"))
+            } catch (_: Exception) {
+                null
+            }
+            when {
+                pw == null -> bad.add(id)
+                pw.isNotEmpty() -> ok.add(id to pw)
+            }
+        }
+        for (id in accountIds) {
+            if (id !in foundIds) bad.add(id)
+        }
+        ok to bad
+    }
+
     fun revealTotpSecret(accountId: Long): String? = synchronized(ioLock) {
         val s = requireSession()
         val k = requireKey()
@@ -2048,7 +2060,18 @@ class VaultRepository(
         if (enc.isNullOrEmpty()) "" else VaultCrypto.decryptField(k, enc)
     }
 
-    fun listTotp(nowSeconds: Double = System.currentTimeMillis() / 1000.0): List<StoredTotpAccount> = synchronized(ioLock) {
+    data class CachedTotpSource(
+        val id: Long,
+        val platform: String,
+        val username: String,
+        val url: String,
+        val category: String,
+        val pinned: Boolean,
+        val meta: com.pwgraph.android.core.model.TotpMeta? = null,
+        val error: String? = null,
+    )
+
+    fun loadTotpSources(): List<CachedTotpSource> = synchronized(ioLock) {
         val s = requireSession()
         val k = requireKey()
         val rows = s.query(
@@ -2066,14 +2089,35 @@ class VaultRepository(
             try {
                 val secret = VaultCrypto.decryptField(k, r.getStringOrNull("totp_enc"))
                 val meta = TotpEngine.parseTotpSecret(secret)
-                val res = TotpEngine.generateTotp(secret, nowSeconds)
+                CachedTotpSource(id, platform, username, url, category, pinned, meta = meta)
+            } catch (_: Exception) {
+                CachedTotpSource(id, platform, username, url, category, pinned, error = "密钥无法解析")
+            }
+        }
+    }
+
+    fun listTotp(nowSeconds: Double = System.currentTimeMillis() / 1000.0): List<StoredTotpAccount> =
+        loadTotpSources().map { src ->
+            val meta = src.meta
+            if (meta == null) {
                 StoredTotpAccount(
-                    id = id,
-                    platform = platform,
-                    username = username,
-                    url = url,
-                    category = category,
-                    pinned = pinned,
+                    id = src.id,
+                    platform = src.platform,
+                    username = src.username,
+                    url = src.url,
+                    category = src.category,
+                    pinned = src.pinned,
+                    error = src.error ?: "密钥无法解析",
+                )
+            } else {
+                val res = TotpEngine.generateTotpFromMeta(meta, nowSeconds)
+                StoredTotpAccount(
+                    id = src.id,
+                    platform = src.platform,
+                    username = src.username,
+                    url = src.url,
+                    category = src.category,
+                    pinned = src.pinned,
                     code = res.code,
                     remaining = res.remaining,
                     period = res.period,
@@ -2082,19 +2126,8 @@ class VaultRepository(
                     issuer = meta.issuer,
                     label = meta.label,
                 )
-            } catch (_: Exception) {
-                StoredTotpAccount(
-                    id = id,
-                    platform = platform,
-                    username = username,
-                    url = url,
-                    category = category,
-                    pinned = pinned,
-                    error = "密钥无法解析",
-                )
             }
         }
-    }
 
     fun getCustomFields(accountId: Long): List<CustomFieldItem>? = synchronized(ioLock) {
         val s = requireSession()
@@ -2375,11 +2408,14 @@ class VaultRepository(
         val k = requireKey()
 
         val accRows = s.query(
-            "SELECT id, platform, username, url, category, note, created_at, updated_at, " +
-                "COALESCE(pinned, 0) AS pinned, password_enc, custom_fields_enc, " +
-                "(totp_enc IS NOT NULL AND totp_enc != '') AS has_totp, " +
-                "(SELECT COUNT(*) FROM password_history ph WHERE ph.account_id = accounts.id) AS history_count " +
-                "FROM accounts ORDER BY COALESCE(pinned, 0) DESC, platform COLLATE NOCASE",
+            "SELECT a.id, a.platform, a.username, a.url, a.category, a.note, a.created_at, a.updated_at, " +
+                "COALESCE(a.pinned, 0) AS pinned, a.password_enc, a.custom_fields_enc, " +
+                "(a.totp_enc IS NOT NULL AND a.totp_enc != '') AS has_totp, " +
+                "COALESCE(phc.history_count, 0) AS history_count " +
+                "FROM accounts a " +
+                "LEFT JOIN (SELECT account_id, COUNT(*) AS history_count FROM password_history GROUP BY account_id) phc " +
+                "ON phc.account_id = a.id " +
+                "ORDER BY COALESCE(a.pinned, 0) DESC, a.platform COLLATE NOCASE",
         )
         val identities = s.query("SELECT * FROM identities ORDER BY kind, value").map { r ->
             IdentityItem(
@@ -2415,6 +2451,8 @@ class VaultRepository(
         val hashGroups = linkedMapOf<String, MutableList<Long>>()
         val accounts = ArrayList<AccountSummary>(accRows.size)
         val evalCache = linkedMapOf<Long, com.pwgraph.android.core.model.PasswordEvaluation>()
+        val evalByHash = HashMap<String, com.pwgraph.android.core.model.PasswordEvaluation>()
+        val emptyEval = PasswordTools.evaluatePassword("")
 
         for (r in accRows) {
             val id = r.getLong("id")
@@ -2449,12 +2487,12 @@ class VaultRepository(
                 if (plain.isNotEmpty()) {
                     val digest = VaultCrypto.sha256Hex(plain)
                     hashGroups.getOrPut(digest) { ArrayList() }.add(id)
-                    evalCache[id] = PasswordTools.evaluatePassword(plain)
+                    evalCache[id] = evalByHash.getOrPut(digest) { PasswordTools.evaluatePassword(plain) }
                 } else {
-                    evalCache[id] = PasswordTools.evaluatePassword("")
+                    evalCache[id] = emptyEval
                 }
             } else {
-                evalCache[id] = PasswordTools.evaluatePassword("")
+                evalCache[id] = emptyEval
             }
         }
 
@@ -2920,7 +2958,12 @@ class VaultRepository(
             if (v != null && k in VaultCrypto.PUBLIC_HEADER_META_KEYS) {
                 // 明文头里的清单只留 pub/wrap/created_at：备注名是「U 盘藏在哪」这类物理情报，
                 // 锁定态不该看得见。加密区那份完整条目原样保留，不在这里改。
-                out[k] = if (k == "kf_entries") KeyfileCrypto.projectEntries(v) else v
+                if (k == "kf_entries") {
+                    val projected = KeyfileCrypto.projectEntries(v)
+                    if (projected != "[]") out[k] = projected
+                } else {
+                    out[k] = v
+                }
             }
         }
         return out
@@ -3010,7 +3053,7 @@ class VaultRepository(
                     session.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", listOf(mk, mv))
                 }
             }
-            if (memKf.isNotBlank()) {
+            if (memKf.isNotBlank() && KeyfileCrypto.parseEntries(memKf).isNotEmpty()) {
                 // 以加密区为准：头里的投影只是兜底（旧端可能把整个键抹了）
                 session.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('kf_entries', ?)",
@@ -3108,22 +3151,22 @@ class VaultRepository(
             CREATE INDEX IF NOT EXISTS idx_links_ident ON links(identity_id);
             """.trimIndent(),
         )
-        val accCols = session.query("PRAGMA table_info(accounts)").map { it.getString("name") }.toSet()
-        for ((col, def) in listOf(
-            "created_at" to "TEXT",
-            "updated_at" to "TEXT",
-            "pinned" to "INTEGER NOT NULL DEFAULT 0",
-            "totp_enc" to "TEXT",
-            "custom_fields_enc" to "TEXT",
-        )) {
-            if (col !in accCols) {
-                session.exec("ALTER TABLE accounts ADD COLUMN $col $def")
-            }
-        }
-        val idCols = session.query("PRAGMA table_info(identities)").map { it.getString("name") }.toSet()
-        for ((col, def) in listOf("created_at" to "TEXT", "updated_at" to "TEXT")) {
-            if (col !in idCols) {
-                session.exec("ALTER TABLE identities ADD COLUMN $col $def")
+        val schemaMigrations = listOf(
+            "accounts" to listOf(
+                "created_at" to "TEXT",
+                "updated_at" to "TEXT",
+                "pinned" to "INTEGER NOT NULL DEFAULT 0",
+                "totp_enc" to "TEXT",
+                "custom_fields_enc" to "TEXT",
+            ),
+            "identities" to listOf("created_at" to "TEXT", "updated_at" to "TEXT"),
+        )
+        for ((table, cols) in schemaMigrations) {
+            val existing = session.query("PRAGMA table_info($table)").map { it.getString("name") }.toSet()
+            for ((col, def) in cols) {
+                if (col !in existing) {
+                    session.exec("ALTER TABLE $table ADD COLUMN $col $def")
+                }
             }
         }
         ensureSyncIdentity(session)
@@ -3141,51 +3184,69 @@ class VaultRepository(
      */
     private fun ensureSyncIdentity(session: SqlSession): Boolean {
         var changed = false
-        for (table in listOf("accounts", "identities", "links", "categories")) {
-            val cols = session.query("PRAGMA table_info($table)").map { it.getString("name") }.toSet()
-            if ("uid" !in cols) {
-                session.exec("ALTER TABLE $table ADD COLUMN uid TEXT")
+        if (!syncIdentityEnsured) {
+            for (table in listOf("accounts", "identities", "links", "categories")) {
+                val cols = session.query("PRAGMA table_info($table)").map { it.getString("name") }.toSet()
+                if ("uid" !in cols) {
+                    session.exec("ALTER TABLE $table ADD COLUMN uid TEXT")
+                    changed = true
+                }
+                if ("device_id" !in cols) {
+                    session.exec("ALTER TABLE $table ADD COLUMN device_id TEXT")
+                    changed = true
+                }
+                if (table == "links" && "updated_at" !in cols) {
+                    session.exec("ALTER TABLE links ADD COLUMN updated_at TEXT")
+                    changed = true
+                }
+            }
+            val phCols = session.query("PRAGMA table_info(password_history)").map { it.getString("name") }.toSet()
+            if ("uid" !in phCols) {
+                session.exec("ALTER TABLE password_history ADD COLUMN uid TEXT")
                 changed = true
             }
-            if ("device_id" !in cols) {
-                session.exec("ALTER TABLE $table ADD COLUMN device_id TEXT")
+            if ("account_uid" !in phCols) {
+                session.exec("ALTER TABLE password_history ADD COLUMN account_uid TEXT")
                 changed = true
             }
-            if (table == "links" && "updated_at" !in cols) {
-                session.exec("ALTER TABLE links ADD COLUMN updated_at TEXT")
-                changed = true
+            val linkCols = session.query("PRAGMA table_info(links)").map { it.getString("name") }.toSet()
+            for (col in listOf("account_uid", "identity_uid")) {
+                if (col !in linkCols) {
+                    session.exec("ALTER TABLE links ADD COLUMN $col TEXT")
+                    changed = true
+                }
             }
-        }
-        val phCols = session.query("PRAGMA table_info(password_history)").map { it.getString("name") }.toSet()
-        if ("uid" !in phCols) {
-            session.exec("ALTER TABLE password_history ADD COLUMN uid TEXT")
-            changed = true
-        }
-        if ("account_uid" !in phCols) {
-            session.exec("ALTER TABLE password_history ADD COLUMN account_uid TEXT")
-            changed = true
-        }
-        val linkCols = session.query("PRAGMA table_info(links)").map { it.getString("name") }.toSet()
-        for (col in listOf("account_uid", "identity_uid")) {
-            if (col !in linkCols) {
-                session.exec("ALTER TABLE links ADD COLUMN $col TEXT")
-                changed = true
-            }
-        }
 
-        session.exec(
-            """
-            CREATE TABLE IF NOT EXISTS tombstones(
-              entity_type TEXT NOT NULL,
-              entity_uid TEXT NOT NULL,
-              deleted_by TEXT,
-              deleted_rev INTEGER NOT NULL DEFAULT 0,
-              acked_sync_id TEXT,
-              acked_at TEXT,
-              PRIMARY KEY(entity_type, entity_uid)
-            );
-            """.trimIndent(),
-        )
+            session.exec(
+                """
+                CREATE TABLE IF NOT EXISTS tombstones(
+                  entity_type TEXT NOT NULL,
+                  entity_uid TEXT NOT NULL,
+                  deleted_by TEXT,
+                  deleted_rev INTEGER NOT NULL DEFAULT 0,
+                  acked_sync_id TEXT,
+                  acked_at TEXT,
+                  PRIMARY KEY(entity_type, entity_uid)
+                );
+                """.trimIndent(),
+            )
+            for (table in listOf("accounts", "identities", "links", "categories", "password_history")) {
+                session.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_${table}_uid ON $table(uid)")
+            }
+            if (getMeta(session, "vault_id").isNullOrBlank()) {
+                setMeta(session, "vault_id", SyncProtocol.newUid())
+                changed = true
+            }
+            if (getMeta(session, "key_epoch").isNullOrBlank()) {
+                setMeta(session, "key_epoch", "1")
+                changed = true
+            }
+            if (getMeta(session, "key_id").isNullOrBlank()) {
+                setMeta(session, "key_id", SyncProtocol.newUid())
+                changed = true
+            }
+            syncIdentityEnsured = true
+        }
 
         for (table in listOf("accounts", "identities", "links", "categories", "password_history")) {
             val rows = session.query("SELECT rowid AS rid FROM $table WHERE uid IS NULL OR uid = ''")
@@ -3196,7 +3257,6 @@ class VaultRepository(
                 )
                 changed = true
             }
-            session.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_${table}_uid ON $table(uid)")
         }
 
         // 跨端外键：整数 id 各端自增、含义不同，一律只认父表的 uid
@@ -3213,18 +3273,6 @@ class VaultRepository(
             if (c > 0) changed = true
         }
 
-        if (getMeta(session, "vault_id").isNullOrBlank()) {
-            setMeta(session, "vault_id", SyncProtocol.newUid())
-            changed = true
-        }
-        if (getMeta(session, "key_epoch").isNullOrBlank()) {
-            setMeta(session, "key_epoch", "1")
-            changed = true
-        }
-        if (getMeta(session, "key_id").isNullOrBlank()) {
-            setMeta(session, "key_id", SyncProtocol.newUid())
-            changed = true
-        }
         return changed
     }
 
@@ -3370,7 +3418,6 @@ class VaultRepository(
     private fun replaceWithRetry(src: File, dst: File) {
         for (attempt in 0 until 5) {
             if (src.renameTo(dst)) return
-            if (dst.exists() && dst.delete() && src.renameTo(dst)) return
             if (attempt < 4) Thread.sleep(50)
         }
         src.copyTo(dst, overwrite = true)

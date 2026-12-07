@@ -248,6 +248,14 @@ class PhoneSimulator:
                 "phone_entropy": phone_entropy.hex(),
             })
             sas = hello["sas"]
+            pc_cert_pem = hello.get("pc_cert_pem") or ""
+            if pc_cert_pem:
+                pc_der = sync_tls.cert_der_from_pem(pc_cert_pem)
+                if proto.cert_der_sha256(pc_der) != self.expected_pc_sha:
+                    raise RemoteError("pc_cert_mismatch", "配对响应里的电脑证书指纹不符")
+                expected_sas = proto.compute_sas(pc_der, self.ident["cert_der"], qr["pair_token"])
+                if not hmac.compare_digest(sas, expected_sas):
+                    raise RemoteError("sas_mismatch", "手机本地计算的配对码与电脑不一致")
             if on_sas:
                 on_sas(sas)
 
@@ -382,7 +390,7 @@ class PhoneSimulator:
                 meta = self._staged_from_pc_state(auth)
                 if meta.get("sha256") and hashlib.sha256(blob).hexdigest() != meta["sha256"]:
                     raise RemoteError("container_corrupt", "重发的容器与登记的哈希不一致")
-                applied = self.apply_container(blob, meta)
+                applied = self.apply_container(blob, meta, new_password=new_password)
                 ack = self._post(conn, "/sync/ack", dict(meta, applied_digest=applied))
                 self._record(meta["target_sync_id"], meta.get("base_sync_id", ""), applied)
                 result.update({"route": "done", "sync_id": ack.get("sync_id")})
