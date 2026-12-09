@@ -811,6 +811,7 @@ function lockUI(fromSync = false) {
   if (clipboardTimer || clipboardCountdown > 0) clearClipboardNow();
   else renderClipPill();
   setPrivacyShield(false);
+  closeMobileSidebar();
   state.syncDirty = false;
   const syncDot = $("#sb-sync-dot");
   if (syncDot) syncDot.hidden = true;
@@ -1389,6 +1390,22 @@ function syncMultiSelectionDom() {
 }
 
 /* ---------------- 侧边栏与主渲染 ---------------- */
+function closeMobileSidebar() {
+  const appEl = $("#app");
+  if (appEl) appEl.classList.remove("sb-open");
+  const bd = $("#sb-backdrop");
+  if (bd) bd.hidden = true;
+}
+
+function toggleMobileSidebar() {
+  const appEl = $("#app");
+  const bd = $("#sb-backdrop");
+  if (!appEl) return;
+  const next = !appEl.classList.contains("sb-open");
+  appEl.classList.toggle("sb-open", next);
+  if (bd) bd.hidden = !next;
+}
+
 function ensureSidebarDelegation() {
   const navEl = $("#sb-nav");
   if (navEl && !navEl.dataset.delegated) {
@@ -1397,6 +1414,7 @@ function ensureSidebarDelegation() {
       const btn = e.target.closest("[data-nav]");
       if (!btn) return;
       state.nav = btn.dataset.nav;
+      closeMobileSidebar();
       pruneSelectionToFilter();
       render();
     };
@@ -1437,6 +1455,7 @@ function ensureSidebarDelegation() {
     const c = row.dataset.cat;
     state.catFilter = state.catFilter === c ? "" : c;
     if (state.nav !== "all" && state.nav !== "pinned") state.nav = "all";
+    closeMobileSidebar();
     pruneSelectionToFilter();
     render();
   };
@@ -5213,7 +5232,10 @@ function openModal(title, bodyHtml, onSave, opts = {}) {
   $("#modal-body").innerHTML = bodyHtml;
   enhancePasswordFields($("#modal-body"));
   $("#modal").hidden = false;
-  $("#modal-box").classList.toggle("wide", !!opts.wide);
+  const modalBox = $("#modal-box");
+  modalBox.classList.remove("settings-modal");
+  modalBox.classList.toggle("wide", !!opts.wide);
+  if (opts.extraClass) modalBox.classList.add(opts.extraClass);
   const saveBtn = $("#modal-save");
   saveBtn.hidden = !!opts.hideSave;
   // 同一个保存按钮跨弹窗复用：上一个弹窗禁掉后没恢复，下一个弹窗就会点不动
@@ -5417,6 +5439,8 @@ function mountRecoveryCodeEditor(body, prefix, initialCodes = [], opts = {}) {
 function closeModal() {
   _modalDownOnBackdrop = false;
   $("#modal").hidden = true;
+  const modalBox = $("#modal-box");
+  if (modalBox) modalBox.classList.remove("settings-modal", "wide");
   $("#modal-body").innerHTML = "";
   stopSyncPanelPolling();
   if (_modalCancelCb) {
@@ -6470,270 +6494,301 @@ $("#unlock-banner-reset").onclick = () => openResetByKeyfileModal(false);
 function openSettingsModal(initialTab = "sec") {
   if (typeof initialTab !== "string") initialTab = "sec";
   const st = state.status || {};
-  const posVal = (st.hint_positions && st.hint_positions.length) ? st.hint_positions.join(",") : "2,7,12";
   const autoLock = st.auto_lock_minutes ?? 15;
 
   openModal("设置与数据中心", `
-    <div class="tabs" id="set-tabs">
-      <button type="button" data-tab="sec" class="${initialTab === "sec" ? "on" : ""}">安全与锁屏</button>
-      <button type="button" data-tab="key" class="${initialTab === "key" ? "on" : ""}">U 盘救援密钥</button>
-      <button type="button" data-tab="backup" class="${initialTab === "backup" ? "on" : ""}">备份与恢复</button>
-      <button type="button" data-tab="import" class="${initialTab === "import" ? "on" : ""}">导入与迁移</button>
-      <button type="button" data-tab="sync" class="${initialTab === "sync" ? "on" : ""}">设备同步</button>
-      <button type="button" data-tab="about" class="${initialTab === "about" ? "on" : ""}">关于</button>
-    </div>
+    <div class="settings-layout">
+      <nav class="settings-nav" id="set-tabs">
+        <button type="button" data-tab="sec" class="${initialTab === "sec" ? "on" : ""}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>安全与锁屏</span>
+        </button>
+        <button type="button" data-tab="sync" class="${initialTab === "sync" ? "on" : ""}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span>设备同步</span>
+        </button>
+        <button type="button" data-tab="backup" class="${initialTab === "backup" ? "on" : ""}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+          <span>备份与回收站</span>
+        </button>
+        <button type="button" data-tab="import" class="${initialTab === "import" ? "on" : ""}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>导入与迁移</span>
+        </button>
+        <button type="button" data-tab="key" class="${initialTab === "key" ? "on" : ""}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+          <span>U 盘救援密钥</span>
+        </button>
+        <button type="button" data-tab="about" class="${initialTab === "about" ? "on" : ""}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <span>关于与更新</span>
+        </button>
+      </nav>
 
-    <div id="tab-sec" class="gate-section" ${initialTab === "sec" ? "" : "hidden"}>
-      <div class="form-grid-2">
-        <div class="field"><label>密码本名称</label><input id="s-name" value="${escapeAttr(st.name || "密码本")}"></div>
-        <div class="field"><label>空闲自动锁屏</label>
-          <select id="s-autolock">
-            <option value="5" ${autoLock === 5 ? "selected" : ""}>5 分钟无操作</option>
-            <option value="15" ${autoLock === 15 ? "selected" : ""}>15 分钟无操作</option>
-            <option value="30" ${autoLock === 30 ? "selected" : ""}>30 分钟无操作</option>
-            <option value="60" ${autoLock === 60 ? "selected" : ""}>60 分钟无操作</option>
-            <option value="0" ${autoLock === 0 ? "selected" : ""}>不自动锁定</option>
-          </select>
-        </div>
-      </div>
-      <div class="field">
-        <label>简易密码与本机绑定</label>
-        <div class="env-row">
-          <span id="s-env-state" class="muted small">检查中…</span>
-          <button type="button" class="sm" id="s-env-help">这是什么</button>
-        </div>
-      </div>
-      <div class="field">
-        <label>每次开机需主密码</label>
-        <label class="check-row" style="gap:8px">
-          <input type="checkbox" id="s-bootlock" ${st.boot_lock ? "checked" : ""}>
-          <span class="muted small">开机后先用主密码解锁一次，之后本次开机内可用简易密码</span>
-        </label>
-      </div>
-      <div class="field">
-        <label>全局隐私防护设置</label>
-        <div class="priv-pref-box">
-          <label class="check-row" style="gap:8px">
-            <input type="checkbox" id="s-blurguard" ${isBlurGuardEnabled() ? "checked" : ""}>
-            <span class="muted small">切到其他软件、截屏或投屏失焦时自动模糊遮挡整个窗口</span>
-          </label>
-          <label class="check-row" style="gap:8px">
-            <input type="checkbox" id="s-mask-default" ${state.privacyDefaultOn ? "checked" : ""}>
-            <span class="muted small">每次解锁打开软件时默认开启主视图毛玻璃遮罩</span>
-          </label>
-          <div class="priv-pref-title">毛玻璃遮蔽范围（平台名与分类默认不遮蔽，按需勾选）</div>
-          <div class="priv-field-checks">
-            ${MASK_FIELD_DEFS.map(d => `
-              <label title="${escapeAttr(d.tip)}">
-                <input type="checkbox" data-s-mask-field="${d.key}" ${state.maskFields[d.key] ? "checked" : ""}>
-                <span>${escapeHtml(d.label)}</span>
+      <div class="settings-content">
+        <div id="tab-sec" class="gate-section settings-pane" ${initialTab === "sec" ? "" : "hidden"}>
+          <div class="settings-card">
+            <div class="settings-card-title">基本偏好与防窥策略</div>
+            <div class="form-grid-2">
+              <div class="field"><label>密码本名称</label><input id="s-name" value="${escapeAttr(st.name || "密码本")}"></div>
+              <div class="field"><label>空闲自动锁屏</label>
+                <select id="s-autolock">
+                  <option value="5" ${autoLock === 5 ? "selected" : ""}>5 分钟无操作</option>
+                  <option value="15" ${autoLock === 15 ? "selected" : ""}>15 分钟无操作</option>
+                  <option value="30" ${autoLock === 30 ? "selected" : ""}>30 分钟无操作</option>
+                  <option value="60" ${autoLock === 60 ? "selected" : ""}>60 分钟无操作</option>
+                  <option value="0" ${autoLock === 0 ? "selected" : ""}>不自动锁定</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label>简易密码与本机绑定</label>
+              <div class="env-row">
+                <span id="s-env-state" class="muted small">检查中…</span>
+                <button type="button" class="sm" id="s-env-help">这是什么</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>每次开机需主密码</label>
+              <label class="check-row" style="gap:8px">
+                <input type="checkbox" id="s-bootlock" ${st.boot_lock ? "checked" : ""}>
+                <span class="muted small">开机后先用主密码解锁一次，之后本次开机内可用简易密码</span>
               </label>
-            `).join("")}
-          </div>
-        </div>
-      </div>
-      <div style="display:flex;justify-content:flex-end">
-        <button type="button" class="sm primary" id="s-save-pref">保存偏好设置</button>
-      </div>
-      <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
-      <div class="field">
-        <label>当前主密码（修改密码或提示位需验证）</label>
-        <input id="s-old" type="password" placeholder="原主密码" autocomplete="new-password">
-        <p class="muted small" id="s-old-words-tip" hidden>按组成的那串词连续输入即可（不加空格）</p>
-      </div>
-      <div class="form-grid-2" id="s-new-single">
-        <div class="field"><label>新主密码（留空表示不改）</label><input id="s-new" type="password" placeholder="至少 8 位" autocomplete="new-password"></div>
-        <div class="field"><label>确认新主密码</label><input id="s-new2" type="password" placeholder="再输一遍" autocomplete="new-password"></div>
-      </div>
-      <div class="field" id="s-new-words" hidden>
-        <label>新主密码（几组助记词拼成，全空表示不改）</label>
-        <div class="word-rows" id="s-word-rows"></div>
-        <p class="muted small">每行两格：左边填这一组，右边再输一遍核对；各组按顺序直接连起来就是主密码。</p>
-      </div>
-      <div class="field"><label>简易密码（改它会重新绑定到当前环境）</label><input id="s-quick" type="password" placeholder="当前或新的简易密码" autocomplete="new-password"><div id="s-quick-hint" class="quick-hint"></div></div>
-      <div class="field"><label>提示词（登录页公开显示）</label><input id="s-hint-text" maxlength="200" value="${escapeAttr(st.hint_text || "")}" placeholder="线索，不是密码本身，支持符号和表情"></div>
-      <div class="field">
-        <label>主密码输入方式</label>
-        <div class="mode-switch" id="s-pw-mode">
-          <button type="button" data-mode="single" class="${(st.pw_mode || "single") === "single" ? "on" : ""}">一个完整密码</button>
-          <button type="button" data-mode="words" class="${st.pw_mode === "words" ? "on" : ""}">几组助记词</button>
-        </div>
-        <div class="row" id="s-pw-groups-row" style="align-items:center;gap:8px" ${st.pw_mode === "words" ? "" : "hidden"}>
-          <span class="muted small">组数</span>
-          <input id="s-pw-groups" type="number" min="2" max="8" value="${escapeAttr(String(st.pw_groups || 4))}" style="width:76px;padding:5px 8px">
-        </div>
-        <p class="muted small">只改变登录时的输入方式，密码本身不变；切换后下次登录按新方式输入。</p>
-        <p class="kf-warn-line" id="s-words-notice" hidden></p>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <span class="muted small">改主密码会原子重加密全部账号、2FA 与历史密码</span>
-        <button type="button" class="primary" id="s-save-master">更新主密码 / 提示</button>
-      </div>
-      <div class="cred-box" style="margin-top:2px">
-        <div class="cred-row">
-          <div class="cred-label"><span>用救援密钥重设主密码</span></div>
-          <div class="cred-val">
-            <span class="muted small">忘记主密码时用；需要你的 .key 文件</span>
-            <button type="button" class="sm" id="s-reset-by-keyfile">重设主密码</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div id="tab-key" class="gate-section" ${initialTab === "key" ? "" : "hidden"}>
-      <div id="s-kf-banner" class="kf-banner" hidden></div>
-      <div class="kf-head">
-        <span class="kf-title" id="s-kf-list-title">已登记的救援密钥（0 / 5）</span>
-        <button type="button" class="sm primary" id="s-kf-new">新建救援密钥</button>
-      </div>
-      <p class="muted small" id="s-kf-limit" hidden>已达 5 把上限，请先移除不再使用的旧密钥</p>
-      <div id="s-kf-list" class="kf-list"><p class="muted small">载入中…</p></div>
-      <p class="muted small kf-copy-note">同一份 .key 复制到多个 U 盘时仍只显示为 1 条记录，移除它会令所有副本同时失效；如需分别管理，请为每个存放点单独生成。</p>
-
-      <div id="s-kf-v1" class="kf-v1" hidden>
-        <div class="sec-title">旧版密钥（v1）</div>
-        <div class="kf-v1-row">
-          <span class="badge warning">旧版格式 · 下次改主密码后将失效 · 建议替换为新版</span>
-          <button type="button" class="sm" id="s-kf-v1-clear">清除此记录</button>
-        </div>
-        <p class="muted small" id="s-kf-v1-meta"></p>
-      </div>
-
-      <p class="muted small">救援密钥拥有与主密码同等的解锁权限，请像保管备用钥匙一样存放。生成和移除都只认主密码，不认简易密码。</p>
-    </div>
-
-    <div id="tab-backup" class="gate-section" ${initialTab === "backup" ? "" : "hidden"}>
-      <div class="cred-box">
-        <div class="cred-row">
-          <div class="cred-label"><span>加密原库快照</span></div>
-          <div class="cred-val">
-            <span class="muted small">日常推荐备份：导出全库单密文容器（PWV1），云端无法窥探任何平台与身份信息</span>
-            <button type="button" class="sm primary" id="s-backup-db">下载加密库备份</button>
-          </div>
-        </div>
-        <div class="cred-row">
-          <div class="cred-label"><span>回收站</span></div>
-          <div class="cred-val">
-            <span class="muted small">删掉的账号与身份先放这里，可随时恢复或彻底清除</span>
-            <button type="button" class="sm" id="s-trash-btn">查看回收站</button>
-          </div>
-        </div>
-      </div>
-
-      <details class="fold">
-        <summary class="fold-head">
-          <span class="fold-title">手动同步到云盘目录（Google Drive / OneDrive 等）</span>
-          <span class="badge neutral" id="s-sync-pill">未配置</span>
-        </summary>
-        <div class="fold-body">
-          <div class="cred-row">
-            <div class="cred-label">
-              <span class="muted small">全库整块加密后只写入单一文件 pwgraph-sync.db（回滚快照留在本机 data/.sync_history），仅手动点击才同步</span>
             </div>
-            <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
-              <div style="display:flex;gap:6px">
-                <input id="s-sync-dir" placeholder="如 G:\\我的云端硬盘\\密码本备份" style="flex:1;min-width:0;padding:6px 9px;font-size:12.5px">
-                <button type="button" class="sm" id="s-sync-pick">选择目录</button>
-                <button type="button" class="sm primary" id="s-sync-save">保存</button>
+            <div class="field">
+              <label>全局隐私防护设置</label>
+              <div class="priv-pref-box">
+                <label class="check-row" style="gap:8px">
+                  <input type="checkbox" id="s-blurguard" ${isBlurGuardEnabled() ? "checked" : ""}>
+                  <span class="muted small">切到其他软件、截屏或投屏失焦时自动模糊遮挡整个窗口</span>
+                </label>
+                <label class="check-row" style="gap:8px">
+                  <input type="checkbox" id="s-mask-default" ${state.privacyDefaultOn ? "checked" : ""}>
+                  <span class="muted small">每次解锁打开软件时默认开启主视图毛玻璃遮罩</span>
+                </label>
+                <div class="priv-pref-title">毛玻璃遮蔽范围（平台名与分类默认不遮蔽，按需勾选）</div>
+                <div class="priv-field-checks">
+                  ${MASK_FIELD_DEFS.map(d => `
+                    <label title="${escapeAttr(d.tip)}">
+                      <input type="checkbox" data-s-mask-field="${d.key}" ${state.maskFields[d.key] ? "checked" : ""}>
+                      <span>${escapeHtml(d.label)}</span>
+                    </label>
+                  `).join("")}
+                </div>
               </div>
-              <div id="s-sync-candidates" style="display:flex;gap:6px;flex-wrap:wrap"></div>
-              <div id="s-sync-box" class="note-box" style="font-size:12px;line-height:1.65;width:100%">正在检查本机与云端目录状态…</div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
-                <button type="button" class="sm" id="s-sync-refresh">检查新鲜度</button>
-                <button type="button" class="sm primary" id="s-sync-push">上传本机到云端</button>
-                <button type="button" class="sm danger" id="s-sync-pull" style="margin-left:auto">从云端恢复到本机</button>
+            </div>
+            <div style="display:flex;justify-content:flex-end">
+              <button type="button" class="sm primary" id="s-save-pref">保存偏好设置</button>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <div class="settings-card-title">修改主密码与日常简易密码</div>
+            <div class="field">
+              <label>当前主密码（修改密码或提示位需验证）</label>
+              <input id="s-old" type="password" placeholder="原主密码" autocomplete="new-password">
+              <p class="muted small" id="s-old-words-tip" hidden>按组成的那串词连续输入即可（不加空格）</p>
+            </div>
+            <div class="form-grid-2" id="s-new-single">
+              <div class="field"><label>新主密码（留空表示不改）</label><input id="s-new" type="password" placeholder="至少 8 位" autocomplete="new-password"></div>
+              <div class="field"><label>确认新主密码</label><input id="s-new2" type="password" placeholder="再输一遍" autocomplete="new-password"></div>
+            </div>
+            <div class="field" id="s-new-words" hidden>
+              <label>新主密码（几组助记词拼成，全空表示不改）</label>
+              <div class="word-rows" id="s-word-rows"></div>
+              <p class="muted small">每行两格：左边填这一组，右边再输一遍核对；各组按顺序直接连起来就是主密码。</p>
+            </div>
+            <div class="field"><label>简易密码（改它会重新绑定到当前环境）</label><input id="s-quick" type="password" placeholder="当前或新的简易密码" autocomplete="new-password"><div id="s-quick-hint" class="quick-hint"></div></div>
+            <div class="field"><label>提示词（登录页公开显示）</label><input id="s-hint-text" maxlength="200" value="${escapeAttr(st.hint_text || "")}" placeholder="线索，不是密码本身，支持符号和表情"></div>
+            <div class="field">
+              <label>主密码输入方式</label>
+              <div class="mode-switch" id="s-pw-mode">
+                <button type="button" data-mode="single" class="${(st.pw_mode || "single") === "single" ? "on" : ""}">一个完整密码</button>
+                <button type="button" data-mode="words" class="${st.pw_mode === "words" ? "on" : ""}">几组助记词</button>
+              </div>
+              <div class="row" id="s-pw-groups-row" style="align-items:center;gap:8px" ${st.pw_mode === "words" ? "" : "hidden"}>
+                <span class="muted small">组数</span>
+                <input id="s-pw-groups" type="number" min="2" max="8" value="${escapeAttr(String(st.pw_groups || 4))}" style="width:76px;padding:5px 8px">
+              </div>
+              <p class="muted small">只改变登录时的输入方式，密码本身不变；切换后下次登录按新方式输入。</p>
+              <p class="kf-warn-line" id="s-words-notice" hidden></p>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="muted small">改主密码会原子重加密全部账号、2FA 与历史密码</span>
+              <button type="button" class="primary" id="s-save-master">更新主密码 / 提示</button>
+            </div>
+          </div>
+
+          <div class="cred-box">
+            <div class="cred-row">
+              <div class="cred-label"><span>用救援密钥重设主密码</span></div>
+              <div class="cred-val">
+                <span class="muted small">忘记主密码时用；需要你的 .key 文件</span>
+                <button type="button" class="sm" id="s-reset-by-keyfile">重设主密码</button>
               </div>
             </div>
           </div>
         </div>
-      </details>
 
-      <details class="fold">
-        <summary class="fold-head">
-          <span class="fold-title">查看旧库文件的钥匙时间</span>
-          <span class="badge neutral">诊断</span>
-        </summary>
-        <div class="fold-body">
-          <p class="muted small" style="margin:0 0 8px">手上有多个旧备份时，比对它们的「钥匙时间」，就知道该翻出哪一把 U 盘密钥。不需要密码。</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input type="file" id="s-inspect-file" accept=".db" style="padding:6px;flex:1;min-width:0">
-            <button type="button" class="sm" id="s-inspect-btn">读取文件信息</button>
+        <div id="tab-key" class="gate-section settings-pane" ${initialTab === "key" ? "" : "hidden"}>
+          <div id="s-kf-banner" class="kf-banner" hidden></div>
+          <div class="kf-head">
+            <span class="kf-title" id="s-kf-list-title">已登记的救援密钥（0 / 5）</span>
+            <button type="button" class="sm primary" id="s-kf-new">新建救援密钥</button>
           </div>
-          <div id="s-inspect-result" class="note-box" style="font-size:12.5px;line-height:1.75;margin-top:8px;width:100%" hidden></div>
-        </div>
-      </details>
-    </div>
+          <p class="muted small" id="s-kf-limit" hidden>已达 5 把上限，请先移除不再使用的旧密钥</p>
+          <div id="s-kf-list" class="kf-list"><p class="muted small">载入中…</p></div>
+          <p class="muted small kf-copy-note">同一份 .key 复制到多个 U 盘时仍只显示为 1 条记录，移除它会令所有副本同时失效；如需分别管理，请为每个存放点单独生成。</p>
 
-    <div id="tab-import" class="gate-section" ${initialTab === "import" ? "" : "hidden"}>
-      <p class="muted small" style="margin:0 0 8px">选一个来源，再选文件。已有条目会自动跳过，不会静默覆盖。</p>
-      <div class="cred-box" style="padding:12px">
-        <div class="src-switch" id="import-src">
-          <label><input type="radio" name="import-src" value="other" checked><span>其他密码管理器</span></label>
-          <label><input type="radio" name="import-src" value="json"><span>本软件 JSON 备份</span></label>
-          <label><input type="radio" name="import-src" value="db"><span>另一个加密库文件</span></label>
-        </div>
-
-        <div data-src="other">
-          <p class="muted small" style="margin:0 0 8px">支持 Bitwarden / Vaultwarden 的 JSON，以及 Chrome、Edge、Firefox 导出的密码 CSV。先预演再确认，重复的自动跳过。</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input type="file" id="s-import-other-file" accept=".json,.csv,.txt" style="padding:6px;flex:1;min-width:0">
-            <button type="button" class="sm primary" id="s-import-other-btn">预演导入</button>
+          <div id="s-kf-v1" class="kf-v1" hidden>
+            <div class="sec-title">旧版密钥（v1）</div>
+            <div class="kf-v1-row">
+              <span class="badge warning">旧版格式 · 下次改主密码后将失效 · 建议替换为新版</span>
+              <button type="button" class="sm" id="s-kf-v1-clear">清除此记录</button>
+            </div>
+            <p class="muted small" id="s-kf-v1-meta"></p>
           </div>
+
+          <p class="muted small">救援密钥拥有与主密码同等的解锁权限，请像保管备用钥匙一样存放。生成和移除都只认主密码，不认简易密码。</p>
         </div>
 
-        <div data-src="json" hidden>
-          <p class="muted small" style="margin:0 0 8px">导入本软件导出的 JSON 备份，按「平台 + 账号」自动查重合并。</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input type="file" id="s-import-file" accept=".json" style="padding:6px;flex:1;min-width:0">
-            <button type="button" class="sm" id="s-import-btn">读取并合并导入</button>
-          </div>
-        </div>
-
-        <div data-src="db" hidden>
-          <p class="muted small" style="margin:0 0 8px">把旧备份或手机库里的数据并进来，不会覆盖现有数据。那个库用的是另一把钥匙时，请输入它的主密码。建议先下载一份当前库的加密快照。</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input type="file" id="s-merge-file" accept=".db" style="padding:6px;flex:1;min-width:0">
-            <input type="password" id="s-merge-password" placeholder="那个库的主密码（与当前相同可留空）" style="padding:6px 9px;font-size:12.5px;width:260px">
-            <button type="button" class="sm danger" id="s-merge-btn">读取并合并进来</button>
-          </div>
-          <div id="s-merge-result" class="note-box" style="font-size:12.5px;line-height:1.75;margin-top:8px;width:100%" hidden></div>
-        </div>
-      </div>
-
-      <details class="fold fold-danger">
-        <summary class="fold-head">
-          <span class="fold-title">导出明文 JSON</span>
-          <span class="badge danger">高危 · 明文</span>
-        </summary>
-        <div class="fold-body">
-          <div class="note-box" style="font-size:12.5px;line-height:1.7;margin-bottom:8px">导出的是明文 JSON——包含全部账号、密码与 2FA 密钥，任何拿到这个文件的人都能直接读。日常备份请用「备份与恢复」里的加密原库快照。</div>
-          <div class="cred-row">
-            <div class="cred-label"><span>仅用于迁移，用后请立即销毁</span></div>
-            <div class="cred-val">
-              <span class="muted small">需要再次验证 PIN 码或主密码</span>
-              <button type="button" class="sm danger" id="s-export">验证并导出 JSON</button>
+        <div id="tab-backup" class="gate-section settings-pane" ${initialTab === "backup" ? "" : "hidden"}>
+          <div class="cred-box">
+            <div class="cred-row">
+              <div class="cred-label"><span>加密原库快照</span></div>
+              <div class="cred-val">
+                <span class="muted small">日常推荐备份：导出全库单密文容器（PWV1），云端无法窥探任何平台与身份信息</span>
+                <button type="button" class="sm primary" id="s-backup-db">下载加密库备份</button>
+              </div>
+            </div>
+            <div class="cred-row">
+              <div class="cred-label"><span>回收站</span></div>
+              <div class="cred-val">
+                <span class="muted small">删掉的账号与身份先放这里，可随时恢复或彻底清除</span>
+                <button type="button" class="sm" id="s-trash-btn">查看回收站</button>
+              </div>
             </div>
           </div>
+
+          <details class="fold">
+            <summary class="fold-head">
+              <span class="fold-title">手动同步到云盘目录（Google Drive / OneDrive 等）</span>
+              <span class="badge neutral" id="s-sync-pill">未配置</span>
+            </summary>
+            <div class="fold-body">
+              <div class="cred-row">
+                <div class="cred-label">
+                  <span class="muted small">全库整块加密后只写入单一文件 pwgraph-sync.db（回滚快照留在本机 data/.sync_history），仅手动点击才同步</span>
+                </div>
+                <div class="cred-val" style="flex-direction:column;align-items:stretch;gap:8px">
+                  <div style="display:flex;gap:6px">
+                    <input id="s-sync-dir" placeholder="如 G:\\我的云端硬盘\\密码本备份" style="flex:1;min-width:0;padding:6px 9px;font-size:12.5px">
+                    <button type="button" class="sm" id="s-sync-pick">选择目录</button>
+                    <button type="button" class="sm primary" id="s-sync-save">保存</button>
+                  </div>
+                  <div id="s-sync-candidates" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+                  <div id="s-sync-box" class="note-box" style="font-size:12px;line-height:1.65;width:100%">正在检查本机与云端目录状态…</div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap">
+                    <button type="button" class="sm" id="s-sync-refresh">检查新鲜度</button>
+                    <button type="button" class="sm primary" id="s-sync-push">上传本机到云端</button>
+                    <button type="button" class="sm danger" id="s-sync-pull" style="margin-left:auto">从云端恢复到本机</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <details class="fold">
+            <summary class="fold-head">
+              <span class="fold-title">查看旧库文件的钥匙时间</span>
+              <span class="badge neutral">诊断</span>
+            </summary>
+            <div class="fold-body">
+              <p class="muted small" style="margin:0 0 8px">手上有多个旧备份时，比对它们的「钥匙时间」，就知道该翻出哪一把 U 盘密钥。不需要密码。</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <input type="file" id="s-inspect-file" accept=".db" style="padding:6px;flex:1;min-width:0">
+                <button type="button" class="sm" id="s-inspect-btn">读取文件信息</button>
+              </div>
+              <div id="s-inspect-result" class="note-box" style="font-size:12.5px;line-height:1.75;margin-top:8px;width:100%" hidden></div>
+            </div>
+          </details>
         </div>
-      </details>
-    </div>
 
-    <div id="tab-sync" class="gate-section" ${initialTab === "sync" ? "" : "hidden"}>
-      <div id="sync-panel"><p class="muted small">载入中…</p></div>
-    </div>
+        <div id="tab-import" class="gate-section settings-pane" ${initialTab === "import" ? "" : "hidden"}>
+          <p class="muted small" style="margin:0 0 8px">选一个来源，再选文件。已有条目会自动跳过，不会静默覆盖。</p>
+          <div class="cred-box" style="padding:12px">
+            <div class="src-switch" id="import-src">
+              <label><input type="radio" name="import-src" value="other" checked><span>其他密码管理器</span></label>
+              <label><input type="radio" name="import-src" value="json"><span>本软件 JSON 备份</span></label>
+              <label><input type="radio" name="import-src" value="db"><span>另一个加密库文件</span></label>
+            </div>
 
-    <div id="tab-about" class="gate-section" ${initialTab === "about" ? "" : "hidden"}>
-      <div class="field">
-        <label>当前版本</label>
-        <div class="row" style="align-items:center;gap:10px">
-          <span id="s-about-version" class="muted small">v${escapeHtml(st.version || "")}</span>
-          <button type="button" class="sm" id="s-check-update">检查更新</button>
+            <div data-src="other">
+              <p class="muted small" style="margin:0 0 8px">支持 Bitwarden / Vaultwarden 的 JSON，以及 Chrome、Edge、Firefox 导出的密码 CSV。先预演再确认，重复的自动跳过。</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <input type="file" id="s-import-other-file" accept=".json,.csv,.txt" style="padding:6px;flex:1;min-width:0">
+                <button type="button" class="sm primary" id="s-import-other-btn">预演导入</button>
+              </div>
+            </div>
+
+            <div data-src="json" hidden>
+              <p class="muted small" style="margin:0 0 8px">导入本软件导出的 JSON 备份，按「平台 + 账号」自动查重合并。</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <input type="file" id="s-import-file" accept=".json" style="padding:6px;flex:1;min-width:0">
+                <button type="button" class="sm" id="s-import-btn">读取并合并导入</button>
+              </div>
+            </div>
+
+            <div data-src="db" hidden>
+              <p class="muted small" style="margin:0 0 8px">把旧备份或手机库里的数据并进来，不会覆盖现有数据。那个库用的是另一把钥匙时，请输入它的主密码。建议先下载一份当前库的加密快照。</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <input type="file" id="s-merge-file" accept=".db" style="padding:6px;flex:1;min-width:0">
+                <input type="password" id="s-merge-password" placeholder="那个库的主密码（与当前相同可留空）" style="padding:6px 9px;font-size:12.5px;width:260px">
+                <button type="button" class="sm danger" id="s-merge-btn">读取并合并进来</button>
+              </div>
+              <div id="s-merge-result" class="note-box" style="font-size:12.5px;line-height:1.75;margin-top:8px;width:100%" hidden></div>
+            </div>
+          </div>
+
+          <details class="fold fold-danger">
+            <summary class="fold-head">
+              <span class="fold-title">导出明文 JSON</span>
+              <span class="badge danger">高危 · 明文</span>
+            </summary>
+            <div class="fold-body">
+              <div class="note-box" style="font-size:12.5px;line-height:1.7;margin-bottom:8px">导出的是明文 JSON——包含全部账号、密码与 2FA 密钥，任何拿到这个文件的人都能直接读。日常备份请用「备份与恢复」里的加密原库快照。</div>
+              <div class="cred-row">
+                <div class="cred-label"><span>仅用于迁移，用后请立即销毁</span></div>
+                <div class="cred-val">
+                  <span class="muted small">需要再次验证 PIN 码或主密码</span>
+                  <button type="button" class="sm danger" id="s-export">验证并导出 JSON</button>
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div id="tab-sync" class="gate-section settings-pane" ${initialTab === "sync" ? "" : "hidden"}>
+          <div id="sync-panel"><p class="muted small">载入中…</p></div>
+        </div>
+
+        <div id="tab-about" class="gate-section settings-pane" ${initialTab === "about" ? "" : "hidden"}>
+          <div class="settings-card">
+            <div class="settings-card-title">版本与更新</div>
+            <div class="field">
+              <label>当前版本</label>
+              <div class="row" style="align-items:center;gap:10px">
+                <span id="s-about-version" class="muted small">v${escapeHtml(st.version || "")}</span>
+                <button type="button" class="sm" id="s-check-update">检查更新</button>
+              </div>
+            </div>
+            <div id="s-update-result" class="note-box" style="font-size:12.5px;line-height:1.65" hidden></div>
+            <p class="muted small">本软件不会自动下载或安装更新，只提示新版本，由你自己决定是否下载。</p>
+          </div>
         </div>
       </div>
-      <div id="s-update-result" class="note-box" style="font-size:12.5px;line-height:1.65" hidden></div>
-      <p class="muted small">本软件不会自动下载或安装更新，只提示新版本，由你自己决定是否下载。</p>
     </div>
-  `, null, { hideSave: true, wide: true });
+  `, null, { hideSave: true, wide: true, extraClass: "settings-modal" });
 
   const body = $("#modal-body");
   enhancePasswordFields(body);
@@ -6750,6 +6805,8 @@ function openSettingsModal(initialTab = "sec") {
       if (syncPane) syncPane.hidden = tab !== "sync";
       const aboutPane = body.querySelector("#tab-about");
       if (aboutPane) aboutPane.hidden = tab !== "about";
+      const sc = body.querySelector(".settings-content");
+      if (sc) sc.scrollTop = 0;
       if (tab === "sync") startSyncPanelPolling(); else stopSyncPanelPolling();
     };
   });
@@ -7781,9 +7838,13 @@ $("#btn-graph-relayout").onclick = () => {
 
 $("#btn-add-account").onclick = () => openAccountModal(null);
 $("#btn-add-identity").onclick = () => openIdentityModal(null);
-$("#btn-gen-tool").onclick = openGeneratorModal;
-$("#btn-verifier").onclick = () => { state.nav = "verifier"; render(); };
-$("#btn-settings").onclick = () => openSettingsModal("sec");
+$("#btn-gen-tool").onclick = () => { closeMobileSidebar(); openGeneratorModal(); };
+$("#btn-verifier").onclick = () => { closeMobileSidebar(); state.nav = "verifier"; render(); };
+$("#btn-settings").onclick = () => { closeMobileSidebar(); openSettingsModal("sec"); };
+const sbToggleBtn = $("#btn-sb-toggle");
+if (sbToggleBtn) sbToggleBtn.onclick = toggleMobileSidebar;
+const sbBackdrop = $("#sb-backdrop");
+if (sbBackdrop) sbBackdrop.onclick = closeMobileSidebar;
 $("#btn-theme").onclick = () => applyTheme(state.theme === "dark" ? "light" : "dark");
 $("#gate-theme-btn").onclick = () => applyTheme(state.theme === "dark" ? "light" : "dark");
 
@@ -7879,6 +7940,7 @@ document.addEventListener("keydown", e => {
     const menu = $("#ctx-menu");
     if (menu && !menu.hidden) { closeContextMenu(); return; }
     if (!$("#modal").hidden) { closeModal(); return; }
+    if ($("#app") && $("#app").classList.contains("sb-open")) { closeMobileSidebar(); return; }
     if (state.selectedIds.size > 0) {
       state.selectedIds.clear();
       syncMultiSelectionDom();
