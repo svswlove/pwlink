@@ -1,52 +1,45 @@
-// 职责：实现移动端「账号 × 手机 × 邮箱」全景关系图谱画布，支持单指平移、双指缩放、单击弹关联换绑清单 Bottom Sheet、双击局部子图聚焦、原生邮箱宿主合一、他人身份红虚线框与共用密码红色虚线连线。
-// 设计初心：完全适配手机触屏手势，摒弃鼠标悬停与右键思维，让用户在手机上随时排查撞库连坐与换号换绑影响面。
+// 职责：实现移动端「账号 × 手机 × 邮箱」全景关系图谱画布，支持单指平移、双指缩放、按点击向量展开节点详情卡、双击局部子图聚焦、原生邮箱宿主合一、他人身份红虚线框与共用密码红色虚线连线。
+// 设计初心：完全适配手机触屏手势，顶栏收拢为悬浮半透明 Material You 药丸条释放全屏画布高度，镜头缩放与居中适配均走平滑补间动画。
 // 数据源与口径：由 ForceGraphLayout 计算图模型、邻域拓扑与力导向坐标。
-// 上下游调用关系：作为主 Tab GRAPH 在 PwGraphApp 中渲染，可与密码库详情和身份簿双向跳转。
+// 上下游调用关系：作为主 Tab AppTab.GRAPH 在 PwGraphApp 中渲染，点击详情通过 onOpenAccountDetail 唤起全局 AccountSheetHost。
 
 package com.pwgraph.android.ui.graph
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CenterFocusStrong
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,36 +50,38 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.pwgraph.android.core.graph.ForceGraphLayout
-import com.pwgraph.android.core.graph.GraphPoint
-import com.pwgraph.android.ui.common.AccountSheetHost
-import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.core.graph.GraphFilter
+import com.pwgraph.android.core.graph.GraphModel
 import com.pwgraph.android.core.graph.GraphNode
-import com.pwgraph.android.core.graph.GraphNodeKind
-import com.pwgraph.android.core.model.VaultSnapshot
+import com.pwgraph.android.core.graph.GraphPoint
 import com.pwgraph.android.ui.PwGraphViewModel
-import kotlin.math.abs
-import kotlin.math.hypot
+import com.pwgraph.android.ui.common.PwEmptyState
+import com.pwgraph.android.ui.theme.PwMotion
+import com.pwgraph.android.ui.theme.PwRadius
+import com.pwgraph.android.ui.theme.PwSpacing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.hypot
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GraphScreen(
     vm: PwGraphViewModel,
@@ -142,36 +137,28 @@ fun GraphScreen(
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
-    // 初始适配倍率：副标题、点阵等阈值都以它为基准，避免绝对 zoom 在不同屏幕密度上跑偏
     var fitZoom by remember { mutableFloatStateOf(1f) }
-    // 详情卡：cardNode 非空即显示；progress 驱动 graphicsLayer，closing 决定收回方向
+
     var cardNode by remember { mutableStateOf<GraphNode?>(null) }
     var cardClick by remember { mutableStateOf(Offset.Zero) }
     var cardClosing by remember { mutableStateOf(false) }
-    var cardBounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
-    val cardProgress = remember { androidx.compose.animation.core.Animatable(0f) }
-    // 顶栏筛选面板：锚在筛选按钮正下方
+    var cardBounds by remember { mutableStateOf(Rect.Zero) }
+    val cardProgress = remember { Animatable(0f) }
+
     var filterOpen by remember { mutableStateOf(false) }
     var filterClosing by remember { mutableStateOf(false) }
     var filterAnchor by remember { mutableStateOf(Offset.Zero) }
-    val filterProgress = remember { androidx.compose.animation.core.Animatable(0f) }
+    val filterProgress = remember { Animatable(0f) }
     var canvasOrigin by remember { mutableStateOf(Offset.Zero) }
-    // 根容器在 window 里的原点：面板/卡片定位一律用「相对根」的坐标，消掉状态栏偏移
     var rootPos by remember { mutableStateOf(Offset.Zero) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    // 图谱内直接弹账号详情，不跳回密码库首页
-    var detailAccountId by remember { mutableStateOf<Long?>(null) }
-    var editingAcc by remember { mutableStateOf<AccountSummary?>(null) }
-    var showEditor by remember { mutableStateOf(false) }
-    // 入场定位：首帧是否已落位、用户是否手动平移/缩放过（手动后不再抢镜头）
+    val scope = rememberCoroutineScope()
+
     var initialFramed by remember { mutableStateOf(false) }
     var userHasTransformed by remember { mutableStateOf(false) }
-    // 入场脉冲：pulseToken 每次 +1 触发一次 880ms 扩散，不做常驻闪烁
     var pulseTargetId by remember { mutableStateOf<String?>(null) }
     var pulseToken by remember { mutableIntStateOf(0) }
     var panAnimJob by remember { mutableStateOf<Job?>(null) }
 
-    /** 全图/子图适配的纯计算：返回 (倍率, 平移)，不改状态，供首次落位与「居中适配」共用。 */
     fun computeFitParams(): Pair<Float, Offset> {
         val visibleNodes = if (focusSubgraphIds != null) {
             graphModel.nodes.filter { it.id in focusSubgraphIds }
@@ -187,7 +174,6 @@ fun GraphScreen(
         var maxY = Float.NEGATIVE_INFINITY
         for (n in visibleNodes) {
             val pt = positions[n.id] ?: continue
-            // 身份节点是横胶囊，比半径宽，适配时按实际外廓算，避免贴边
             val (hw, hh) = graphNodeHalfSize(n)
             if (pt.x - hw < minX) minX = pt.x - hw
             if (pt.x + hw > maxX) maxX = pt.x + hw
@@ -196,26 +182,37 @@ fun GraphScreen(
         }
         val spanW = (maxX - minX).coerceAtLeast(120f)
         val spanH = (maxY - minY).coerceAtLeast(120f)
-        val fitScale = minOf(canvasSize.width * 0.92f / spanW, canvasSize.height * 0.82f / spanH)
+        val fitScale = minOf(canvasSize.width * 0.92f / spanW, canvasSize.height * 0.80f / spanH)
             .coerceIn(0.4f, 2.2f)
         val cx = (minX + maxX) / 2f
         val cy = (minY + maxY) / 2f
         return fitScale to Offset(-cx * fitScale, -cy * fitScale)
     }
 
-    fun fitToVisible() {
+    fun fitToVisible(animated: Boolean = true) {
         panAnimJob?.cancel()
         val (fs, fp) = computeFitParams()
-        zoomScale = fs
         fitZoom = fs
-        panOffset = fp
         userHasTransformed = false
+        if (!animated || canvasSize.width <= 0) {
+            zoomScale = fs
+            panOffset = fp
+            return
+        }
+        val startScale = zoomScale
+        val startPan = panOffset
+        panAnimJob = scope.launch {
+            animate(
+                0f,
+                1f,
+                animationSpec = tween(280, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
+            ) { t, _ ->
+                zoomScale = startScale + (fs - startScale) * t
+                panOffset = startPan + (fp - startPan) * t
+            }
+        }
     }
 
-    /**
-     * 把焦点节点摆到「上半屏 36% 处」，避开底部悬浮卡，并播一次入场脉冲。
-     * 用户还没手动操作过镜头时按自适应倍率重新取景；已经手动操作过就只做必要的微调，不抢视角。
-     */
     fun locateFocalNode(nodeId: String, animateCamera: Boolean) {
         panAnimJob?.cancel()
         val pt = positions[nodeId] ?: return
@@ -236,7 +233,6 @@ fun GraphScreen(
             )
             targetPan = focalTargetPan(pt, canvasSize, targetScale, 0.36f)
         } else {
-            // 用户已经调过视角：保留当前倍率，只在焦点跑出安全区时才挪一下
             val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
             val sc = center + Offset(pt.x, pt.y) * zoomScale + panOffset
             val safeX = sc.x in (canvasSize.width * 0.12f)..(canvasSize.width * 0.88f)
@@ -253,12 +249,12 @@ fun GraphScreen(
                 val startScale = zoomScale
                 val startPan = panOffset
                 panAnimJob = scope.launch {
-                    androidx.compose.animation.core.animate(
+                    animate(
                         0f,
                         1f,
-                        animationSpec = androidx.compose.animation.core.tween(
+                        animationSpec = tween(
                             280,
-                            easing = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0f, 1f),
+                            easing = CubicBezierEasing(0.2f, 0f, 0f, 1f),
                         ),
                     ) { t, _ ->
                         zoomScale = startScale + (targetScale - startScale) * t
@@ -281,7 +277,6 @@ fun GraphScreen(
         fitZoom = fs
         if (!initialFramed) {
             if (positions.isEmpty()) {
-                // 布局还没算出来：先按适配值占位，等 positions 到位再落位
                 zoomScale = fs
                 panOffset = fp
                 if (graphModel.nodes.isEmpty()) initialFramed = true
@@ -298,13 +293,23 @@ fun GraphScreen(
             }
             initialFramed = true
         } else if (!userHasTransformed && vm.graphSelectedNodeId == null) {
-            // 没有焦点、用户也没动过镜头：模型/筛选变了就重新适配
             zoomScale = fs
             panOffset = fp
         }
     }
 
-    // 子图聚焦变化：退出聚焦时回到全图，有焦点账号则重新取景到它
+    // 跨页或在图谱内点击全局详情「定位」时，平滑飞镜并脉冲高亮目标节点
+    var handledLocateToken by remember { mutableIntStateOf(vm.graphLocateToken) }
+    LaunchedEffect(vm.graphLocateToken) {
+        if (vm.graphLocateToken > handledLocateToken) {
+            handledLocateToken = vm.graphLocateToken
+            val targetId = vm.graphSelectedNodeId
+            if (initialFramed && targetId != null && positions[targetId] != null) {
+                locateFocalNode(targetId, animateCamera = true)
+            }
+        }
+    }
+
     LaunchedEffect(focusSubgraphIds) {
         if (!initialFramed || canvasSize.width <= 0 || canvasSize.height <= 0) return@LaunchedEffect
         val sel = vm.graphSelectedNodeId
@@ -312,11 +317,10 @@ fun GraphScreen(
             fitZoom = computeFitParams().first
             locateFocalNode(sel, animateCamera = true)
         } else {
-            fitToVisible()
+            fitToVisible(animated = true)
         }
     }
 
-    /** 弹详情卡：先记录点击位置（根坐标），首次弹出走全段动画，A→B 直接换内容不重播。 */
     fun openCard(node: GraphNode, tapRoot: Offset) {
         cardClick = tapRoot
         cardClosing = false
@@ -326,10 +330,7 @@ fun GraphScreen(
                 cardProgress.snapTo(0f)
                 cardProgress.animateTo(
                     1f,
-                    androidx.compose.animation.core.tween(
-                        260,
-                        easing = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0f, 1f),
-                    ),
+                    tween(260, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
                 )
             }
         } else {
@@ -343,10 +344,7 @@ fun GraphScreen(
         scope.launch {
             cardProgress.animateTo(
                 0f,
-                androidx.compose.animation.core.tween(
-                    190,
-                    easing = androidx.compose.animation.core.CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f),
-                ),
+                tween(190, easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)),
             )
             if (cardNode === cur) cardNode = null
             cardClosing = false
@@ -360,10 +358,7 @@ fun GraphScreen(
             filterProgress.snapTo(0f)
             filterProgress.animateTo(
                 1f,
-                androidx.compose.animation.core.tween(
-                    220,
-                    easing = androidx.compose.animation.core.CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f),
-                ),
+                tween(220, easing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)),
             )
         }
     }
@@ -374,17 +369,13 @@ fun GraphScreen(
         scope.launch {
             filterProgress.animateTo(
                 0f,
-                androidx.compose.animation.core.tween(
-                    160,
-                    easing = androidx.compose.animation.core.CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f),
-                ),
+                tween(160, easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)),
             )
             filterOpen = false
             filterClosing = false
         }
     }
 
-    // 页内浮层或子图聚焦优先由返回键收起，收起后再按才退出图谱回到上一页
     BackHandler(enabled = filterOpen || cardNode != null || vm.graphFocusNodeId != null) {
         when {
             filterOpen -> closeFilter()
@@ -400,25 +391,20 @@ fun GraphScreen(
         }
     }
 
-    /** 把被点节点平移到上半屏 25% 处，避开底部详情卡；已经在附近就不动。 */
     fun panNodeIntoView(nodeId: String) {
         val pt = positions[nodeId] ?: return
         if (canvasSize.width <= 0 || canvasSize.height <= 0) return
         val centerScreen = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
-        // 目标：水平居中、竖向落在上半屏 25% 处
         val targetScreen = Offset(canvasSize.width / 2f, canvasSize.height * 0.25f)
         val target = targetScreen - centerScreen - Offset(pt.x, pt.y) * zoomScale
         val start = panOffset
         if ((target - start).getDistance() < 12f) return
         panAnimJob?.cancel()
         panAnimJob = scope.launch {
-            androidx.compose.animation.core.animate(
+            animate(
                 0f,
                 1f,
-                animationSpec = androidx.compose.animation.core.tween(
-                    260,
-                    easing = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0f, 0f, 1f),
-                ),
+                animationSpec = tween(260, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
             ) { t, _ ->
                 panOffset = start + (target - start) * t
             }
@@ -427,94 +413,21 @@ fun GraphScreen(
 
     val isDark = vm.darkTheme
 
-    Box(modifier = Modifier
-        .fillMaxSize()
-        .onGloballyPositioned { rootPos = it.positionInRoot() }) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部单行：筛选 / 跳数 / 重置视角 / 隐私（给画布让出高度）
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            IconButton(
-                onClick = { if (filterOpen) closeFilter() else openFilter() },
-                modifier = Modifier.onGloballyPositioned { coords ->
-                    val pos = coords.positionInRoot()
-                    filterAnchor = Offset(pos.x, pos.y + coords.size.height + 2f) - rootPos
-                },
-            ) {
-                Icon(Icons.Default.FilterList, contentDescription = "筛选图层")
-            }
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { vm.graphHops = if (vm.graphHops == 1) 2 else 1 },
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (vm.graphHops == 1) "1 跳" else "2 跳",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            IconButton(onClick = { fitToVisible() }) {
-                Icon(Icons.Default.CenterFocusStrong, contentDescription = "居中适配画布")
-            }
-            IconButton(onClick = { vm.togglePrivacyMask() }) {
-                Icon(
-                    if (vm.privacyMask) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                    contentDescription = "隐私小眼睛",
-                )
-            }
-        }
-
-        if (vm.graphFocusNodeId != null) {
-            val focusedNode = graphModel.nodes.find { it.id == vm.graphFocusNodeId }
-            Surface(
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "局部子图聚焦：${focusedNode?.title.orEmpty()}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { vm.graphFocusNodeId = null }) {
-                        Text("退出聚焦")
-                    }
-                }
-            }
-        }
-
-        // 画布区
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { rootPos = it.positionInRoot() },
+    ) {
+        // 全屏画布区
         Box(
             modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
+                .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
                 .onSizeChanged { canvasSize = it }
                 .onGloballyPositioned { canvasOrigin = it.positionInRoot() }
                 .pointerInput(Unit) {
                     detectTransformGestures { centroid, pan, zoom, _ ->
                         vm.touchActivity()
-                        // 用户开始自己调视角：取消正在跑的镜头动画，并让入场取景不再抢镜头
                         panAnimJob?.cancel()
                         userHasTransformed = true
                         val oldScale = zoomScale
@@ -542,7 +455,6 @@ fun GraphScreen(
                             if (hit != null) {
                                 panAnimJob?.cancel()
                                 vm.graphSelectedNodeId = hit.id
-                                // 手动点开的节点不再重播入场脉冲，避免每次点击都闪
                                 pulseTargetId = null
                                 openCard(hit, canvasOrigin + tap)
                                 panNodeIntoView(hit.id)
@@ -574,10 +486,10 @@ fun GraphScreen(
                 },
         ) {
             if (graphModel.nodes.isEmpty()) {
-                Text(
-                    "暂无图谱数据，请先添加账号与手机/邮箱绑定",
-                    modifier = Modifier.align(Alignment.Center),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                PwEmptyState(
+                    icon = Icons.Rounded.Hub,
+                    title = "暂无图谱数据",
+                    subtitle = "先添加账号并绑定手机/邮箱，即可在此全景排查换绑影响面与共用密码连线",
                 )
             } else {
                 GraphCanvas(
@@ -595,18 +507,132 @@ fun GraphScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-
         }
-    }
 
-    // 筛选面板：以筛选按钮为锚点就地展开（透明点击层兼做收起）
+        // 顶部悬浮轻量 Material You 药丸工具条 + 聚焦横幅
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(horizontal = PwSpacing.md, vertical = PwSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(PwSpacing.xs),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(PwRadius.pill),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                tonalElevation = 4.dp,
+                shadowElevation = 6.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    IconButton(
+                        onClick = { if (filterOpen) closeFilter() else openFilter() },
+                        modifier = Modifier.onGloballyPositioned { coords ->
+                            val pos = coords.positionInRoot()
+                            filterAnchor = Offset(pos.x, pos.y + coords.size.height + 6f) - rootPos
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FilterList,
+                            contentDescription = "筛选图层",
+                            tint = if (vm.graphFilter != GraphFilter.ALL) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                    }
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(PwRadius.pill),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(PwRadius.pill))
+                            .clickable { vm.graphHops = if (vm.graphHops == 1) 2 else 1 },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (vm.graphHops == 1) "1 跳" else "2 跳",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+
+                    if (vm.graphFilter != GraphFilter.ALL) {
+                        Text(
+                            text = vm.graphFilter.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                    }
+
+                    Spacer(Modifier.weight(1f))
+
+                    IconButton(onClick = { fitToVisible(animated = true) }) {
+                        Icon(Icons.Rounded.CenterFocusStrong, contentDescription = "居中适配画布")
+                    }
+                    IconButton(onClick = { vm.togglePrivacyMask() }) {
+                        Icon(
+                            imageVector = if (vm.privacyMask) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = "隐私小眼睛",
+                            tint = if (vm.privacyMask) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = vm.graphFocusNodeId != null,
+                enter = PwMotion.expandVerticallySmooth(),
+                exit = PwMotion.shrinkVerticallySmooth(),
+            ) {
+                val focusedNode = graphModel.nodes.find { it.id == vm.graphFocusNodeId }
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
+                    shape = RoundedCornerShape(PwRadius.pill),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "局部子图聚焦：${focusedNode?.title.orEmpty()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { vm.graphFocusNodeId = null }) {
+                            Text("退出聚焦")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 筛选面板
         if (filterOpen) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
                     .clickable(
                         indication = null,
-                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        interactionSource = remember { MutableInteractionSource() },
                     ) { closeFilter() },
             )
             FilterPanel(
@@ -621,12 +647,12 @@ fun GraphScreen(
             )
         }
 
-        // 节点详情卡：底部悬浮，按点击方向展开；A→B 时原地换内容不重播
+        // 节点详情卡
         val node = cardNode
         if (node != null) {
-            val maxDx = with(androidx.compose.ui.platform.LocalDensity.current) { 64.dp.toPx() }
-            val maxUp = with(androidx.compose.ui.platform.LocalDensity.current) { 72.dp.toPx() }
-            val maxDown = with(androidx.compose.ui.platform.LocalDensity.current) { 48.dp.toPx() }
+            val maxDx = with(LocalDensity.current) { 64.dp.toPx() }
+            val maxUp = with(LocalDensity.current) { 72.dp.toPx() }
+            val maxDown = with(LocalDensity.current) { 48.dp.toPx() }
             val origin = remember(node, cardClick, cardBounds, maxDx, maxUp, maxDown) {
                 computeCardOrigin(cardClick.x, cardClick.y, cardBounds, maxDx, maxUp, maxDown)
             }
@@ -646,54 +672,23 @@ fun GraphScreen(
                     },
                     onOpenAccount = { aid ->
                         closeCard()
-                        detailAccountId = aid
+                        onOpenAccountDetail(aid)
                     },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(start = 12.dp, end = 12.dp, bottom = 20.dp)
+                        .padding(start = PwSpacing.md, end = PwSpacing.md, bottom = PwSpacing.lg)
                         .heightIn(max = maxCardH),
                 )
             }
         }
     }
-
-    // 图谱页内的账号详情弹窗（不切 Tab，关掉就回到图）
-    AccountSheetHost(
-        snap = snap,
-        vm = vm,
-        detailAccountId = detailAccountId,
-        onDetailAccountIdChange = { detailAccountId = it },
-        editingAccount = editingAcc,
-        showEditor = showEditor,
-        onOpenEditor = { acc ->
-            editingAcc = acc
-            showEditor = true
-        },
-        onDismissEditor = { showEditor = false },
-        onLocateInGraph = { acc ->
-            val targetId = "a${acc.id}"
-            // 目标被当前的子图聚焦排除时，先退出聚焦，否则节点不在可见集里，定位等于没做
-            val needClearFocus = focusSubgraphIds != null && targetId !in focusSubgraphIds
-            vm.graphSelectedNodeId = targetId
-            detailAccountId = null
-            if (needClearFocus) {
-                vm.graphFocusNodeId = null
-            } else {
-                locateFocalNode(targetId, animateCamera = true)
-            }
-        },
-    )
 }
 
-/**
- * 拉伸后的防重叠松弛：横向压缩 0.84 会把原本刚好错开的节点挤到一起。
- * 按视觉外廓（半径 + 10dp 留白）迭代推开，保证圆片与胶囊不叠、标签有落脚处。
- */
 private fun relaxOverlaps(
     nodes: List<GraphNode>,
-    src: Map<String, com.pwgraph.android.core.graph.GraphPoint>,
+    src: Map<String, GraphPoint>,
     iterations: Int = 6,
-): Map<String, com.pwgraph.android.core.graph.GraphPoint> {
+): Map<String, GraphPoint> {
     if (nodes.size < 2) return src
     val px = HashMap<String, Float>(nodes.size)
     val py = HashMap<String, Float>(nodes.size)
@@ -717,11 +712,10 @@ private fun relaxOverlaps(
                 val by = py[b.id] ?: continue
                 val ha = half[a.id] ?: continue
                 val hb = half[b.id] ?: continue
-                val ox = (ha.first + hb.first + 10f) - kotlin.math.abs(bx - ax)
-                val oy = (ha.second + hb.second + 10f) - kotlin.math.abs(by - ay)
+                val ox = (ha.first + hb.first + 10f) - abs(bx - ax)
+                val oy = (ha.second + hb.second + 10f) - abs(by - ay)
                 if (ox <= 0f || oy <= 0f) continue
                 moved = true
-                // 沿重叠较小的轴推开，位移对半分，尽量不改变整体形状
                 if (ox < oy) {
                     val push = ox / 2f * (if (bx >= ax) 1f else -1f)
                     px[a.id] = ax - push
@@ -736,26 +730,19 @@ private fun relaxOverlaps(
         if (!moved) return@repeat
     }
 
-    val out = HashMap<String, com.pwgraph.android.core.graph.GraphPoint>(nodes.size)
+    val out = HashMap<String, GraphPoint>(nodes.size)
     for (n in nodes) {
         val x = px[n.id] ?: continue
         val y = py[n.id] ?: continue
-        out[n.id] = com.pwgraph.android.core.graph.GraphPoint(x, y)
+        out[n.id] = GraphPoint(x, y)
     }
     return out
 }
 
-/**
- * 入场取景倍率：让焦点节点与它的一跳邻居刚好落在「上半屏可用区」内。
- *
- * 为什么不用全图适配倍率：120 个节点时全图倍率约 0.45，焦点节点只有 ~20px，看不清；
- * 而放到 1.8 倍又只剩它自己，看不出关系。这里按邻居的实际跨度反算，再夹到
- * [minZoom, maxZoom] 的人眼舒适区间，做到「一眼看到它 + 它的关系」。
- */
 private fun computeFocalEntryScale(
     nodeId: String,
-    model: com.pwgraph.android.core.graph.GraphModel,
-    positions: Map<String, com.pwgraph.android.core.graph.GraphPoint>,
+    model: GraphModel,
+    positions: Map<String, GraphPoint>,
     focusIds: Set<String>?,
     canvasSize: IntSize,
     fitScale: Float,
@@ -783,12 +770,8 @@ private fun computeFocalEntryScale(
     return scale.coerceIn(minZoom, maxZoom)
 }
 
-/**
- * 让节点落在屏幕指定竖向比例处（默认 36%：避开底部悬浮卡）所需的 pan。
- * 屏幕坐标 = 画布中心 + 世界坐标 × scale + pan，反解得 pan。
- */
 private fun focalTargetPan(
-    pt: com.pwgraph.android.core.graph.GraphPoint,
+    pt: GraphPoint,
     canvasSize: IntSize,
     scale: Float,
     targetYRatio: Float = 0.36f,
@@ -800,7 +783,7 @@ private fun hitTestNode(
     pan: Offset,
     scale: Float,
     nodes: List<GraphNode>,
-    positions: Map<String, com.pwgraph.android.core.graph.GraphPoint>,
+    positions: Map<String, GraphPoint>,
     focusIds: Set<String>?,
 ): GraphNode? {
     val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
@@ -815,4 +798,3 @@ private fun hitTestNode(
     }
     return null
 }
-

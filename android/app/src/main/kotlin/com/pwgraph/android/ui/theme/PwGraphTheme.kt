@@ -1,10 +1,15 @@
-// 职责：定义 pwgraph Android 版的 Material 3 浅色/深色双主题、分类色板、密码字符类型彩色高亮组件与隐私毛玻璃遮罩展示组件。
-// 设计初心：让手机端在浅色/深色双主题下均保持高对比度、极佳触控可辨识度，并严格对齐桌面端分类配色与密码数字/符号/字母三色区分。
-// 数据源与口径：分类色板对齐 static/app.js CAT_COLORS；字符分类复用 PasswordTools.classifyChar。
+// 职责：定义 pwgraph Android 版的 Material You 浅色/深色双主题、分类色板、密码字符类型彩色高亮组件与柔滑隐私遮罩展示组件。
+// 设计初心：让手机端在浅色/深色双主题下均保持高对比度、柔和 tonal 卡片质感与触控可辨识度，并严格对齐桌面端色板与密码数字蓝/符号琥珀/字母正文三色规则。
+// 数据源与口径：色板与分类配色对齐 static/style.css 与 static/app.js；字符分类复用 PasswordTools.classifyChar。
 // 上下游调用关系：被 PwGraphApp 与全部业务视图页面复用。
 
 package com.pwgraph.android.ui.theme
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
@@ -39,39 +44,57 @@ private val LightColors = lightColorScheme(
     onSecondaryContainer = Color(0xFF065F46),
     tertiary = Color(0xFFD97706),
     onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFFEF3C7),
+    onTertiaryContainer = Color(0xFF78350F),
     error = Color(0xFFDC2626),
+    onError = Color.White,
     errorContainer = Color(0xFFFEE2E2),
     onErrorContainer = Color(0xFF991B1B),
-    background = Color(0xFFF4F6FA),
+    background = Color(0xFFF3F6FC),
     onBackground = Color(0xFF16181F),
     surface = Color(0xFFFFFFFF),
     onSurface = Color(0xFF16181F),
-    surfaceVariant = Color(0xFFE9EEF7),
-    onSurfaceVariant = Color(0xFF475569),
+    surfaceVariant = Color(0xFFEAF0FA),
+    onSurfaceVariant = Color(0xFF4B5568),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF7F9FE),
+    surfaceContainer = Color(0xFFEEF2FA),
+    surfaceContainerHigh = Color(0xFFE5ECF7),
+    surfaceContainerHighest = Color(0xFFDCE5F4),
     outline = Color(0xFFCBD5E1),
+    outlineVariant = Color(0xFFE2E8F0),
 )
 
 private val DarkColors = darkColorScheme(
     primary = Color(0xFF60A5FA),
-    onPrimary = Color(0xFF0F172A),
+    onPrimary = Color(0xFF0B162C),
     primaryContainer = Color(0xFF1E3A8A),
     onPrimaryContainer = Color(0xFFDBEAFE),
     secondary = Color(0xFF34D399),
-    onSecondary = Color(0xFF064E3B),
-    secondaryContainer = Color(0xFF065F46),
+    onSecondary = Color(0xFF053B2C),
+    secondaryContainer = Color(0xFF064E3B),
     onSecondaryContainer = Color(0xFFD1FAE5),
     tertiary = Color(0xFFFBBF24),
     onTertiary = Color(0xFF451A03),
+    tertiaryContainer = Color(0xFF451A03),
+    onTertiaryContainer = Color(0xFFFEF3C7),
     error = Color(0xFFF87171),
-    errorContainer = Color(0xFF7F1D1D),
+    onError = Color(0xFF450A0A),
+    errorContainer = Color(0xFF5C1919),
     onErrorContainer = Color(0xFFFEE2E2),
-    background = Color(0xFF0E131D),
+    background = Color(0xFF0D1017),
     onBackground = Color(0xFFEEF1F7),
-    surface = Color(0xFF161E2E),
+    surface = Color(0xFF161B27),
     onSurface = Color(0xFFEEF1F7),
-    surfaceVariant = Color(0xFF1F2A3F),
-    onSurfaceVariant = Color(0xFF94A3B8),
+    surfaceVariant = Color(0xFF20283B),
+    onSurfaceVariant = Color(0xFF9CA8BE),
+    surfaceContainerLowest = Color(0xFF0B0E14),
+    surfaceContainerLow = Color(0xFF131823),
+    surfaceContainer = Color(0xFF1A2030),
+    surfaceContainerHigh = Color(0xFF21293C),
+    surfaceContainerHighest = Color(0xFF293249),
     outline = Color(0xFF334155),
+    outlineVariant = Color(0xFF252E42),
 )
 
 private val CAT_COLOR_MAP = mapOf(
@@ -132,6 +155,8 @@ fun PwGraphTheme(
 ) {
     MaterialTheme(
         colorScheme = if (darkTheme) DarkColors else LightColors,
+        typography = PwTypography,
+        shapes = PwShapes,
         content = content,
     )
 }
@@ -140,11 +165,15 @@ fun PwGraphTheme(
 fun ColoredPasswordText(
     password: String,
     modifier: Modifier = Modifier,
-    style: TextStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+    style: TextStyle = MaterialTheme.typography.bodyMedium.copy(
+        fontFamily = FontFamily.Monospace,
+        fontFeatureSettings = "tnum",
+    ),
     darkTheme: Boolean = false,
 ) {
-    val digitColor = if (darkTheme) Color(0xFF60A5FA) else Color(0xFF1D4ED8)
-    val symbolColor = if (darkTheme) Color(0xFFF472B6) else Color(0xFFDB2777)
+    // 双端统一规则：数字蓝 + 符号琥珀 + 字母高对比正文色
+    val digitColor = if (darkTheme) Color(0xFF60A5FA) else Color(0xFF2563EB)
+    val symbolColor = if (darkTheme) Color(0xFFFBBF24) else Color(0xFFD97706)
     val letterColor = MaterialTheme.colorScheme.onSurface
 
     val annotated = buildAnnotatedString {
@@ -154,12 +183,16 @@ fun ColoredPasswordText(
                 PasswordCharKind.SYMBOL -> symbolColor
                 PasswordCharKind.LETTER -> letterColor
             }
-            withStyle(SpanStyle(color = col, fontWeight = FontWeight.Medium)) {
+            withStyle(SpanStyle(color = col, fontWeight = FontWeight.SemiBold)) {
                 append(ch)
             }
         }
     }
-    Text(text = annotated, style = style, modifier = modifier)
+    Text(
+        text = annotated,
+        style = style.copy(fontFeatureSettings = "tnum"),
+        modifier = modifier,
+    )
 }
 
 @Composable
@@ -172,28 +205,36 @@ fun MaskedSensitiveText(
     color: Color = MaterialTheme.colorScheme.onSurface,
     maxLines: Int = 1,
 ) {
-    if (!masked) {
-        Text(
-            text = text,
-            style = style,
-            color = color,
-            maxLines = maxLines,
-            overflow = TextOverflow.Ellipsis,
-            modifier = modifier,
-        )
-    } else {
-        Box(
-            modifier = modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f))
-                .padding(horizontal = 8.dp, vertical = 2.dp),
-        ) {
+    AnimatedContent(
+        targetState = masked,
+        transitionSpec = {
+            fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+        },
+        modifier = modifier,
+        label = "masked_sensitive_text",
+    ) { isMasked ->
+        if (!isMasked) {
             Text(
-                text = placeholder,
-                style = style.copy(fontFamily = FontFamily.Monospace),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                text = text,
+                style = style,
+                color = color,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
             )
+        } else {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(PwRadius.xs))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f))
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = placeholder,
+                    style = style.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

@@ -1,12 +1,19 @@
-// 职责：实现纯本机零联网「安全体检（Watchtower）」视图，展示 0–100 健康分、共用密码连坐组一锅端排查、弱密码/缺密码、超 365 天未改密、孤岛账号、他人身份关联账号、闲置号码/邮箱与 2FA 覆盖率。
-// 设计初心：让用户在发现某网站泄露时秒找到全部共用密码连坐账号并直达改密，全面盘点账密薄弱环。
-// 数据源与口径：直接消费 VaultSnapshot.audit（由本地内存 VaultRepository 实时计算，绝不联网查询）。
-// 上下游调用关系：作为主 Tab WATCHTOWER 在 PwGraphApp 中渲染，支持直达账号编辑或切入关系图谱共用密码图层。
+// 职责：实现纯本机零联网「安全体检（Watchtower）」视图，展示动画化健康分圆环、2×2 KPI 卡片、手动在线泄露检测、共用密码连坐组排查、以及可折叠展开的弱/缺密码、超 365 天未改密、孤岛账号、他人身份关联与闲置身份清单。
+// 设计初心：用动画化健康分与可折叠风险卡片降低视觉压迫感，同时保证共用密码、弱密码与他人代绑等高危信号一目了然并可原地直达编辑。
+// 数据源与口径：本地内存审计来自 VaultSnapshot.audit；在线泄露检测仅发送密码 SHA-1 前 5 位并保持结果仅驻留内存。
+// 上下游调用关系：作为主 Tab AppTab.WATCHTOWER 在 PwGraphApp 中渲染，点账号原地唤起全局 AccountSheetHost。
 
 package com.pwgraph.android.ui.audit
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,16 +28,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.PrivacyTip
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -40,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +55,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.pwgraph.android.core.breach.BREACH_STATUS_DONE
@@ -57,7 +67,12 @@ import com.pwgraph.android.core.graph.GraphFilter
 import com.pwgraph.android.core.model.AccountSummary
 import com.pwgraph.android.ui.AppTab
 import com.pwgraph.android.ui.PwGraphViewModel
-import com.pwgraph.android.ui.common.AccountSheetHost
+import com.pwgraph.android.ui.common.PwSectionCard
+import com.pwgraph.android.ui.common.PwStatusChip
+import com.pwgraph.android.ui.theme.PwMotion
+import com.pwgraph.android.ui.theme.PwRadius
+import com.pwgraph.android.ui.theme.PwSpacing
+import com.pwgraph.android.ui.theme.pressScale
 
 @Composable
 fun WatchtowerScreen(
@@ -66,9 +81,6 @@ fun WatchtowerScreen(
     onOpenAccountDetail: (Long) -> Unit,
 ) {
     val snap = vm.snapshot ?: return
-    var detailAccountId by remember { mutableStateOf<Long?>(null) }
-    var editingAcc by remember { mutableStateOf<AccountSummary?>(null) }
-    var showEditor2 by remember { mutableStateOf(false) }
     var showBreachIntro by remember { mutableStateOf(false) }
     val audit = snap.audit
     val summary = audit.summary
@@ -101,161 +113,226 @@ fun WatchtowerScreen(
     }
     val totpPct = if (summary.totalAccounts > 0) (summary.totpAccounts * 100 / summary.totalAccounts) else 0
 
+    var animateScore by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { animateScore = true }
+    val animatedRing by animateFloatAsState(
+        targetValue = if (animateScore) summary.healthScore / 100f else 0f,
+        animationSpec = tween(720, easing = PwMotion.EmphasizedDecelerate),
+        label = "health_ring_anim",
+    )
+    val animatedNum by animateIntAsState(
+        targetValue = if (animateScore) summary.healthScore else 0,
+        animationSpec = tween(680, easing = PwMotion.EmphasizedDecelerate),
+        label = "health_score_num",
+    )
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(PwSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(PwSpacing.md),
     ) {
-        // 健康总分与指标卡片
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-            ) {
+        // 健康总分 + 2×2 KPI 卡片
+        item(key = "watchtower_hero") {
+            PwSectionCard {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(84.dp)) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(92.dp)) {
                         CircularProgressIndicator(
-                            progress = { summary.healthScore / 100f },
+                            progress = { animatedRing },
                             color = scoreColor,
                             trackColor = scoreColor.copy(alpha = 0.16f),
-                            strokeWidth = 8.dp,
+                            strokeWidth = 9.dp,
+                            strokeCap = StrokeCap.Round,
                             modifier = Modifier.fillMaxSize(),
                         )
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("${summary.healthScore}", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = scoreColor)
+                            Text(
+                                text = "$animatedNum",
+                                style = MaterialTheme.typography.headlineMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontFeatureSettings = "tnum",
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                color = scoreColor,
+                            )
                             Text("健康分", style = MaterialTheme.typography.labelSmall)
                         }
                     }
-                    Spacer(Modifier.width(16.dp))
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Spacer(Modifier.width(PwSpacing.lg))
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(PwSpacing.sm)) {
                         Text("纯本地内存安全体检", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(
-                            "共 ${summary.totalAccounts} 个账号 · 2FA 覆盖率 $totpPct%（${summary.totpAccounts}/${summary.totalAccounts}）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            "共用密码 ${summary.reusedAccounts} · 弱/缺密码 ${summary.weakAccounts + summary.missingPwAccounts} · 孤岛 ${summary.unlinkedAccounts}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(PwSpacing.sm), modifier = Modifier.fillMaxWidth()) {
+                            KpiMiniTile(
+                                label = "共用密码",
+                                value = "${summary.reusedAccounts}",
+                                warn = summary.reusedAccounts > 0,
+                                modifier = Modifier.weight(1f),
+                            )
+                            KpiMiniTile(
+                                label = "弱/缺密码",
+                                value = "${summary.weakAccounts + summary.missingPwAccounts}",
+                                warn = (summary.weakAccounts + summary.missingPwAccounts) > 0,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(PwSpacing.sm), modifier = Modifier.fillMaxWidth()) {
+                            KpiMiniTile(
+                                label = "2FA 覆盖",
+                                value = "$totpPct%",
+                                warn = false,
+                                modifier = Modifier.weight(1f),
+                            )
+                            KpiMiniTile(
+                                label = "孤岛账号",
+                                value = "${summary.unlinkedAccounts}",
+                                warn = summary.unlinkedAccounts > 0,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // 在线泄露检测（独立区块：健康分纯本地，这一块会联网，手动触发）
-        item {
+        // 在线泄露检测
+        item(key = "watchtower_breach") {
             val breach = vm.breachState
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("在线泄露检测", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Text(
-                        "把每个密码的 SHA-1 前 5 位发给公开泄露库，查它是否在历史泄露数据里出现过。账号、网址、明文都不发出去。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    when (breach.status) {
-                        BREACH_STATUS_IDLE -> {
-                            Button(onClick = { showBreachIntro = true }, modifier = Modifier.fillMaxWidth()) {
-                                Text("开始在线检测")
-                            }
+            PwSectionCard(
+                title = "在线泄露检测",
+                subtitle = "仅发送密码 SHA-1 前 5 位，账号、网址与明文绝不发出",
+                icon = Icons.Rounded.PrivacyTip,
+                iconTint = MaterialTheme.colorScheme.tertiary,
+            ) {
+                when (breach.status) {
+                    BREACH_STATUS_IDLE -> {
+                        Button(
+                            onClick = { showBreachIntro = true },
+                            shape = RoundedCornerShape(PwRadius.pill),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("开始在线检测")
                         }
-                        BREACH_STATUS_RUNNING -> {
-                            LinearProgressIndicator(
-                                progress = { breach.progress },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                    }
+
+                    BREACH_STATUS_RUNNING -> {
+                        val animProg by animateFloatAsState(
+                            targetValue = breach.progress,
+                            animationSpec = tween(220),
+                            label = "breach_progress_anim",
+                        )
+                        LinearProgressIndicator(
+                            progress = { animProg },
+                            strokeCap = StrokeCap.Round,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(PwRadius.pill)),
+                        )
+                        Text(
+                            "已查 ${breach.checkedGroups}/${breach.totalGroups} 组 · 命中 ${breach.hitCount} · 未发现 ${breach.cleanCount} · 没查成 ${breach.failedCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        OutlinedButton(
+                            onClick = { vm.cancelBreachScan() },
+                            shape = RoundedCornerShape(PwRadius.pill),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("停止")
+                        }
+                    }
+
+                    else -> {
+                        if (breach.hits.isEmpty() && breach.failedCount == 0) {
                             Text(
-                                "已查 ${breach.checkedGroups}/${breach.totalGroups} 组 · 命中 ${breach.hitCount} · 未发现 ${breach.cleanCount} · 没查成 ${breach.failedCount}",
+                                "全部 ${breach.cleanCount} 个账号的密码都未出现在公开泄露库里。",
                                 style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
                             )
-                            OutlinedButton(onClick = { vm.cancelBreachScan() }, modifier = Modifier.fillMaxWidth()) {
-                                Text("停止")
+                        }
+                        if (breach.hits.isNotEmpty()) {
+                            Text(
+                                "命中 ${breach.hitCount} 个账号（${breach.hits.size} 组密码）",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            breach.hits.forEachIndexed { i, hit ->
+                                Text(
+                                    "第 ${i + 1} 组 · 泄露库中出现 ${hit.count} 次",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                hit.accountIds.mapNotNull { accMap[it] }.forEach { acc ->
+                                    AccountRiskRow(acc = acc, badge = "去改密", onClick = { onOpenAccountDetail(acc.id) })
+                                }
                             }
                         }
-                        else -> {
-                            if (breach.hits.isEmpty() && breach.failedCount == 0) {
-                                Text(
-                                    "全部 ${breach.cleanCount} 个账号的密码都未出现在泄露库里。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (breach.hits.isNotEmpty()) {
-                                Text(
-                                    "命中 ${breach.hitCount} 个账号（${breach.hits.size} 组密码）",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.error,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                breach.hits.forEachIndexed { i, hit ->
-                                    Text(
-                                        "第 ${i + 1} 组 · 泄露库中出现 ${hit.count} 次",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.error,
-                                    )
-                                    hit.accountIds.mapNotNull { accMap[it] }.forEach { acc ->
-                                        AccountRiskRow(acc = acc, badge = "去改密", onClick = { onOpenAccountDetail(acc.id) })
-                                    }
-                                }
-                            }
-                            if (breach.cleanCount > 0 && breach.hits.isNotEmpty()) {
-                                Text(
-                                    "未发现泄露：${breach.cleanCount} 个账号",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (breach.failedCount > 0) {
-                                Text(
-                                    "没检测成：${breach.failedCount} 个账号（网络或服务问题，这些不算安全）",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.tertiary,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                breach.failedAccountIds.mapNotNull { accMap[it] }.forEach { acc ->
-                                    AccountRiskRow(acc = acc, badge = "重试", onClick = { onOpenAccountDetail(acc.id) })
-                                }
-                            }
+                        if (breach.cleanCount > 0 && breach.hits.isNotEmpty()) {
                             Text(
-                                if (breach.status == BREACH_STATUS_DONE) "锁定密码本后这些结果立即清空" else "已停止，上面是已经查完的部分",
-                                style = MaterialTheme.typography.labelSmall,
+                                "未发现泄露：${breach.cleanCount} 个账号",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Button(onClick = { showBreachIntro = true }, modifier = Modifier.fillMaxWidth()) {
-                                Text("重新检测")
+                        }
+                        if (breach.failedCount > 0) {
+                            Text(
+                                "没检测成：${breach.failedCount} 个账号（网络或服务问题，这些不算安全）",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            breach.failedAccountIds.mapNotNull { accMap[it] }.forEach { acc ->
+                                AccountRiskRow(acc = acc, badge = "重试", onClick = { onOpenAccountDetail(acc.id) })
                             }
+                        }
+                        Text(
+                            if (breach.status == BREACH_STATUS_DONE) "锁定密码本后这些结果立即清空" else "已停止，上面是已经查完的部分",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Button(
+                            onClick = { showBreachIntro = true },
+                            shape = RoundedCornerShape(PwRadius.pill),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("重新检测")
                         }
                     }
                 }
             }
         }
 
-        // 共用密码风险组（撞库连坐一锅端改密）
-        item {
+        // 共用密码风险组
+        item(key = "watchtower_reuse_header") {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(
+                    imageVector = if (audit.reusedGroups.isNotEmpty()) Icons.Rounded.WarningAmber else Icons.Rounded.Shield,
+                    contentDescription = null,
+                    tint = if (audit.reusedGroups.isNotEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(6.dp))
                 Text(
-                    "⚠ 共用密码连坐组 (${audit.reusedGroups.size} 组)",
+                    "共用密码连坐组 (${audit.reusedGroups.size} 组)",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = if (audit.reusedGroups.isNotEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.weight(1f),
                 )
                 if (audit.reusedGroups.isNotEmpty()) {
-                    OutlinedButton(onClick = {
-                        vm.graphFilter = GraphFilter.REUSE
-                        vm.graphFocusNodeId = null
-                        vm.navigateToTab(AppTab.GRAPH)
-                    }) {
-                        Icon(Icons.Default.Hub, null, Modifier.size(16.dp))
+                    OutlinedButton(
+                        onClick = {
+                            vm.graphFilter = GraphFilter.REUSE
+                            vm.graphFocusNodeId = null
+                            vm.navigateToTab(AppTab.GRAPH)
+                        },
+                        shape = RoundedCornerShape(PwRadius.pill),
+                    ) {
+                        Icon(Icons.Rounded.Hub, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("图谱查看连线")
                     }
@@ -264,38 +341,45 @@ fun WatchtowerScreen(
         }
 
         if (audit.reusedGroups.isEmpty()) {
-            item {
-                Surface(color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                    Text("未发现共用同一密码的账号，撞库连坐风险极低。", modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+            item(key = "watchtower_reuse_empty") {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(PwRadius.md),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "未发现共用同一密码的账号，撞库连坐风险极低。",
+                        modifier = Modifier.padding(PwSpacing.md),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         } else {
             items(audit.reusedGroups, key = { it.groupId }) { grp ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    modifier = Modifier.fillMaxWidth(),
+                PwSectionCard(
+                    borderColor = MaterialTheme.colorScheme.error.copy(alpha = 0.35f),
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            "共用密码组 #${grp.groupId}（${grp.count} 个平台共用同一密码，一处泄露全组连坐）",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.error,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        grp.accountIds.mapNotNull { accMap[it] }.forEach { acc ->
-                            AccountRiskRow(acc = acc, badge = "查看", onClick = { onOpenAccountEdit(acc.id) })
-                        }
+                    Text(
+                        "共用密码组 #${grp.groupId}（${grp.count} 个平台共用同一密码，一处泄露全组连坐）",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    grp.accountIds.mapNotNull { accMap[it] }.forEach { acc ->
+                        AccountRiskRow(acc = acc, badge = "去改密", onClick = { onOpenAccountEdit(acc.id) })
                     }
                 }
             }
         }
 
-        // 弱密码 / 缺密码
-        item {
-            RiskSectionCard(
-                title = "弱密码 / 未设密码 (${weakOrMissingAccs.size})",
+        // 可折叠风险分类区块
+        item(key = "watchtower_weak") {
+            CollapsibleRiskSectionCard(
+                title = "弱密码 / 未设密码",
+                count = weakOrMissingAccs.size,
                 emptyTip = "所有账号密码均达到良好以上强度",
                 accounts = weakOrMissingAccs,
+                defaultExpanded = weakOrMissingAccs.isNotEmpty(),
                 badgeProvider = { acc ->
                     if (!acc.hasPassword) "未设密码" else "强度 ${audit.accountHealth[acc.id]?.score ?: 1}/4"
                 },
@@ -303,53 +387,58 @@ fun WatchtowerScreen(
             )
         }
 
-        // 超 365 天未改密
-        item {
-            RiskSectionCard(
-                title = "超 365 天未更换密码 (${staleAccs.size})",
+        item(key = "watchtower_stale") {
+            CollapsibleRiskSectionCard(
+                title = "超 365 天未更换密码",
+                count = staleAccs.size,
                 emptyTip = "近一年内密码均保持活跃轮换",
                 accounts = staleAccs,
+                defaultExpanded = false,
                 badgeProvider = { acc -> (acc.updatedAt.ifEmpty { acc.createdAt }).take(10) },
                 onAccountClick = onOpenAccountEdit,
             )
         }
 
-        // 孤岛账号（无绑定任何手机/邮箱）
-        item {
-            RiskSectionCard(
-                title = "孤岛账号 · 未绑定任何手机/邮箱 (${islandAccs.size})",
+        item(key = "watchtower_island") {
+            CollapsibleRiskSectionCard(
+                title = "孤岛账号 · 未绑手机/邮箱",
+                count = islandAccs.size,
                 emptyTip = "所有账号均已关联找回方式",
                 accounts = islandAccs,
+                defaultExpanded = false,
                 badgeProvider = { "去绑定" },
                 onAccountClick = onOpenAccountEdit,
             )
         }
 
-        // 他人身份关联账号
-        item {
-            RiskSectionCard(
-                title = "绑定他人手机/邮箱的账号 (${otherIdentityAccs.size})",
+        item(key = "watchtower_other_ident") {
+            CollapsibleRiskSectionCard(
+                title = "绑定他人手机/邮箱的账号",
+                count = otherIdentityAccs.size,
                 emptyTip = "没有依赖他人手机或邮箱的账号",
                 accounts = otherIdentityAccs,
+                defaultExpanded = otherIdentityAccs.isNotEmpty(),
                 badgeProvider = { "核查归属" },
-                onAccountClick = { aid -> detailAccountId = aid },
+                onAccountClick = onOpenAccountDetail,
             )
         }
 
-        // 闲置身份
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("闲置手机 / 邮箱 (${idleIdents.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    if (idleIdents.isEmpty()) {
-                        Text("全部手机与邮箱均有关联平台", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        idleIdents.forEach { ident ->
-                            Text(
-                                "• ${if (ident.kind == "phone") "手机" else "邮箱"}：${ident.value}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
+        item(key = "watchtower_idle_ident") {
+            PwSectionCard(
+                title = "闲置手机 / 邮箱 (${idleIdents.size})",
+            ) {
+                if (idleIdents.isEmpty()) {
+                    Text(
+                        "全部手机与邮箱均有关联平台",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    idleIdents.forEach { ident ->
+                        Text(
+                            "• ${if (ident.kind == "phone") "手机" else "邮箱"}：${ident.value}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 }
             }
@@ -380,39 +469,109 @@ fun WatchtowerScreen(
             },
         )
     }
-
-    // 安全体检页内的账号详情弹窗（不跳首页）
-    AccountSheetHost(
-        snap = snap,
-        vm = vm,
-        detailAccountId = detailAccountId,
-        onDetailAccountIdChange = { detailAccountId = it },
-        editingAccount = editingAcc,
-        showEditor = showEditor2,
-        onOpenEditor = { acc ->
-            editingAcc = acc
-            showEditor2 = true
-        },
-        onDismissEditor = { showEditor2 = false },
-    )
 }
 
 @Composable
-private fun RiskSectionCard(
+private fun KpiMiniTile(
+    label: String,
+    value: String,
+    warn: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = if (warn) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        shape = RoundedCornerShape(PwRadius.md),
+        modifier = modifier,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum",
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = if (warn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleRiskSectionCard(
     title: String,
+    count: Int,
     emptyTip: String,
     accounts: List<AccountSummary>,
+    defaultExpanded: Boolean,
     badgeProvider: (AccountSummary) -> String,
     onAccountClick: (Long) -> Unit,
 ) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            if (accounts.isEmpty()) {
-                Text(emptyTip, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                accounts.forEach { acc ->
-                    AccountRiskRow(acc = acc, badge = badgeProvider(acc), onClick = { onAccountClick(acc.id) })
+    var expanded by remember(count > 0) { mutableStateOf(defaultExpanded) }
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = PwMotion.snappySpring(),
+        label = "risk_chevron_rot",
+    )
+
+    PwSectionCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(PwRadius.sm))
+                .clickable { expanded = !expanded }
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(PwSpacing.sm),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            PwStatusChip(
+                text = "$count",
+                containerColor = if (count > 0) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.secondaryContainer
+                },
+                contentColor = if (count > 0) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.secondary
+                },
+            )
+            Icon(
+                imageVector = Icons.Rounded.ExpandMore,
+                contentDescription = if (expanded) "收起" else "展开",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.graphicsLayer { rotationZ = arrowRotation },
+            )
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = PwMotion.expandVerticallySmooth(),
+            exit = PwMotion.shrinkVerticallySmooth(),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(PwSpacing.xs)) {
+                if (accounts.isEmpty()) {
+                    Text(emptyTip, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    accounts.forEach { acc ->
+                        AccountRiskRow(acc = acc, badge = badgeProvider(acc), onClick = { onAccountClick(acc.id) })
+                    }
                 }
             }
         }
@@ -425,28 +584,36 @@ private fun AccountRiskRow(
     badge: String,
     onClick: () -> Unit,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(PwRadius.md),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .pressScale(interactionSource, pressedScale = 0.985f)
+            .clip(RoundedCornerShape(PwRadius.md))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            ),
     ) {
-        Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.padding(horizontal = PwSpacing.md, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(acc.platform, fontWeight = FontWeight.SemiBold)
                 if (acc.username.isNotBlank()) {
                     Text(acc.username, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(8.dp)) {
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
+            PwStatusChip(
+                text = badge,
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.primary,
+            )
         }
     }
 }

@@ -92,10 +92,10 @@ internal fun FilterPanel(
 ) {
     val scale = if (closing) 0.88f + 0.12f * progress else 0.86f + 0.14f * progress
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 3.dp,
-        shadowElevation = 10.dp,
+        tonalElevation = 4.dp,
+        shadowElevation = 12.dp,
         modifier = Modifier
             .offset { androidx.compose.ui.unit.IntOffset(anchor.x.toInt(), anchor.y.toInt()) }
             .width(240.dp)
@@ -162,9 +162,9 @@ internal fun NodeDetailCard(
     val travel = if (closing) 0.75f else 1f
 
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 3.dp,
+        tonalElevation = 4.dp,
         shadowElevation = 16.dp,
         modifier = modifier
             .onGloballyPositioned { onBoundsChanged(it.boundsInRoot()) }

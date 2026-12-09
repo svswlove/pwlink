@@ -85,10 +85,18 @@ import kotlin.random.Random
 
 enum class AppTab(val label: String) {
     VAULT("密码库"),
-    GRAPH("关系图谱"),
+    TOTP("2FA"),
+    GRAPH("图谱"),
     IDENTITIES("身份簿"),
-    WATCHTOWER("安全体检"),
-    TOOLS("工具与设置"),
+    WATCHTOWER("体检"),
+}
+
+enum class SecondaryRoute {
+    NONE,
+    SYNC,
+    SETTINGS,
+    TRASH,
+    GENERATOR,
 }
 
 enum class VaultLayoutMode(val label: String) {
@@ -198,6 +206,9 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         activeTab = target
+        if (target == AppTab.TOTP) {
+            refreshTotpLive()
+        }
     }
 
     fun selectBottomTab(target: AppTab) {
@@ -213,6 +224,9 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     fun popTabBack(): Boolean {
         if (tabBackStack.isNotEmpty()) {
             activeTab = tabBackStack.removeAt(tabBackStack.lastIndex)
+            if (activeTab == AppTab.TOTP) {
+                refreshTotpLive()
+            }
             return true
         }
         if (activeTab != AppTab.VAULT) {
@@ -221,6 +235,71 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         }
         return false
     }
+
+    // 独立全屏二级路由及返回栈
+    var secondaryRoute by mutableStateOf(SecondaryRoute.NONE)
+        private set
+    private val secondaryBackStack = mutableStateListOf<SecondaryRoute>()
+
+    private fun pushSecondaryRoute(target: SecondaryRoute) {
+        if (target == SecondaryRoute.NONE) {
+            closeAllSecondaryRoutes()
+            return
+        }
+        if (secondaryRoute == target) return
+        if (secondaryRoute != SecondaryRoute.NONE) {
+            secondaryBackStack.removeAll { it == target }
+            secondaryBackStack.add(secondaryRoute)
+        }
+        secondaryRoute = target
+    }
+
+    fun openSync() {
+        refreshSyncInfo()
+        pushSecondaryRoute(SecondaryRoute.SYNC)
+    }
+
+    fun openSettings() {
+        refreshSyncInfo()
+        refreshTrash()
+        refreshSyncHistory()
+        pushSecondaryRoute(SecondaryRoute.SETTINGS)
+    }
+
+    fun openTrash() {
+        refreshTrash()
+        pushSecondaryRoute(SecondaryRoute.TRASH)
+    }
+
+    fun openGenerator() {
+        pushSecondaryRoute(SecondaryRoute.GENERATOR)
+    }
+
+    fun popSecondaryRoute(): Boolean {
+        if (secondaryRoute == SecondaryRoute.NONE) return false
+        secondaryRoute = if (secondaryBackStack.isNotEmpty()) {
+            secondaryBackStack.removeAt(secondaryBackStack.lastIndex)
+        } else {
+            SecondaryRoute.NONE
+        }
+        return true
+    }
+
+    fun closeAllSecondaryRoutes() {
+        secondaryBackStack.clear()
+        secondaryRoute = SecondaryRoute.NONE
+    }
+
+    var showPrivacyConfigSheet by mutableStateOf(false)
+    var vaultDrawerRequestToken by mutableIntStateOf(0)
+        private set
+
+    fun requestOpenVaultDrawer() {
+        vaultDrawerRequestToken += 1
+    }
+
+    var graphLocateToken by mutableIntStateOf(0)
+        private set
     var vaultLayoutMode by mutableStateOf(
         if (prefs.getString("vault_layout", "list") == "matrix") VaultLayoutMode.MATRIX else VaultLayoutMode.LIST,
     )
@@ -255,7 +334,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     var totpAccounts by mutableStateOf<List<StoredTotpAccount>>(emptyList())
         private set
     private var cachedTotpSources: List<VaultRepository.CachedTotpSource> = emptyList()
-    var toolsSubTab by mutableIntStateOf(0)
+    var totpSubTab by mutableIntStateOf(0)
     var totpShowCodes by mutableStateOf(false)
     var totpRevealedIds by mutableStateOf(emptySet<Long>())
         private set
@@ -330,8 +409,8 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
-                // 4. 验证器仅在前台且处于 TOOLS 页的 2FA 子页时刷新倒计时
-                if (isUnlocked && !isAppInBackground && activeTab == AppTab.TOOLS && toolsSubTab == 0) {
+                // 4. 验证器仅在前台且处于 2FA 一级页时刷新倒计时
+                if (isUnlocked && !isAppInBackground && activeTab == AppTab.TOTP && secondaryRoute == SecondaryRoute.NONE) {
                     refreshTotpLive()
                 }
             }
@@ -354,7 +433,7 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
             lockVault("应用在后台停留超过 ${BACKGROUND_LOCK_GRACE_MS / 1000} 秒，已自动锁定")
             return
         }
-        if (isUnlocked && activeTab == AppTab.TOOLS && toolsSubTab == 0) {
+        if (isUnlocked && activeTab == AppTab.TOTP && secondaryRoute == SecondaryRoute.NONE) {
             refreshTotpLive()
         }
     }
@@ -830,6 +909,9 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         clipboard.clearIfMatched()
         clipboardRemainingSec = 0
         isUnlocked = false
+        secondaryBackStack.clear()
+        secondaryRoute = SecondaryRoute.NONE
+        showPrivacyConfigSheet = false
         tabBackStack.clear()
         snapshot = null
         kfEntries = emptyList()
@@ -959,6 +1041,40 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
         clipboard.clearIfMatched()
         clipboardRemainingSec = 0
         showToast("已清空剪贴板")
+    }
+
+    fun quickCopyAccountPassword(accountId: Long, platform: String) {
+        touchActivity()
+        viewModelScope.launch {
+            val pw = withContext(Dispatchers.IO) {
+                runCatching { repo.revealPassword(accountId) }.getOrNull().orEmpty()
+            }
+            if (pw.isEmpty()) {
+                showToast("该账号未设置密码", isError = true)
+            } else {
+                copySensitiveText("$platform 密码", pw)
+            }
+        }
+    }
+
+    fun quickCopyAccountTotp(accountId: Long, platform: String) {
+        touchActivity()
+        viewModelScope.launch {
+            val code = withContext(Dispatchers.IO) {
+                val cached = cachedTotpSources.find { it.id == accountId }?.meta
+                if (cached != null) {
+                    TotpEngine.generateTotpFromMeta(cached).code
+                } else {
+                    val sec = repo.revealTotpSecret(accountId).orEmpty()
+                    if (sec.isBlank()) "" else runCatching { TotpEngine.generateTotp(sec).code }.getOrDefault("")
+                }
+            }
+            if (code.isEmpty()) {
+                showToast("该账号暂无可用 2FA 密钥", isError = true)
+            } else {
+                copySensitiveText("$platform 2FA", code)
+            }
+        }
     }
 
     // ---------- 账号、身份、分组 CRUD ----------
@@ -1400,8 +1516,12 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     var syncPasswordPrompt by mutableStateOf<LanSyncPasswordPrompt?>(null)
         private set
 
-    /** 同步页是否打开（解锁后整页接管界面）。 */
-    var showSyncScreen by mutableStateOf(false)
+    /** 同步页是否打开（兼容属性，映射到 secondaryRoute == SecondaryRoute.SYNC）。 */
+    var showSyncScreen: Boolean
+        get() = secondaryRoute == SecondaryRoute.SYNC
+        set(value) {
+            if (value) openSync() else if (secondaryRoute == SecondaryRoute.SYNC) popSecondaryRoute()
+        }
 
     private fun onMain(block: () -> Unit) {
         viewModelScope.launch(Dispatchers.Main.immediate) { block() }
@@ -1591,19 +1711,23 @@ class PwGraphViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun jumpToAccountInGraph(accountId: Long) {
+        closeAllSecondaryRoutes()
         graphFilter = GraphFilter.ALL
         graphFocusNodeId = null
         graphSelectedNodeId = "a$accountId"
+        graphLocateToken += 1
         navigateToTab(AppTab.GRAPH)
     }
 
     fun jumpToIdentityInGraph(identityId: Long) {
+        closeAllSecondaryRoutes()
         val snap = snapshot ?: return
         val (identToAcc, _) = VaultRepository.computeMergedEmailMap(snap.accounts, snap.identities)
         val mergedAcc = identToAcc[identityId]
         graphFilter = GraphFilter.ALL
         graphFocusNodeId = null
         graphSelectedNodeId = if (mergedAcc != null) "a$mergedAcc" else "i$identityId"
+        graphLocateToken += 1
         navigateToTab(AppTab.GRAPH)
     }
 
