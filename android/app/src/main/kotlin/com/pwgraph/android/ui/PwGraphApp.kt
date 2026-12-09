@@ -250,38 +250,42 @@ fun PwGraphApp(vm: PwGraphViewModel) {
                                 }
 
                                 Box(modifier = Modifier.weight(1f)) {
-                                    AnimatedContent(
-                                        targetState = vm.activeTab,
-                                        transitionSpec = {
-                                            PwMotion.tabTransition(
-                                                forward = targetState.ordinal >= initialState.ordinal,
-                                            )
-                                        },
-                                        label = "main_tab_content",
-                                    ) { tab ->
-                                        when (tab) {
-                                            AppTab.VAULT -> VaultScreen(
-                                                vm = vm,
-                                                onOpenAccountDetail = openAccountDetail,
-                                                onOpenNewAccount = openNewAccount,
-                                            )
-                                            AppTab.TOTP -> TotpScreen(
-                                                vm = vm,
-                                                onOpenAccountDetail = openAccountDetail,
-                                            )
-                                            AppTab.GRAPH -> GraphScreen(
-                                                vm = vm,
-                                                onOpenAccountDetail = openAccountDetail,
-                                            )
-                                            AppTab.IDENTITIES -> IdentitiesScreen(
-                                                vm = vm,
-                                                onOpenAccountDetail = openAccountDetail,
-                                            )
-                                            AppTab.WATCHTOWER -> WatchtowerScreen(
-                                                vm = vm,
-                                                onOpenAccountEdit = openAccountEditById,
-                                                onOpenAccountDetail = openAccountDetail,
-                                            )
+                                    if (vm.activeTab == AppTab.GRAPH) {
+                                        GraphScreen(
+                                            vm = vm,
+                                            onOpenAccountDetail = openAccountDetail,
+                                        )
+                                    } else {
+                                        AnimatedContent(
+                                            targetState = vm.activeTab,
+                                            transitionSpec = {
+                                                PwMotion.tabTransition(
+                                                    forward = targetState.ordinal >= initialState.ordinal,
+                                                )
+                                            },
+                                            label = "main_tab_content",
+                                        ) { tab ->
+                                            when (tab) {
+                                                AppTab.VAULT -> VaultScreen(
+                                                    vm = vm,
+                                                    onOpenAccountDetail = openAccountDetail,
+                                                    onOpenNewAccount = openNewAccount,
+                                                )
+                                                AppTab.TOTP -> TotpScreen(
+                                                    vm = vm,
+                                                    onOpenAccountDetail = openAccountDetail,
+                                                )
+                                                AppTab.IDENTITIES -> IdentitiesScreen(
+                                                    vm = vm,
+                                                    onOpenAccountDetail = openAccountDetail,
+                                                )
+                                                AppTab.WATCHTOWER -> WatchtowerScreen(
+                                                    vm = vm,
+                                                    onOpenAccountEdit = openAccountEditById,
+                                                    onOpenAccountDetail = openAccountDetail,
+                                                )
+                                                AppTab.GRAPH -> Unit
+                                            }
                                         }
                                     }
                                 }

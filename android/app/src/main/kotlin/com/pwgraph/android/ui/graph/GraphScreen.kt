@@ -5,6 +5,7 @@
 
 package com.pwgraph.android.ui.graph
 
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -75,6 +76,7 @@ import com.pwgraph.android.ui.common.PwEmptyState
 import com.pwgraph.android.ui.theme.PwMotion
 import com.pwgraph.android.ui.theme.PwRadius
 import com.pwgraph.android.ui.theme.PwSpacing
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -89,24 +91,67 @@ fun GraphScreen(
 ) {
     val snap = vm.snapshot ?: return
     val includeReuseInLayout = vm.graphFilter == GraphFilter.REUSE
-    val layoutModel = remember(snap, includeReuseInLayout) {
-        ForceGraphLayout.buildGraphModel(
-            snap,
-            if (includeReuseInLayout) GraphFilter.REUSE else GraphFilter.ALL,
-            privacyMask = false,
-        )
+    val emptyGraphModel = remember {
+        GraphModel(emptyList(), emptyList(), emptyMap(), emptyMap())
     }
-    val graphModel = remember(snap, vm.graphFilter, vm.privacyMask) {
-        ForceGraphLayout.buildGraphModel(snap, vm.graphFilter, vm.privacyMask)
-    }
-    var positions by remember { mutableStateOf<Map<String, GraphPoint>>(emptyMap()) }
-    LaunchedEffect(layoutModel) {
-        val computed = withContext(Dispatchers.Default) {
-            val stretched = ForceGraphLayout.computeLayout(layoutModel, iterations = 180)
-                .mapValues { (_, p) -> GraphPoint(p.x * 0.84f, p.y * 1.42f) }
-            relaxOverlaps(layoutModel.nodes, stretched)
+    val layoutModelResult = remember(snap, includeReuseInLayout) {
+        runCatching {
+            ForceGraphLayout.buildGraphModel(
+                snap,
+                if (includeReuseInLayout) GraphFilter.REUSE else GraphFilter.ALL,
+                privacyMask = false,
+            )
         }
-        positions = computed
+    }
+    val graphModelResult = remember(snap, vm.graphFilter, vm.privacyMask) {
+        runCatching {
+            ForceGraphLayout.buildGraphModel(snap, vm.graphFilter, vm.privacyMask)
+        }
+    }
+    val buildError: String? = remember(layoutModelResult, graphModelResult) {
+        val err = layoutModelResult.exceptionOrNull() ?: graphModelResult.exceptionOrNull()
+        if (err != null) {
+            Log.e("PW_GRAPH", "buildGraphModel failed", err)
+            "图谱数据构建异常，已安全降级展示，可点击重试或切换筛选"
+        } else {
+            null
+        }
+    }
+    val layoutModel = layoutModelResult.getOrDefault(emptyGraphModel)
+    val graphModel = graphModelResult.getOrDefault(emptyGraphModel)
+    var positions by remember { mutableStateOf<Map<String, GraphPoint>>(emptyMap()) }
+    var layoutRetryToken by remember { mutableIntStateOf(0) }
+    var layoutError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(layoutModel, layoutRetryToken) {
+        if (buildError != null || layoutModel.nodes.isEmpty()) {
+            positions = emptyMap()
+            layoutError = null
+            return@LaunchedEffect
+        }
+        val startNs = System.nanoTime()
+        try {
+            val computed = withContext(Dispatchers.Default) {
+                val stretched = ForceGraphLayout.computeLayout(layoutModel, iterations = 180)
+                    .mapValues { (_, p) ->
+                        val sx = p.x * 0.84f
+                        val sy = p.y * 1.42f
+                        if (sx.isFinite() && sy.isFinite()) GraphPoint(sx, sy) else GraphPoint(0f, 0f)
+                    }
+                relaxOverlaps(layoutModel.nodes, stretched)
+            }
+            layoutError = null
+            positions = computed
+            Log.i(
+                "PW_GRAPH_PERF",
+                "layout nodes=${layoutModel.nodes.size} edges=${layoutModel.edges.size} ms=${(System.nanoTime() - startNs) / 1_000_000L}",
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            positions = emptyMap()
+            layoutError = "图谱布局计算异常，已安全降级展示，可点击重试或切换筛选"
+            Log.e("PW_GRAPH", "layout failed", t)
+        }
     }
 
     val focusSubgraphIds = remember(graphModel, vm.graphFocusNodeId, vm.graphHops) {
@@ -144,11 +189,13 @@ fun GraphScreen(
     var cardClosing by remember { mutableStateOf(false) }
     var cardBounds by remember { mutableStateOf(Rect.Zero) }
     val cardProgress = remember { Animatable(0f) }
+    var cardAnimJob by remember { mutableStateOf<Job?>(null) }
 
     var filterOpen by remember { mutableStateOf(false) }
     var filterClosing by remember { mutableStateOf(false) }
     var filterAnchor by remember { mutableStateOf(Offset.Zero) }
     val filterProgress = remember { Animatable(0f) }
+    var filterAnimJob by remember { mutableStateOf<Job?>(null) }
     var canvasOrigin by remember { mutableStateOf(Offset.Zero) }
     var rootPos by remember { mutableStateOf(Offset.Zero) }
     val scope = rememberCoroutineScope()
@@ -159,56 +206,45 @@ fun GraphScreen(
     var pulseToken by remember { mutableIntStateOf(0) }
     var panAnimJob by remember { mutableStateOf<Job?>(null) }
 
+    fun applyCamera(scale: Float, pan: Offset) {
+        if (scale.isFinite() && scale > 0f) {
+            zoomScale = scale
+        }
+        if (pan.x.isFinite() && pan.y.isFinite()) {
+            panOffset = pan
+        }
+    }
+
     fun computeFitParams(): Pair<Float, Offset> {
         val visibleNodes = if (focusSubgraphIds != null) {
             graphModel.nodes.filter { it.id in focusSubgraphIds }
         } else {
             graphModel.nodes
         }
-        if (visibleNodes.isEmpty() || canvasSize.width <= 0 || canvasSize.height <= 0) {
-            return 1f to Offset.Zero
-        }
-        var minX = Float.POSITIVE_INFINITY
-        var maxX = Float.NEGATIVE_INFINITY
-        var minY = Float.POSITIVE_INFINITY
-        var maxY = Float.NEGATIVE_INFINITY
-        for (n in visibleNodes) {
-            val pt = positions[n.id] ?: continue
-            val (hw, hh) = graphNodeHalfSize(n)
-            if (pt.x - hw < minX) minX = pt.x - hw
-            if (pt.x + hw > maxX) maxX = pt.x + hw
-            if (pt.y - hh < minY) minY = pt.y - hh
-            if (pt.y + hh > maxY) maxY = pt.y + hh
-        }
-        val spanW = (maxX - minX).coerceAtLeast(120f)
-        val spanH = (maxY - minY).coerceAtLeast(120f)
-        val fitScale = minOf(canvasSize.width * 0.92f / spanW, canvasSize.height * 0.80f / spanH)
-            .coerceIn(0.4f, 2.2f)
-        val cx = (minX + maxX) / 2f
-        val cy = (minY + maxY) / 2f
-        return fitScale to Offset(-cx * fitScale, -cy * fitScale)
+        return computeGraphFitParams(visibleNodes, positions, canvasSize.width, canvasSize.height)
     }
 
     fun fitToVisible(animated: Boolean = true) {
         panAnimJob?.cancel()
         val (fs, fp) = computeFitParams()
-        fitZoom = fs
+        fitZoom = if (fs.isFinite() && fs > 0f) fs else 1f
         userHasTransformed = false
         if (!animated || canvasSize.width <= 0) {
-            zoomScale = fs
-            panOffset = fp
+            applyCamera(fs, fp)
             return
         }
-        val startScale = zoomScale
-        val startPan = panOffset
+        val startScale = if (zoomScale.isFinite() && zoomScale > 0f) zoomScale else fitZoom
+        val startPan = if (panOffset.x.isFinite() && panOffset.y.isFinite()) panOffset else Offset.Zero
         panAnimJob = scope.launch {
             animate(
                 0f,
                 1f,
                 animationSpec = tween(280, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
             ) { t, _ ->
-                zoomScale = startScale + (fs - startScale) * t
-                panOffset = startPan + (fp - startPan) * t
+                applyCamera(
+                    scale = startScale + (fs - startScale) * t,
+                    pan = startPan + (fp - startPan) * t,
+                )
             }
         }
     }
@@ -216,10 +252,11 @@ fun GraphScreen(
     fun locateFocalNode(nodeId: String, animateCamera: Boolean) {
         panAnimJob?.cancel()
         val pt = positions[nodeId] ?: return
+        if (!pt.x.isFinite() || !pt.y.isFinite()) return
         if (canvasSize.width <= 0 || canvasSize.height <= 0) return
 
-        var targetScale = zoomScale
-        var targetPan = panOffset
+        var targetScale = if (zoomScale.isFinite() && zoomScale > 0f) zoomScale else 1f
+        var targetPan = if (panOffset.x.isFinite() && panOffset.y.isFinite()) panOffset else Offset.Zero
         var needMove = true
 
         if (!userHasTransformed) {
@@ -234,20 +271,20 @@ fun GraphScreen(
             targetPan = focalTargetPan(pt, canvasSize, targetScale, 0.36f)
         } else {
             val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
-            val sc = center + Offset(pt.x, pt.y) * zoomScale + panOffset
+            val sc = center + Offset(pt.x, pt.y) * targetScale + targetPan
             val safeX = sc.x in (canvasSize.width * 0.12f)..(canvasSize.width * 0.88f)
             val safeY = sc.y in (canvasSize.height * 0.10f)..(canvasSize.height * 0.56f)
             if (safeX && safeY) {
                 needMove = false
             } else {
-                targetPan = focalTargetPan(pt, canvasSize, zoomScale, 0.36f)
+                targetPan = focalTargetPan(pt, canvasSize, targetScale, 0.36f)
             }
         }
 
-        if (needMove) {
+        if (needMove && targetScale.isFinite() && targetScale > 0f && targetPan.x.isFinite() && targetPan.y.isFinite()) {
             if (animateCamera) {
-                val startScale = zoomScale
-                val startPan = panOffset
+                val startScale = if (zoomScale.isFinite() && zoomScale > 0f) zoomScale else targetScale
+                val startPan = if (panOffset.x.isFinite() && panOffset.y.isFinite()) panOffset else Offset.Zero
                 panAnimJob = scope.launch {
                     animate(
                         0f,
@@ -257,13 +294,14 @@ fun GraphScreen(
                             easing = CubicBezierEasing(0.2f, 0f, 0f, 1f),
                         ),
                     ) { t, _ ->
-                        zoomScale = startScale + (targetScale - startScale) * t
-                        panOffset = startPan + (targetPan - startPan) * t
+                        applyCamera(
+                            scale = startScale + (targetScale - startScale) * t,
+                            pan = startPan + (targetPan - startPan) * t,
+                        )
                     }
                 }
             } else {
-                zoomScale = targetScale
-                panOffset = targetPan
+                applyCamera(targetScale, targetPan)
             }
         }
 
@@ -273,28 +311,26 @@ fun GraphScreen(
 
     LaunchedEffect(canvasSize, positions) {
         if (canvasSize.width <= 0 || canvasSize.height <= 0) return@LaunchedEffect
+        if (!initialFramed && positions.isEmpty()) {
+            fitZoom = 1f
+            applyCamera(1f, Offset.Zero)
+            if (graphModel.nodes.isEmpty()) initialFramed = true
+            return@LaunchedEffect
+        }
         val (fs, fp) = computeFitParams()
-        fitZoom = fs
+        fitZoom = if (fs.isFinite() && fs > 0f) fs else 1f
         if (!initialFramed) {
-            if (positions.isEmpty()) {
-                zoomScale = fs
-                panOffset = fp
-                if (graphModel.nodes.isEmpty()) initialFramed = true
-                return@LaunchedEffect
-            }
             val sel = vm.graphSelectedNodeId
             val selVisible = sel != null && positions[sel] != null &&
                 (focusSubgraphIds == null || sel in focusSubgraphIds)
             if (selVisible) {
                 locateFocalNode(sel, animateCamera = false)
             } else {
-                zoomScale = fs
-                panOffset = fp
+                applyCamera(fs, fp)
             }
             initialFramed = true
         } else if (!userHasTransformed && vm.graphSelectedNodeId == null) {
-            zoomScale = fs
-            panOffset = fp
+            applyCamera(fs, fp)
         }
     }
 
@@ -322,40 +358,53 @@ fun GraphScreen(
     }
 
     fun openCard(node: GraphNode, tapRoot: Offset) {
+        cardAnimJob?.cancel()
+        val wasClosing = cardClosing
+        val shouldAnimateOpen = cardNode == null || wasClosing
         cardClick = tapRoot
         cardClosing = false
-        if (cardNode == null) {
-            cardNode = node
-            scope.launch {
-                cardProgress.snapTo(0f)
+        cardNode = node
+        if (shouldAnimateOpen) {
+            cardAnimJob = scope.launch {
+                val start = if (wasClosing) cardProgress.value.coerceIn(0f, 1f) else 0f
+                cardProgress.snapTo(start)
                 cardProgress.animateTo(
                     1f,
                     tween(260, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
                 )
             }
-        } else {
-            cardNode = node
+        } else if (cardProgress.value < 1f) {
+            cardAnimJob = scope.launch {
+                cardProgress.snapTo(1f)
+            }
         }
     }
 
     fun closeCard() {
         val cur = cardNode ?: return
+        cardAnimJob?.cancel()
         cardClosing = true
-        scope.launch {
-            cardProgress.animateTo(
-                0f,
-                tween(190, easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)),
-            )
-            if (cardNode === cur) cardNode = null
-            cardClosing = false
+        cardAnimJob = scope.launch {
+            try {
+                cardProgress.animateTo(
+                    0f,
+                    tween(190, easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)),
+                )
+                if (cardNode === cur) cardNode = null
+            } finally {
+                cardClosing = false
+            }
         }
     }
 
     fun openFilter() {
+        filterAnimJob?.cancel()
+        val wasClosing = filterClosing
         filterClosing = false
         filterOpen = true
-        scope.launch {
-            filterProgress.snapTo(0f)
+        filterAnimJob = scope.launch {
+            val start = if (wasClosing) filterProgress.value.coerceIn(0f, 1f) else 0f
+            filterProgress.snapTo(start)
             filterProgress.animateTo(
                 1f,
                 tween(220, easing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)),
@@ -365,14 +414,18 @@ fun GraphScreen(
 
     fun closeFilter() {
         if (!filterOpen) return
+        filterAnimJob?.cancel()
         filterClosing = true
-        scope.launch {
-            filterProgress.animateTo(
-                0f,
-                tween(160, easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)),
-            )
-            filterOpen = false
-            filterClosing = false
+        filterAnimJob = scope.launch {
+            try {
+                filterProgress.animateTo(
+                    0f,
+                    tween(160, easing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)),
+                )
+                filterOpen = false
+            } finally {
+                filterClosing = false
+            }
         }
     }
 
@@ -393,11 +446,14 @@ fun GraphScreen(
 
     fun panNodeIntoView(nodeId: String) {
         val pt = positions[nodeId] ?: return
+        if (!pt.x.isFinite() || !pt.y.isFinite()) return
         if (canvasSize.width <= 0 || canvasSize.height <= 0) return
+        val curScale = if (zoomScale.isFinite() && zoomScale > 0f) zoomScale else 1f
+        val start = if (panOffset.x.isFinite() && panOffset.y.isFinite()) panOffset else Offset.Zero
         val centerScreen = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
         val targetScreen = Offset(canvasSize.width / 2f, canvasSize.height * 0.25f)
-        val target = targetScreen - centerScreen - Offset(pt.x, pt.y) * zoomScale
-        val start = panOffset
+        val target = targetScreen - centerScreen - Offset(pt.x, pt.y) * curScale
+        if (!target.x.isFinite() || !target.y.isFinite()) return
         if ((target - start).getDistance() < 12f) return
         panAnimJob?.cancel()
         panAnimJob = scope.launch {
@@ -406,7 +462,7 @@ fun GraphScreen(
                 1f,
                 animationSpec = tween(260, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
             ) { t, _ ->
-                panOffset = start + (target - start) * t
+                applyCamera(curScale, start + (target - start) * t)
             }
         }
     }
@@ -430,13 +486,15 @@ fun GraphScreen(
                         vm.touchActivity()
                         panAnimJob?.cancel()
                         userHasTransformed = true
-                        val oldScale = zoomScale
-                        val newScale = (oldScale * zoom).coerceIn(0.35f, 3.6f)
+                        val oldScale = if (zoomScale.isFinite() && zoomScale > 0f) zoomScale else 1f
+                        val safeZoom = if (zoom.isFinite() && zoom > 0f) zoom else 1f
+                        val newScale = (oldScale * safeZoom).coerceIn(0.35f, 3.6f)
                         val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
                         val factor = newScale / oldScale
                         val deltaCenter = centroid - center
-                        panOffset = (panOffset - deltaCenter) * factor + deltaCenter + pan
-                        zoomScale = newScale
+                        val curPan = if (panOffset.x.isFinite() && panOffset.y.isFinite()) panOffset else Offset.Zero
+                        val nextPan = (curPan - deltaCenter) * factor + deltaCenter + pan
+                        applyCamera(newScale, nextPan)
                     }
                 }
                 .pointerInput(graphModel, positions, focusSubgraphIds) {
@@ -485,7 +543,19 @@ fun GraphScreen(
                     )
                 },
         ) {
-            if (graphModel.nodes.isEmpty()) {
+            val effectiveError = buildError ?: layoutError
+            if (effectiveError != null) {
+                PwEmptyState(
+                    icon = Icons.Rounded.Hub,
+                    title = "图谱暂无法渲染",
+                    subtitle = effectiveError,
+                    actionLabel = "重试",
+                    onAction = {
+                        layoutError = null
+                        layoutRetryToken += 1
+                    },
+                )
+            } else if (graphModel.nodes.isEmpty()) {
                 PwEmptyState(
                     icon = Icons.Rounded.Hub,
                     title = "暂无图谱数据",
@@ -684,57 +754,109 @@ fun GraphScreen(
     }
 }
 
-private fun relaxOverlaps(
+internal fun computeGraphFitParams(
+    visibleNodes: List<GraphNode>,
+    positions: Map<String, GraphPoint>,
+    canvasWidth: Int,
+    canvasHeight: Int,
+): Pair<Float, Offset> {
+    if (visibleNodes.isEmpty() || positions.isEmpty() || canvasWidth <= 0 || canvasHeight <= 0) {
+        return 1f to Offset.Zero
+    }
+    var minX = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var minY = Float.POSITIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+    var positionedCount = 0
+    for (n in visibleNodes) {
+        val pt = positions[n.id] ?: continue
+        if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+        val (hw, hh) = graphNodeHalfSize(n)
+        if (pt.x - hw < minX) minX = pt.x - hw
+        if (pt.x + hw > maxX) maxX = pt.x + hw
+        if (pt.y - hh < minY) minY = pt.y - hh
+        if (pt.y + hh > maxY) maxY = pt.y + hh
+        positionedCount++
+    }
+    if (positionedCount == 0 || !minX.isFinite() || !maxX.isFinite() || !minY.isFinite() || !maxY.isFinite()) {
+        return 1f to Offset.Zero
+    }
+    val spanW = (maxX - minX).coerceAtLeast(120f)
+    val spanH = (maxY - minY).coerceAtLeast(120f)
+    val fitScale = minOf(canvasWidth * 0.92f / spanW, canvasHeight * 0.80f / spanH)
+        .coerceIn(0.4f, 2.2f)
+    val cx = (minX + maxX) / 2f
+    val cy = (minY + maxY) / 2f
+    val pan = Offset(-cx * fitScale, -cy * fitScale)
+    if (!fitScale.isFinite() || !cx.isFinite() || !cy.isFinite() || !pan.x.isFinite() || !pan.y.isFinite()) {
+        return 1f to Offset.Zero
+    }
+    return fitScale to pan
+}
+
+internal fun relaxOverlaps(
     nodes: List<GraphNode>,
     src: Map<String, GraphPoint>,
-    iterations: Int = 6,
+    iterations: Int = if (nodes.size > 800) 2 else 6,
 ): Map<String, GraphPoint> {
-    if (nodes.size < 2) return src
-    val px = HashMap<String, Float>(nodes.size)
-    val py = HashMap<String, Float>(nodes.size)
-    for (n in nodes) {
-        val p = src[n.id] ?: continue
-        px[n.id] = p.x
-        py[n.id] = p.y
+    val n = nodes.size
+    if (n < 2) return src
+    val px = FloatArray(n)
+    val py = FloatArray(n)
+    val hw = FloatArray(n)
+    val hh = FloatArray(n)
+    val hasPos = BooleanArray(n)
+    for (i in 0 until n) {
+        val node = nodes[i]
+        val p = src[node.id] ?: continue
+        if (!p.x.isFinite() || !p.y.isFinite()) continue
+        px[i] = p.x
+        py[i] = p.y
+        val (halfW, halfH) = graphNodeHalfSize(node)
+        hw[i] = halfW
+        hh[i] = halfH
+        hasPos[i] = true
     }
-    val half = HashMap<String, Pair<Float, Float>>(nodes.size)
-    for (n in nodes) half[n.id] = graphNodeHalfSize(n)
 
-    repeat(iterations) {
+    val safeIterations = iterations.coerceAtLeast(0)
+    for (iter in 0 until safeIterations) {
         var moved = false
-        for (i in 0 until nodes.size) {
-            val a = nodes[i]
-            for (j in i + 1 until nodes.size) {
-                val b = nodes[j]
-                val ax = px[a.id] ?: continue
-                val ay = py[a.id] ?: continue
-                val bx = px[b.id] ?: continue
-                val by = py[b.id] ?: continue
-                val ha = half[a.id] ?: continue
-                val hb = half[b.id] ?: continue
-                val ox = (ha.first + hb.first + 10f) - abs(bx - ax)
-                val oy = (ha.second + hb.second + 10f) - abs(by - ay)
+        for (i in 0 until n) {
+            if (!hasPos[i]) continue
+            val hwi = hw[i]
+            val hhi = hh[i]
+            for (j in i + 1 until n) {
+                if (!hasPos[j]) continue
+                val ax = px[i]
+                val ay = py[i]
+                val bx = px[j]
+                val by = py[j]
+                val ox = (hwi + hw[j] + 10f) - abs(bx - ax)
+                val oy = (hhi + hh[j] + 10f) - abs(by - ay)
                 if (ox <= 0f || oy <= 0f) continue
                 moved = true
                 if (ox < oy) {
                     val push = ox / 2f * (if (bx >= ax) 1f else -1f)
-                    px[a.id] = ax - push
-                    px[b.id] = bx + push
+                    px[i] = ax - push
+                    px[j] = bx + push
                 } else {
                     val push = oy / 2f * (if (by >= ay) 1f else -1f)
-                    py[a.id] = ay - push
-                    py[b.id] = by + push
+                    py[i] = ay - push
+                    py[j] = by + push
                 }
             }
         }
-        if (!moved) return@repeat
+        if (!moved) break
     }
 
-    val out = HashMap<String, GraphPoint>(nodes.size)
-    for (n in nodes) {
-        val x = px[n.id] ?: continue
-        val y = py[n.id] ?: continue
-        out[n.id] = GraphPoint(x, y)
+    val out = HashMap<String, GraphPoint>(n)
+    for (i in 0 until n) {
+        if (!hasPos[i]) continue
+        val x = px[i]
+        val y = py[i]
+        if (x.isFinite() && y.isFinite()) {
+            out[nodes[i].id] = GraphPoint(x, y)
+        }
     }
     return out
 }

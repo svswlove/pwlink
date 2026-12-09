@@ -310,6 +310,9 @@ private fun DrawScope.drawGraphScene(
     labelPaint: Paint,
     innerPaint: Paint,
 ) {
+    if (size.width <= 0f || size.height <= 0f || !pan.x.isFinite() || !pan.y.isFinite() || !zoom.isFinite() || zoom <= 0f) {
+        return
+    }
     val center = Offset(size.width / 2f, size.height / 2f)
     // 线宽/间隙补偿：缩得越小时相对加粗，放大时不至于粗成蜡笔
     val comp = zoom / zoom.coerceIn(0.65f, 1.6f)
@@ -317,18 +320,17 @@ private fun DrawScope.drawGraphScene(
 
     drawBackdrop(pal, center, pan, zoom)
 
+    // 屏幕坐标预计算一次：跳过缺失或非有限坐标的节点，后续连线、节点、标签全部复用
     val visible = ArrayList<GraphNode>(model.nodes.size)
+    val screenMap = HashMap<String, Offset>(model.nodes.size)
     for (n in model.nodes) {
         if (focusIds != null && n.id !in focusIds) continue
-        if (positions[n.id] == null) continue
-        visible.add(n)
-    }
-
-    // 屏幕坐标预计算一次：后续连线、节点、标签全部复用，省掉每帧重复的乘加
-    val screenMap = HashMap<String, Offset>(visible.size)
-    for (n in visible) {
         val pt = positions[n.id] ?: continue
-        screenMap[n.id] = center + Offset(pt.x, pt.y) * zoom + pan
+        if (!pt.x.isFinite() || !pt.y.isFinite()) continue
+        val sc = center + Offset(pt.x, pt.y) * zoom + pan
+        if (!sc.x.isFinite() || !sc.y.isFinite()) continue
+        visible.add(n)
+        screenMap[n.id] = sc
     }
 
     fun screenOf(n: GraphNode): Offset = screenMap[n.id] ?: Offset.Zero
@@ -378,11 +380,12 @@ private fun DrawScope.drawGraphScene(
     for (p in plans) {
         val ca = screenOf(p.from)
         val cb = screenOf(p.to)
+        if (!ca.x.isFinite() || !ca.y.isFinite() || !cb.x.isFinite() || !cb.y.isFinite()) continue
         val boxA = nodeBox(p.from)
         val boxB = nodeBox(p.to)
         val dir = cb - ca
         val len = dir.getDistance()
-        if (len < 1f) continue
+        if (!len.isFinite() || len < 1f) continue
         val unit = dir / len
 
         val gap = 2f * zoom
@@ -393,7 +396,7 @@ private fun DrawScope.drawGraphScene(
 
         val chord = sb - sa
         val chordLen = chord.getDistance()
-        if (chordLen < 2f) continue
+        if (!chordLen.isFinite() || chordLen < 2f) continue
         val normal = Offset(-chord.y, chord.x) / chordLen
         val sign = if (sa.x <= sb.x) 1f else -1f
         val curve = if (p.reuse) {
@@ -402,6 +405,12 @@ private fun DrawScope.drawGraphScene(
             min(chordLen * 0.10f, 26f * zoom) * sign
         }
         val control = (sa + sb) / 2f + normal * curve
+        if (!sa.x.isFinite() || !sa.y.isFinite() ||
+            !sb.x.isFinite() || !sb.y.isFinite() ||
+            !control.x.isFinite() || !control.y.isFinite()
+        ) {
+            continue
+        }
 
         val w = p.weight
         val hot = focused && w > 0.6f
@@ -466,16 +475,30 @@ private fun DrawScope.drawGraphScene(
                 val toColor = pal.edgeNeutral.copy(alpha = pal.edgeNeutralAlpha * w)
                 // 三色停靠：中段仍走中性灰但更实，避免与身份色直接混成橄榄泥色
                 val midColor = pal.edgeNeutral.copy(alpha = pal.edgeMidAlpha * w)
-                val brush = Brush.linearGradient(
-                    colors = listOf(fromColor, midColor, toColor),
-                    start = if (identitySide.id == p.to.id) sb else sa,
-                    end = if (identitySide.id == p.to.id) sa else sb,
-                )
-                drawPath(
-                    path = path,
-                    brush = brush,
-                    style = Stroke(width = 1.7f * comp, cap = StrokeCap.Round),
-                )
+                val gradStart = if (identitySide.id == p.to.id) sb else sa
+                val gradEnd = if (identitySide.id == p.to.id) sa else sb
+                val gradSpan = (gradEnd - gradStart).getDistance()
+                if (gradStart.x.isFinite() && gradStart.y.isFinite() &&
+                    gradEnd.x.isFinite() && gradEnd.y.isFinite() &&
+                    gradSpan.isFinite() && gradSpan >= 0.5f
+                ) {
+                    val brush = Brush.linearGradient(
+                        colors = listOf(fromColor, midColor, toColor),
+                        start = gradStart,
+                        end = gradEnd,
+                    )
+                    drawPath(
+                        path = path,
+                        brush = brush,
+                        style = Stroke(width = 1.7f * comp, cap = StrokeCap.Round),
+                    )
+                } else {
+                    drawPath(
+                        path = path,
+                        color = pal.edgeNeutral.copy(alpha = pal.edgeNeutralAlpha * w),
+                        style = Stroke(width = 1.7f * comp, cap = StrokeCap.Round),
+                    )
+                }
             }
         }
 
@@ -511,29 +534,33 @@ private fun DrawScope.drawGraphScene(
         val grow = if (isSel) 1.08f else lerpF(0.97f, 1f, wt)
         val half = max(box.halfW, box.halfH) * zoom * grow
 
-        if (style.glowAlpha > 0.01f && wt > 0.2f && !(fastPerf && !isSel)) {
+        if (style.glowAlpha > 0.01f && wt > 0.2f && !(fastPerf && !isSel) && c.x.isFinite() && c.y.isFinite()) {
             val glowR = half + 9f * zoom
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(style.glow.copy(alpha = style.glowAlpha * wt), Color.Transparent),
-                    center = c,
+            if (glowR.isFinite() && glowR > 0f) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(style.glow.copy(alpha = style.glowAlpha * wt), Color.Transparent),
+                        center = c,
+                        radius = glowR,
+                    ),
                     radius = glowR,
-                ),
-                radius = glowR,
-                center = c,
-            )
-            val glow2 = half + 20f * zoom
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(style.glow.copy(alpha = style.glowAlpha * 0.45f * wt), Color.Transparent),
                     center = c,
+                )
+            }
+            val glow2 = half + 20f * zoom
+            if (glow2.isFinite() && glow2 > 0f) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(style.glow.copy(alpha = style.glowAlpha * 0.45f * wt), Color.Transparent),
+                        center = c,
+                        radius = glow2,
+                    ),
                     radius = glow2,
-                ),
-                radius = glow2,
-                center = c,
-            )
+                    center = c,
+                )
+            }
         }
-        if (style.shadowAlpha > 0.01f) {
+        if (style.shadowAlpha > 0.01f && c.x.isFinite() && c.y.isFinite()) {
             if (fastPerf && !isSel) {
                 // 大图：单层纯色淡影，省掉两次 radialGradient 构建
                 drawCircle(
@@ -545,26 +572,30 @@ private fun DrawScope.drawGraphScene(
                 // 浅色主题：双层柔影，宽而淡 + 窄而深，替代昂贵的模糊
                 val wide = half + 10f * zoom
                 val wideC = c + Offset(0f, 3f * zoom)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(style.shadow.copy(alpha = style.shadowAlpha * alpha), Color.Transparent),
-                        center = wideC,
+                if (wide.isFinite() && wide > 0f && wideC.x.isFinite() && wideC.y.isFinite()) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(style.shadow.copy(alpha = style.shadowAlpha * alpha), Color.Transparent),
+                            center = wideC,
+                            radius = wide,
+                        ),
                         radius = wide,
-                    ),
-                    radius = wide,
-                    center = wideC,
-                )
+                        center = wideC,
+                    )
+                }
                 val tight = half + 3f * zoom
                 val tightC = c + Offset(0f, 2f * zoom)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(style.shadow.copy(alpha = style.shadowAlpha * 1.2f * alpha), Color.Transparent),
-                        center = tightC,
+                if (tight.isFinite() && tight > 0f && tightC.x.isFinite() && tightC.y.isFinite()) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(style.shadow.copy(alpha = style.shadowAlpha * 1.2f * alpha), Color.Transparent),
+                            center = tightC,
+                            radius = tight,
+                        ),
                         radius = tight,
-                    ),
-                    radius = tight,
-                    center = tightC,
-                )
+                        center = tightC,
+                    )
+                }
             }
         }
 
@@ -615,7 +646,8 @@ private fun DrawScope.drawGraphScene(
         val bodyAlpha = alpha
 
         // 大图且非焦点：单色填充 + 跳过内高光，省掉每个节点两个 linearGradient Shader
-        val flat = fastPerf && !isSel
+        val canUseGradient = c.x.isFinite() && c.y.isFinite() && halfW.isFinite() && halfH.isFinite() && halfW > 0.5f && halfH > 0.5f
+        val flat = (fastPerf && !isSel) || !canUseGradient
         val brush = if (flat) {
             null
         } else {
@@ -963,11 +995,13 @@ private fun DrawScope.drawLabels(
 // ---------------------------------------------------------------------------------------------
 
 private fun DrawScope.drawBackdrop(pal: GraphPalette, center: Offset, pan: Offset, zoom: Float) {
+    if (size.width <= 0f || size.height <= 0f) return
+    val bgRadius = (size.height * 0.78f).coerceAtLeast(1f)
     drawRect(
         brush = Brush.radialGradient(
             colors = listOf(pal.bgCenter, pal.bgEdge),
             center = Offset(size.width * 0.5f, size.height * 0.42f),
-            radius = size.height * 0.78f,
+            radius = bgRadius,
         ),
     )
 
@@ -984,6 +1018,7 @@ private fun DrawScope.drawBackdrop(pal: GraphPalette, center: Offset, pan: Offse
     val top = (-center.y - pan.y) / zoom
     val right = (size.width - center.x - pan.x) / zoom
     val bottom = (size.height - center.y - pan.y) / zoom
+    if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) return
     if ((right - left) / step > 120f || (bottom - top) / step > 200f) return
 
     val points = ArrayList<Offset>(2048)

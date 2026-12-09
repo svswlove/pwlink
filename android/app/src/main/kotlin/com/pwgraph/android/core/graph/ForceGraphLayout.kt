@@ -267,6 +267,12 @@ object ForceGraphLayout {
         return null
     }
 
+    internal fun effectiveIterationsFor(nodeCount: Int, requested: Int): Int = when {
+        nodeCount > 800 -> min(requested, 60)
+        nodeCount > 600 -> min(requested, 90)
+        else -> requested
+    }
+
     /**
      * 计算确定性力导向布局（Fruchterman-Reingold + 中心引力 + 节点防重叠碰撞）。
      * 节点数 > 240 时自动启用空间网格分桶近似远距离斥力 + 收敛早停，避免大库 O(N^2) 卡死。
@@ -315,7 +321,7 @@ object ForceGraphLayout {
         val springK = 0.045f
         val gravity = 0.015f
         val damping = 0.78f
-        val effIterations = if (n > 600) min(iterations, 90) else iterations
+        val effIterations = effectiveIterationsFor(n, iterations)
         val useSpatialGrid = n > 240
         val cellSize = 260f
 
@@ -471,21 +477,40 @@ object ForceGraphLayout {
         // 平移质心到原点
         var cx = 0f
         var cy = 0f
+        var finiteCount = 0
         for (i in 0 until n) {
-            cx += px[i]
-            cy += py[i]
+            if (px[i].isFinite() && py[i].isFinite()) {
+                cx += px[i]
+                cy += py[i]
+                finiteCount++
+            }
         }
-        cx /= n
-        cy /= n
+        if (finiteCount > 0) {
+            cx /= finiteCount
+            cy /= finiteCount
+        } else {
+            cx = 0f
+            cy = 0f
+        }
 
         val out = LinkedHashMap<String, GraphPoint>(n)
         for (i in 0 until n) {
-            val x = px[i] - cx
-            val y = py[i] - cy
-            out[nodes[i].id] = GraphPoint(
-                if (abs(x) < 0.01f) 0f else x,
-                if (abs(y) < 0.01f) 0f else y,
-            )
+            val rawX = px[i]
+            val rawY = py[i]
+            if (!rawX.isFinite() || !rawY.isFinite()) {
+                out[nodes[i].id] = GraphPoint(0f, 0f)
+                continue
+            }
+            val x = rawX - cx
+            val y = rawY - cy
+            out[nodes[i].id] = if (x.isFinite() && y.isFinite()) {
+                GraphPoint(
+                    if (abs(x) < 0.01f) 0f else x,
+                    if (abs(y) < 0.01f) 0f else y,
+                )
+            } else {
+                GraphPoint(0f, 0f)
+            }
         }
         return out
     }
